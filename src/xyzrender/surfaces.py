@@ -2,8 +2,8 @@
 
 Each ``compute_*_surface()`` function handles the full surface pipeline:
 
-1. Apply PCA auto-orientation (if ``cfg.auto_orient`` is set) and compute
-   the Kabsch rotation to align the volumetric grid with the atom positions.
+1. Apply PCA auto-orientation (if ``cfg.auto_orient`` is set) and resolve
+   the volume pose through the molecule-owned source binding.
 2. Build the 2-D surface contours / raster.
 3. Store the result on *cfg* (mutates in-place).
 
@@ -17,9 +17,23 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from xyzrender.api import Molecule
     from xyzrender.cube import CubeData
-    from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams, RenderConfig
+    from xyzrender.types import DensParams, ESPParams, Molecule, MOParams, NCIParams, RenderConfig
+    from xyzrender.utils import RigidTransform
+
+
+def _prepare_surface_pose(
+    mol: Molecule,
+    cube: CubeData,
+    cfg: RenderConfig,
+    *,
+    tilt_degrees: float | None = None,
+) -> RigidTransform:
+    """Resolve one source-to-surface pose after the requested orientation."""
+    if cfg.auto_orient:
+        mol.orient(tilt_degrees=tilt_degrees)
+        cfg.auto_orient = False
+    return mol._surface_pose(cube)
 
 
 def compute_mo_surface(
@@ -31,8 +45,8 @@ def compute_mo_surface(
     """Build MO contours and store on ``cfg.mo_contours``.
 
     PCA-orients *mol* (if not already) with a ``-30`` degree x-axis tilt to
-    separate above/below-plane orbital lobes, then Kabsch-aligns the cube grid
-    to the (possibly rotated) atom positions.
+    separate above/below-plane orbital lobes. The volume consumes the retained
+    source pose, including rotations that atom coordinates cannot reconstruct.
 
     Parameters
     ----------
@@ -48,18 +62,14 @@ def compute_mo_surface(
         MO surface parameters (isovalue, colors, blur, upsampling, flat).
     """
     from xyzrender.mo import build_mo_contours
-    from xyzrender.utils import align_cube_to_atoms
 
-    if cfg.auto_orient:
-        mol.orient(tilt_degrees=-30.0)
-        cfg.auto_orient = False
-    rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, mol.graph)
+    pose = _prepare_surface_pose(mol, cube, cfg, tilt_degrees=-30.0)
     cfg.mo_contours = build_mo_contours(
         cube,
         params,
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
+        rot=pose.rotation,
+        atom_centroid=pose.source_center,
+        target_centroid=pose.target_center,
         surface_style=cfg.surface_style,
     )
     cfg.flat_mo = params.flat
@@ -87,19 +97,15 @@ def compute_dens_surface(
     """
     from xyzrender.colors import resolve_color
     from xyzrender.dens import build_density_contours
-    from xyzrender.utils import align_cube_to_atoms
 
-    if cfg.auto_orient:
-        mol.orient()
-        cfg.auto_orient = False
-    rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, mol.graph)
+    pose = _prepare_surface_pose(mol, cube, cfg)
     cfg.dens_contours = build_density_contours(
         cube,
         isovalue=params.isovalue,
         color=resolve_color(params.color),
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
+        rot=pose.rotation,
+        atom_centroid=pose.source_center,
+        target_centroid=pose.target_center,
         surface_style=cfg.surface_style,
     )
 
@@ -131,20 +137,16 @@ def compute_esp_surface(
     """
     from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
     from xyzrender.esp import build_esp_surface
-    from xyzrender.utils import align_cube_to_atoms
 
-    if cfg.auto_orient:
-        mol.orient()
-        cfg.auto_orient = False
-    rot, atom_centroid, target_centroid = align_cube_to_atoms(dens_cube, mol.graph)
+    pose = _prepare_surface_pose(mol, dens_cube, cfg)
     cfg.esp_surface = build_esp_surface(
         dens_cube,
         esp_cube,
         params,
         palette=cfg.cmap_palette or DEFAULT_ESP_PALETTE,
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
+        rot=pose.rotation,
+        atom_centroid=pose.source_center,
+        target_centroid=pose.target_center,
         esp_range=cfg.cmap_range,
         esp_symm=cfg.cmap_symm,
         fog_strength=cfg.fog_strength if cfg.fog else 0.0,
@@ -186,19 +188,15 @@ def compute_nci_surface(
         Whether the isovalue came from an explicit user override.
     """
     from xyzrender.nci import build_nci_contours
-    from xyzrender.utils import align_cube_to_atoms
 
-    if cfg.auto_orient:
-        mol.orient()
-        cfg.auto_orient = False
-    rot, atom_centroid, target_centroid = align_cube_to_atoms(dens_cube, mol.graph)
+    pose = _prepare_surface_pose(mol, dens_cube, cfg)
     cfg.nci_contours = build_nci_contours(
         grad_cube,
         dens_cube,
         params,
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
+        rot=pose.rotation,
+        atom_centroid=pose.source_center,
+        target_centroid=pose.target_center,
         surface_style=cfg.surface_style,
         surface_mode=surface_mode,
         iso_was_explicit=iso_was_explicit,

@@ -2,6 +2,8 @@
 
 Visualise multiple conformers from a multi-frame XYZ trajectory overlaid on a single reference frame. Each frame is RMSD-aligned onto the reference (frame 0) via the Kabsch algorithm. By default, conformers are coloured across the `spectral` palette so each frame is distinguishable. Use `--ensemble-color` to choose a different palette or a fixed colour, or pass `cpk` for standard per-element atom colours.
 
+Loaded ensemble graphs retain perceived bond orders; static renders and rotation GIFs draw them as single bonds.
+
 | Default (spectral) | CPK per-element | Viridis + opacity |
 |--------------------|-----------------|-------------------|
 | ![Default ensemble](../../../examples/images/triphenylbenzol_ensemble.svg) | ![CPK ensemble](../../../examples/images/triphenylbenzol_ensemble_cpk.svg) | ![Custom ensemble](../../../examples/images/triphenylbenzol_ensemble_custom.svg) |

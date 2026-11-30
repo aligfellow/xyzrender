@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from xyzrender import SVGResult, load, render
-from xyzrender.api import EnsembleFrames, _build_ensemble_molecule, _filter_molecule_atoms
+from xyzrender.api import EnsembleFrames, _filter_molecule_atoms
 from xyzrender.ensemble import align, merge_graphs
 from xyzrender.merge import _Z_NUDGE
 
@@ -37,34 +37,43 @@ def _make_traj(tmp_path: Path) -> Path:
 @pytest.mark.parametrize("animated", [False, True])
 def test_render_nci_selection_preserves_rebuilt_topology(tmp_path, monkeypatch, animated):
     from xyzrender import render_gif
+    from xyzrender.types import RenderConfig, StyleRegion
 
     trajectory = tmp_path / "changing.xyz"
     _write_multiframe_xyz(
         trajectory,
         [
-            [("H", (0, 0, 0)), ("H", (0.74, 0, 0))],
-            [("H", (0, 0, 0)), ("H", (4.0, 0, 0))],
+            [("N", (0, 0, 0)), ("N", (1.10, 0, 0))],
+            [("N", (0, 0, 0)), ("N", (4.0, 0, 0))],
         ],
     )
     mol = load(trajectory, ensemble=True, rebuild=True)
     assert mol.ensemble is not None
     assert mol.ensemble.conformer_graphs is not None
-    before = [set(graph.edges) for graph in mol.ensemble.conformer_graphs]
+    before = [list(graph.edges(data="bond_order")) for graph in mol.ensemble.conformer_graphs]
+    assert before == [[(0, 1, 3.0)], []]
+    assert mol.graph.edges[0, 1]["bond_order"] == 3.0
+    config = RenderConfig(style_regions=[StyleRegion(indices=[0, 1], config=RenderConfig(bond_orders=True))])
     captured = {}
 
-    def capture(graph, *args, **kwargs):
+    def capture(graph, config, *args, **kwargs):
         captured["graph"] = graph
+        captured["config"] = config
         return "<svg />"
 
     if animated:
         monkeypatch.setattr("xyzrender.gif.render_rotation_gif", capture)
-        render_gif(mol, gif_rot="y", detect_nci="hb", output=tmp_path / "ensemble.gif")
+        render_gif(mol, config=config, bo=True, gif_rot="y", detect_nci="hb", output=tmp_path / "ensemble.gif")
     else:
         monkeypatch.setattr("xyzrender.renderer.render_svg", capture)
-        render(mol, detect_nci="hb", orient=False)
-    covalent = [(i, j) for i, j, data in captured["graph"].edges(data=True) if not data.get("NCI")]
-    assert covalent == [(0, 1)]
-    assert [set(graph.edges) for graph in mol.ensemble.conformer_graphs] == before
+        render(mol, config=config, bo=True, detect_nci="hb", orient=False)
+    covalent = [(i, j, data["bond_order"]) for i, j, data in captured["graph"].edges(data=True) if not data.get("NCI")]
+    assert covalent == [(0, 1, 3.0)]
+    assert not captured["config"].bond_orders
+    assert not captured["config"].style_regions[0].config.bond_orders
+    assert config.bond_orders
+    assert config.style_regions[0].config.bond_orders
+    assert [list(graph.edges(data="bond_order")) for graph in mol.ensemble.conformer_graphs] == before
 
 
 def _make_triatomic_traj(tmp_path: Path) -> Path:
@@ -85,7 +94,7 @@ def _make_triatomic_traj(tmp_path: Path) -> Path:
 
 def test_build_ensemble_molecule(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path)
+    mol = load(xyz_path, ensemble=True)
 
     assert mol.graph.number_of_nodes() == 2
     assert mol.graph.number_of_edges() == 1
@@ -227,7 +236,7 @@ def test_render_gif_ensemble_filters_ncis_per_conformer(tmp_path):
 
 def test_ensemble_opacity(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_opacity=0.4)
+    mol = load(xyz_path, ensemble=True, ensemble_opacity=0.4)
     ens = mol.ensemble
     assert ens is not None
 
@@ -240,7 +249,7 @@ def test_ensemble_opacity(tmp_path: Path) -> None:
 def test_ensemble_no_align_preserves_raw_positions(tmp_path: Path) -> None:
     """auto_align=False uses each frame's raw coordinates — no Kabsch."""
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, auto_align=False)
+    mol = load(xyz_path, ensemble=True, auto_align=False)
     ens = mol.ensemble
     assert ens is not None
 
@@ -257,7 +266,7 @@ def test_ensemble_no_align_preserves_raw_positions(tmp_path: Path) -> None:
 def test_ensemble_palette_colors(tmp_path: Path) -> None:
     """Explicit palette → non-None hex colors for all conformers."""
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_color="viridis")
+    mol = load(xyz_path, ensemble=True, ensemble_color="viridis")
     ens = mol.ensemble
     assert ens is not None
 
@@ -267,7 +276,7 @@ def test_ensemble_palette_colors(tmp_path: Path) -> None:
 def test_ensemble_cpk_colors(tmp_path: Path) -> None:
     """'cpk' → no palette override; all conformer colors None (CPK atom colours)."""
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_color="cpk")
+    mol = load(xyz_path, ensemble=True, ensemble_color="cpk")
     ens = mol.ensemble
     assert ens is not None
 
@@ -276,7 +285,7 @@ def test_ensemble_cpk_colors(tmp_path: Path) -> None:
 
 def test_ensemble_single_color_expanded(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_color="#FF0000")
+    mol = load(xyz_path, ensemble=True, ensemble_color="#FF0000")
     ens = mol.ensemble
     assert ens is not None
 
@@ -284,18 +293,57 @@ def test_ensemble_single_color_expanded(tmp_path: Path) -> None:
 
 
 def test_ensemble_reference_frame_nonzero(tmp_path: Path) -> None:
-    """Frame 1 as reference: its positions are unchanged; other frames align onto it."""
-    xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, reference_frame=1)
+    """Selected reference keeps its pose, styling and owned aromatic metadata."""
+    import copy
+
+    import numpy as np
+    from xyzgraph import read_xyz_file
+
+    atoms = read_xyz_file("examples/structures/benzene.xyz")
+    frames = [[(symbol, (x + shift, y, z)) for symbol, (x, y, z) in atoms] for shift in (0.0, 0.1, 0.2)]
+    xyz_path = tmp_path / "aromatic_frames.xyz"
+    _write_multiframe_xyz(xyz_path, frames)
+    mol = load(
+        xyz_path,
+        ensemble=True,
+        reference_frame=1,
+        rebuild=True,
+        ensemble_color="#ff0000",
+        ensemble_opacity=0.35,
+    )
     ens = mol.ensemble
     assert ens is not None
-
     assert ens.reference_idx == 1
-    # Reference frame positions must be exact (no rotation applied)
-    ref_pos_stored = ens.positions[1]
-    # Frame 1 in the file: H=(0.1,0,0), O=(0,0.1,1)
-    assert ref_pos_stored[0, 0] == pytest.approx(0.1)
-    assert ref_pos_stored[1, 1] == pytest.approx(0.1)
+    np.testing.assert_allclose(ens.positions[1], [position for _, position in frames[1]], atol=1e-8, rtol=0)
+    assert ens.conformer_graphs is not None
+    rings_before = [copy.deepcopy(graph.graph["aromatic_rings"]) for graph in ens.conformer_graphs]
+    assert all(rings_before)
+    for idx, graph in enumerate(ens.conformer_graphs):
+        graph.graph["metadata"]["frame"] = idx
+
+    merged = merge_graphs(
+        mol.graph,
+        ens.positions,
+        conformer_colors=ens.colors,
+        conformer_opacities=ens.opacities,
+        conformer_graphs=ens.conformer_graphs,
+        _reference_idx=ens.reference_idx,
+    )
+
+    assert merged.graph["metadata"]["frame"] == 1
+    assert merged.graph["metadata"] is not ens.conformer_graphs[1].graph["metadata"]
+    assert len(merged.graph["aromatic_rings"]) == sum(len(rings) for rings in rings_before)
+    assert [graph.graph["aromatic_rings"] for graph in ens.conformer_graphs] == rings_before
+    for idx in range(len(frames)):
+        nodes = [data for _, data in merged.nodes(data=True) if data["frame_index"] == idx]
+        if idx == ens.reference_idx:
+            assert all(data["molecule_index"] == 0 for data in nodes)
+            assert list(merged)[: len(atoms)] == list(mol.graph)
+            assert all("structure_color" not in data and "structure_opacity" not in data for data in nodes)
+            np.testing.assert_allclose([data["position"] for data in nodes], ens.positions[idx], atol=1e-12)
+        else:
+            assert all(data["structure_color"] == "#ff0000" and data["structure_opacity"] == 0.35 for data in nodes)
+            assert all(data["position"][2] < ens.positions[idx][atom, 2] for atom, data in enumerate(nodes))
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +353,7 @@ def test_ensemble_reference_frame_nonzero(tmp_path: Path) -> None:
 
 def test_merge_graphs_structure(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_color="viridis")
+    mol = load(xyz_path, ensemble=True, ensemble_color="viridis")
     ens = mol.ensemble
     assert ens is not None
 
@@ -376,7 +424,7 @@ def test_merge_graphs_preserves_each_conformers_nci_centroids() -> None:
 def test_merge_graphs_cpk_no_structure_color(tmp_path: Path) -> None:
     """'cpk': merge_graphs sets no structure_color override — renderer falls back to CPK."""
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_color="cpk")
+    mol = load(xyz_path, ensemble=True, ensemble_color="cpk")
     ens = mol.ensemble
     assert ens is not None
 
@@ -386,7 +434,7 @@ def test_merge_graphs_cpk_no_structure_color(tmp_path: Path) -> None:
 
 def test_merge_graphs_bond_color_override(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path, ensemble_color="#FF0000")
+    mol = load(xyz_path, ensemble=True, ensemble_color="#FF0000")
     ens = mol.ensemble
     assert ens is not None
 
@@ -400,7 +448,7 @@ def test_merge_graphs_bond_color_override(tmp_path: Path) -> None:
 def test_merge_graphs_z_nudge(tmp_path: Path) -> None:
     """z_nudge=True offsets conformer z-coords; z_nudge=False leaves them exact."""
     xyz_path = _make_traj(tmp_path)
-    mol = _build_ensemble_molecule(xyz_path)
+    mol = load(xyz_path, ensemble=True)
     ens = mol.ensemble
     assert ens is not None
 
@@ -487,14 +535,40 @@ def test_ensemble_exclude_filters_all_frames(tmp_path: Path) -> None:
 
 
 def test_build_ensemble_with_filtered_reference_filters_trajectory_frames(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
     xyz_path = _make_triatomic_traj(tmp_path)
     ref = _filter_molecule_atoms(load(xyz_path), exclude="2")
+    source = ref._source()
+    ref._source_frame = replace(source, nodes=tuple(reversed(source.nodes)))
 
-    mol = _build_ensemble_molecule(xyz_path, reference_mol=ref)
+    mol = load(xyz_path, ensemble=True, reference_mol=ref)
 
     assert mol.graph.number_of_nodes() == 2
     assert mol.ensemble is not None
     assert mol.ensemble.positions.shape == (3, 2, 3)
+    np.testing.assert_allclose(mol.ensemble.positions[0], [[0, 0, 0], [0, 1, 0]], atol=1e-8)
+
+
+def test_ensemble_unwrap_keeps_unchanged_manual_reference_owned(tmp_path: Path) -> None:
+    from xyzrender import Molecule
+
+    trajectory = tmp_path / "oxygen.xyz"
+    trajectory.write_text(
+        '2\nLattice="10 0 0 0 10 0 0 0 10" multiplicity=3\nO 0 0 0\nO 1.2 0 0\n'
+        '2\nLattice="10 0 0 0 10 0 0 0 10" multiplicity=3\nO 9.7 0 0\nO .9 0 0\n'
+    )
+    source = load(trajectory)
+    assert source.graph.edges[0, 1]["bond_order"] == 2.0
+    reference = Molecule(graph=source.graph, cell_data=source.cell_data)
+    mol = load(trajectory, ensemble=True, reference_mol=reference, auto_align=False)
+    assert mol.graph.edges[0, 1]["bond_order"] == 2.0
+
+    assert isinstance(render(mol, unwrap=True, orient=False), SVGResult)
+
+    assert mol.graph.edges[0, 1]["bond_order"] == 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -515,4 +589,4 @@ def test_ensemble_align_mismatched_atoms() -> None:
 def test_ensemble_align_out_of_range_reference(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
     with pytest.raises(ValueError, match="reference_frame"):
-        _build_ensemble_molecule(xyz_path, reference_frame=99)
+        load(xyz_path, ensemble=True, reference_frame=99)

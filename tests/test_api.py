@@ -129,13 +129,16 @@ def test_render_can_change_a_previous_nci_selection():
     from unittest.mock import patch
 
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=["hb"])
+    original_rings = {frozenset(ring) for ring in mol.graph.graph["aromatic_rings"]}
 
     with patch("xyzrender.renderer.render_svg", return_value="<svg />") as mock_render:
-        render(mol, detect_nci=["pi"], orient=False)
+        render(mol, detect_nci=["pi"], exclude="2", orient=False)
 
     rendered_graph = mock_render.call_args.args[0]
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
     assert nci_types == {"pi_pi_parallel", "pi_pi_t_shaped"}
+    for sites in rendered_graph.graph["nci_centroid_sites"].values():
+        assert frozenset(rendered_graph.nodes[node]["_xyzrender_original_index"] for node in sites) in original_rings
 
 
 def test_load_smiles():
@@ -251,6 +254,102 @@ def test_render_only_keeps_atoms_and_intra_bonds():
 
     assert svg.count("<circle ") == 3
     assert svg.count("<line ") == 2
+
+
+@pytest.mark.parametrize("animated", [False, True])
+@pytest.mark.parametrize("source_kind", ["path", "model", "filtered", "ensemble", "filtered_ensemble"])
+def test_render_unwrap_preserves_full_scaffold_chemistry(tmp_path, monkeypatch, animated, source_kind):
+    import copy
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from xyzrender import readers, render_gif
+    from xyzrender.api import _filter_molecule_atoms
+
+    path = tmp_path / "wrapped_water.xyz"
+    path.write_text('3\nLattice="10 0 0 0 10 0 0 0 10"\nO .2 .2 .2\nH 9.24 .2 .2\nH .2 1.16 .2\n' * 2)
+    ensemble = source_kind in {"ensemble", "filtered_ensemble"}
+    filtered = source_kind in {"filtered", "filtered_ensemble"}
+    mol = None
+    before = None
+    before_atoms = None
+    before_positions = None
+    before_sources = None
+    if source_kind != "path":
+        mol = load(path, ensemble=ensemble)
+        if filtered:
+            mol = _filter_molecule_atoms(mol, only="2")
+        assert mol._input is not None
+        before = mol.copy()
+        before_atoms = copy.deepcopy(mol._input.data.atoms)
+        if mol.ensemble is not None:
+            before_positions = mol.ensemble.positions.copy()
+            before_sources = copy.deepcopy([source.data.atoms for source in mol.ensemble._sources])
+    observed = []
+
+    def capture(graph, config, **kwargs):
+        observed.append(graph)
+        return "<svg/>"
+
+    target = "xyzrender.gif.render_rotation_gif" if animated else "xyzrender.renderer.render_svg"
+    monkeypatch.setattr(target, capture)
+    molecule = path if mol is None else mol
+    with patch("xyzrender.readers.build_source", wraps=readers.build_source) as build:
+        if animated:
+            render_gif(
+                molecule,
+                gif_rot="y",
+                output=tmp_path / "water.gif",
+                unwrap=True,
+                ghosts=False,
+                axes=False,
+                no_cell=True,
+                orient=False,
+            )
+        else:
+            render(molecule, unwrap=True, ghosts=False, axes=False, no_cell=True, orient=False)
+    if source_kind == "path":
+        build.assert_called_once()
+        (source,) = build.call_args.args
+        np.testing.assert_allclose(
+            [p for _, p in source.data.atoms], [[0.2, 0.2, 0.2], [-0.76, 0.2, 0.2], [0.2, 1.16, 0.2]], atol=1e-8
+        )
+    (graph,) = observed
+    expected = [[-0.76, 0.2, 0.2]] if filtered else [[0.2, 0.2, 0.2], [-0.76, 0.2, 0.2], [0.2, 1.16, 0.2]]
+    frame_count = 2 if ensemble else 1
+    assert graph.number_of_nodes() == frame_count * len(expected)
+    for frame in range(frame_count):
+        atoms = [data for _, data in graph.nodes(data=True) if data.get("molecule_index", 0) == frame]
+        positions = np.array([data["position"] for data in atoms])
+        if ensemble:
+            positions[:, 2] += expected[0][2] - positions[0, 2]  # Ignore constant display depth per conformer.
+        np.testing.assert_allclose(positions, expected, atol=1e-8)
+        assert [data["formal_charge"] for data in atoms] == ([0] if filtered else [0, 0, 0])
+        assert [data["valence"] for data in atoms] == ([1] if filtered else [2, 1, 1])
+    assert graph.number_of_edges() == frame_count * (0 if filtered else 2)
+    assert all(
+        {graph.nodes[a]["symbol"], graph.nodes[b]["symbol"]} == {"O", "H"}
+        and graph.nodes[a].get("molecule_index", 0) == graph.nodes[b].get("molecule_index", 0)
+        for a, b in graph.edges
+    )
+    if mol is not None:
+        assert before is not None
+        assert mol._input is not None
+        assert mol.cell_data is not None
+        assert before.cell_data is not None
+        assert list(mol.graph.nodes(data=True)) == list(before.graph.nodes(data=True))
+        assert list(mol.graph.edges(data=True)) == list(before.graph.edges(data=True))
+        assert mol._input.data.atoms == before_atoms
+        np.testing.assert_array_equal(mol.cell_data.lattice, before.cell_data.lattice)
+        if mol.ensemble is not None:
+            np.testing.assert_array_equal(mol.ensemble.positions, before_positions)
+            assert before_sources is not None
+            for source, atoms in zip(mol.ensemble._sources, before_sources, strict=True):
+                assert source.data.atoms == atoms
+                assert source.cell_data is not None
+                np.testing.assert_array_equal(source.cell_data.lattice, np.eye(3) * 10)
+                np.testing.assert_array_equal(source.cell_data.cell_origin, np.zeros(3))
 
 
 def test_filtered_graph_selectors_use_original_indices():
@@ -697,6 +796,69 @@ def test_render_prebuilt_config_reuse(caffeine, ethanol):
     cfg.gradient_bands = 1
     with pytest.raises(ValueError, match="gradient_bands"):
         render(ethanol, config=cfg)
+
+
+@pytest.mark.parametrize("animated", [False, True])
+@pytest.mark.parametrize("vector_input", ["config", "argument"])
+def test_preparation_preserves_caller_regions_and_vectors(animated, vector_input, tmp_path):
+    """Both API paths own the state that region binding and HKL orientation write."""
+    import numpy as np
+
+    from xyzrender import render_gif
+    from xyzrender.types import VectorArrow
+
+    mol = load(STRUCTURES / "caffeine_cell.xyz")
+    cfg = build_config("flat")
+    arrow = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.zeros(3))
+    cfg.vectors = [arrow] if vector_input == "config" else []
+    vector = [arrow] if vector_input == "argument" else None
+    if animated:
+        render_gif(
+            mol,
+            gif_rot="y",
+            rot_frames=2,
+            output=tmp_path / "owned.gif",
+            config=cfg,
+            vector=vector,
+            axis="110",
+            axes=False,
+            ghosts=False,
+            orient=False,
+            regions=[("1-3", "flat")],
+        )
+    else:
+        render(
+            mol,
+            config=cfg,
+            vector=vector,
+            axis="110",
+            axes=False,
+            ghosts=False,
+            orient=False,
+            regions=[("1-3", "flat")],
+        )
+    assert cfg.style_regions == []
+    assert len(cfg.vectors) == (1 if vector_input == "config" else 0)
+    assert np.array_equal(arrow.vector, [1.0, 0.0, 0.0])
+    assert np.array_equal(arrow.origin, np.zeros(3))
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+def test_source_style_uses_covalent_ligands(decorated):
+    """Preloaded NCI decoration must not change source-domain ligand selection."""
+    from xyzrender.api import _prepare_source_style
+
+    graph = nx.Graph()
+    for node, symbol in enumerate(("Fe", "N", "O")):
+        graph.add_node(node, symbol=symbol, position=(float(node), 0.0, 0.0))
+    graph.add_edges_from([(0, 1), (1, 2)])
+    if decorated:
+        graph.add_edge(0, 2, NCI=True)
+    cfg = _prepare_source_style("flat", Molecule(graph), highlight="L", glow="L", regions=[("L", "flat")])
+    assert cfg.highlight_groups[0].indices == [1]
+    assert cfg.glow_indices == [1]
+    assert cfg.style_regions[0].indices == [1]
+    assert graph.has_edge(0, 2) == decorated
 
 
 def test_render_prebuilt_config_with_overlay(caffeine):
