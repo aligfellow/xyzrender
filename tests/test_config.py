@@ -6,6 +6,8 @@ import tempfile
 import pytest
 
 from xyzrender import build_config
+from xyzrender.config import build_render_config, load_config
+from xyzrender.types import OverlayConfig, RenderConfig
 
 
 def test_default_preset_has_gradient_and_fog():
@@ -85,9 +87,13 @@ def test_custom_json_file():
     assert smooth.gradient_bands == 4
 
 
-def test_kwarg_overrides_preset():
+@pytest.mark.parametrize("base_kind", ["name", "mapping", "typed"])
+def test_kwarg_overrides_preset(base_kind):
     """Explicit kwargs win over preset values."""
-    cfg = build_config("default", gradient=False, gradient_bands=2, canvas_size=400)
+    base = "default" if base_kind == "name" else load_config("default")
+    if base_kind == "typed":
+        base = build_config(base)
+    cfg = build_config(base, gradient=False, gradient_bands=2, canvas_size=400, bond_color="teal", ts_dash="2,3")
     assert cfg.gradient is False
     assert cfg.gradient_bands == 2
     assert cfg.canvas_size == 400
@@ -99,6 +105,49 @@ def test_kwarg_overrides_preset():
     assert banded.hide_h is False
     assert build_config("cartoon", no_hy=True).hide_h is True
     assert build_config("cartoon", gradient=True).gradient is True
+    assert cfg.bond_color == "#008080"
+    assert cfg.ts_dash == (2.0, 3.0)
+    assert cfg.bond_color_by_element is False
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_omission_preserves_base_and_false_disables(typed):
+    flags = dict.fromkeys(("transparent", "hide_bonds", "haptic", "show_indices", "cbar", "cmap_symm", "dof"), True)
+    definition = {**flags, "auto_orient": False, "hide_h": False}
+    base = build_config(definition) if typed else definition
+    inherited = build_config(base)
+    disabled = build_config(
+        base,
+        transparent=False,
+        hide_bonds=False,
+        haptic=False,
+        show_indices=False,
+        cbar=False,
+        cmap_symm=False,
+        dof=False,
+    )
+    assert all(getattr(inherited, name) is True for name in flags)
+    assert all(getattr(disabled, name) is False for name in flags)
+    assert inherited.auto_orient is False
+    assert inherited.hide_h is False
+    assert all((getattr(base, name) if isinstance(base, RenderConfig) else base[name]) is True for name in flags)
+
+
+def test_factory_normalizes_only_incoming_overrides_and_owns_working_state():
+    # A raw alias must not outrank an explicitly supplied canonical field.
+    assert build_render_config({"mo_blur": 0.8}, {"mo_blur_sigma": 0.2}).mo_blur_sigma == 0.2
+    assert build_config({"mo_blur_sigma": 0.2}).mo_blur_sigma == 0.2
+    assert build_config({"overlay": None}).overlay == OverlayConfig()
+    base = build_config("default")
+    overlay = OverlayConfig(color="teal")
+    result = build_render_config(base, {"overlay": overlay, "background": "ivory"})
+    assert result.background == "#fffff0"
+    assert result.overlay.color == "teal"  # typed values are already admitted
+    assert result.overlay is not overlay
+    assert result.vectors is not base.vectors
+    assert result.annotations is not base.annotations
+    assert result.style_regions is not base.style_regions
+    assert base.background == "#ffffff"
 
 
 def test_named_colors_resolved_to_hex():
@@ -135,3 +184,49 @@ def test_build_config_returns_render_config():
 def test_invalid_gradient_settings_rejected_at_config_edge(field, value):
     with pytest.raises(ValueError, match="gradient"):
         build_config("default", **{field: value})
+
+
+def test_build_config_orient_param():
+    cfg_off = build_config("default", orient=False)
+    assert cfg_off.auto_orient is False
+    cfg_on = build_config("default", orient=True)
+    assert cfg_on.auto_orient is True
+
+
+def test_build_config_ts_and_nci_bonds():
+    """build_config expects 0-indexed pairs (internal convention)."""
+    pairs = [(0, 4)]
+    cfg = build_config("default", ts_bonds=pairs, nci_bonds=[(1, 6)])
+    pairs.clear()
+    assert cfg.ts_bonds == [(0, 4)]
+    assert cfg.nci_bonds == [(1, 6)]
+
+
+def test_build_config_nci_bond_color():
+    cfg = build_config("default", nci_color="magenta")
+    assert cfg.nci_color == "#ff00ff"
+
+
+def test_build_config_ts_bond_color():
+    cfg = build_config("default", ts_color="cyan")
+    assert cfg.ts_color == "#00ffff"
+
+
+def test_build_config_vdw_indices():
+    cfg_all = build_config("default", vdw_indices=[])
+    assert cfg_all.vdw_indices == []
+    cfg_sel = build_config("default", vdw_indices=[0, 2])
+    assert cfg_sel.vdw_indices == [0, 2]
+    cfg_off = build_config("default")
+    assert cfg_off.vdw_indices is None
+
+
+def test_build_config_show_indices():
+    cfg = build_config("default", show_indices=True, idx_format="s")
+    assert cfg.show_indices is True
+    assert cfg.idx_format == "s"
+
+
+def test_build_config_cmap_range():
+    cfg = build_config("default", cmap_range=(-1.0, 1.0))
+    assert cfg.cmap_range == (-1.0, 1.0)

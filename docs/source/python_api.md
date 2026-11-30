@@ -384,7 +384,7 @@ render(mol2, config=cfg, ts_bonds=[(1, 6)])     # per-render overlay on shared s
 render_gif("mol.xyz", gif_rot="y", config=cfg)
 ```
 
-For fields not exposed as `build_config()` kwargs (`vdw_interlocking`, `surface_style`, `skeletal_label_color`, the `overlay` block, …), set them in your JSON file or mapping, or mutate the `RenderConfig` directly afterwards: `cfg.surface_style = "mesh"`. With preset inputs, explicit render style kwargs override the merged preset values. A pre-built `RenderConfig` already has resolved style: change its style fields directly, while named source requests still apply at render time. An omitted `cmap_palette` preserves the preset palette.
+For fields not exposed as `build_config()` kwargs (`vdw_interlocking`, `skeletal_label_color`, the `overlay` block, …), set them in your JSON file or mapping, or edit the `RenderConfig` directly afterwards. Explicit render style kwargs override matching fields for every config form, including a pre-built `RenderConfig`; omitted kwargs preserve the base. For example, `render(mol, config=cfg, surface_style="mesh")` changes that render without changing `cfg`. Named source requests still bind at render time. An omitted `cmap_palette` preserves the base palette.
 
 Manual TS pairs take precedence over automatic TS detection, including pairs
 supplied by a preset. Passing `ts_bonds=[]` explicitly suppresses detection.
