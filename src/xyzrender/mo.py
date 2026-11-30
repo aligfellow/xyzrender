@@ -22,6 +22,7 @@ from xyzrender.contours import (
     project_region_to_contours,
     render_lobe_svg,
 )
+from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -117,12 +118,7 @@ def _project_lobe_2d(
     lobe_vals = values_flat[lobe.flat_indices]
 
     # Rotate only this lobe's positions
-    if rot is not None:
-        if atom_centroid is not None:
-            lobe_pos -= atom_centroid
-        lobe_pos = lobe_pos @ rot.T
-        if target_centroid is not None:
-            lobe_pos += target_centroid
+    lobe_pos = transform_points(lobe_pos, rot, atom_centroid, target_centroid)
 
     # Bin lobe values into a 2D grid (max-intensity for pos, min for neg)
     grid_2d = np.zeros((resolution, resolution))
@@ -222,12 +218,7 @@ def build_mo_contours(
         x_min, x_max, y_min, y_max = fixed_bounds
     else:
         corners = cube_corners_ang(cube)
-        if rot is not None:
-            if atom_centroid is not None:
-                corners = corners - atom_centroid
-            corners = corners @ rot.T
-            if target_centroid is not None:
-                corners = corners + target_centroid
+        corners = transform_points(corners, rot, atom_centroid, target_centroid)
         x_min, x_max = float(corners[:, 0].min()), float(corners[:, 0].max())
         y_min, y_max = float(corners[:, 1].min()), float(corners[:, 1].max())
         x_pad = (x_max - x_min) * 0.01 + 1e-9

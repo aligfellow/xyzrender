@@ -306,15 +306,13 @@ def test_auto_orient_runs_after_atom_filter(monkeypatch):
 
     seen_shapes = []
 
-    def fake_pca_orient(pos, *args, **kwargs):
+    original = renderer.pca_transform
+
+    def record_pca_fit(pos, *args, **kwargs):
         seen_shapes.append(pos.shape)
-        if kwargs.get("return_matrix"):
-            import numpy as np
+        return original(pos, *args, **kwargs)
 
-            return pos, np.eye(3)
-        return pos
-
-    monkeypatch.setattr(renderer, "pca_orient", fake_pca_orient)
+    monkeypatch.setattr(renderer, "pca_transform", record_pca_fit)
 
     render(_linear_test_molecule(), only="1-3")
 

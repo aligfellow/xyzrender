@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import networkx as nx
 import numpy as np
+import pytest
 
 from xyzrender.types import CellData
 from xyzrender.utils import pca_matrix, pca_orient
@@ -111,26 +112,25 @@ def test_priority_pairs_influence_orientation():
 # ---------------------------------------------------------------------------
 
 
-def test_molecule_orient_preserves_centroid_relative_fractional_coords():
-    """Fractional coords relative to the molecular centroid must survive a
-    rotation — atoms and lattice were rotated by the same matrix."""
+@pytest.mark.parametrize("with_cell", [False, True])
+@pytest.mark.parametrize("saved_camera", [False, True])
+def test_molecule_pose_preserves_fractional_coordinates(with_cell, saved_camera):
+    """PCA and saved cameras keep atoms and both lattice stores in one frame."""
     from xyzrender.api import Molecule
 
-    graph, lat0, _ = _build_periodic_graph()
-    pos_before = _positions(graph)
-    centroid_before = pos_before.mean(axis=0)
-    frac_before = (pos_before - centroid_before) @ np.linalg.inv(lat0)
-
-    mol = Molecule(graph=graph, cell_data=CellData(lattice=lat0.copy()))
-    mol.orient()
-    assert mol.cell_data is not None
-
-    pos_after = _positions(mol.graph)
-    centroid_after = pos_after.mean(axis=0)
-    rotated_lat = np.asarray(mol.cell_data.lattice, dtype=float)
-    frac_after = (pos_after - centroid_after) @ np.linalg.inv(rotated_lat)
-
-    assert np.allclose(frac_after, frac_before, atol=1e-9)
+    graph, lattice, origin = _build_periodic_graph()
+    fractional = (_positions(graph) - origin) @ np.linalg.inv(lattice)
+    cell = CellData(lattice=lattice.copy(), cell_origin=origin.copy()) if with_cell else None
+    mol = Molecule(graph=graph, cell_data=cell)
+    if saved_camera:
+        mol._apply_camera(np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+    else:
+        mol.orient()
+    after = (_positions(graph) - graph.graph["lattice_origin"]) @ np.linalg.inv(graph.graph["lattice"])
+    assert np.allclose(after, fractional, atol=1e-9)
+    if cell is not None:
+        assert np.array_equal(cell.lattice, graph.graph["lattice"])
+        assert np.array_equal(cell.cell_origin, graph.graph["lattice_origin"])
 
 
 def test_molecule_orient_syncs_lattice_storage_locations():
