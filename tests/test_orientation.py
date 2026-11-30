@@ -238,18 +238,23 @@ def test_molecule_copy_isolates_mutations():
 # ---------------------------------------------------------------------------
 
 
-def test_molecule_oriented_flag_suppresses_pca_in_render():
-    """``mol.oriented = True`` short-circuits PCA in render(), protecting
-    callers that orient via the interactive viewer first."""
+@pytest.mark.parametrize("orient", [None, False, True])
+@pytest.mark.parametrize("surface", [False, True])
+def test_render_resolves_view_request_before_drawing(orient, surface):
+    """Known views survive omission; an explicit automatic request applies."""
     from xyzrender.api import load, render
 
-    mol = load(str(_STRUCTURES / "caffeine.xyz"))
-    pos_before = _positions(mol.graph)
+    mol = load(_STRUCTURES / "caffeine_dens.cube")
+    mol._apply_camera(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    before = _positions(mol.graph)
 
-    mol.oriented = True
-    render(mol)
+    with patch("xyzrender.renderer._paint_svg", return_value="<svg />") as painter:
+        render(mol, dens=surface, orient=orient)
 
-    assert np.allclose(_positions(mol.graph), pos_before, atol=1e-12)
+    expected = pca_orient(before) if orient else before
+    np.testing.assert_allclose(_positions(painter.call_args.args[0].graph), expected, atol=1e-10)
+    np.testing.assert_array_equal(_positions(mol.graph), before)
+    assert mol.oriented
 
 
 def test_render_does_not_mutate_caller_molecule_graph():
@@ -290,7 +295,7 @@ def _normalise_layout(xy: np.ndarray) -> np.ndarray:
     return normed[np.lexsort((normed[:, 1], normed[:, 0]))]
 
 
-def _capture_gif_frame_svg(mol_path: str, **render_gif_kw) -> str:
+def _capture_gif_frame_svg(molecule: str | Molecule, **render_gif_kw) -> str:
     """Render a 1-frame rotation GIF; return the SVG passed to PNG conversion.
 
     Forces serial rendering (multiprocessing workers don't see monkey-patches)
@@ -318,16 +323,16 @@ def _capture_gif_frame_svg(mol_path: str, **render_gif_kw) -> str:
         patch("xyzrender.gif._collect_jobs", side_effect=_serial),
         patch("xyzrender.gif._stitch_gif", lambda *a, **kw: None),
     ):
-        render_gif(mol_path, gif_rot="y", rot_frames=1, output="/tmp/_unused.gif", **render_gif_kw)
+        render_gif(molecule, gif_rot="y", rot_frames=1, output="/tmp/_unused.gif", **render_gif_kw)
     assert captured, "no SVG captured from GIF frame 0"
     return captured[0]
 
 
-def _assert_static_matches_gif_frame0(path: str, **kw) -> None:
+def _assert_static_matches_gif_frame0(molecule: str | Molecule, **kw) -> None:
     from xyzrender import render
 
-    static_svg = str(render(path, **kw))
-    frame_svg = _capture_gif_frame_svg(path, **kw)
+    static_svg = str(render(molecule, **kw))
+    frame_svg = _capture_gif_frame_svg(molecule, **kw)
     s = _normalise_layout(_atom_xy(static_svg))
     f = _normalise_layout(_atom_xy(frame_svg))
     assert s.shape == f.shape, f"atom count differs: static={s.shape}, frame={f.shape}"
@@ -342,8 +347,12 @@ def test_integration_static_matches_gif_frame0_mo_surface():
 
 
 def test_integration_static_matches_gif_frame0_dens_surface():
-    """Density surface across the full render pipeline."""
-    _assert_static_matches_gif_frame0(str(_STRUCTURES / "caffeine_dens.cube"), dens=True)
+    """An explicit new view is shared by static and GIF surface consumers."""
+    from xyzrender import load
+
+    mol = load(_STRUCTURES / "caffeine_dens.cube")
+    mol._apply_camera(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    _assert_static_matches_gif_frame0(mol, dens=True, orient=True)
 
 
 def test_integration_static_matches_gif_frame0_overlay_with_align_atoms():

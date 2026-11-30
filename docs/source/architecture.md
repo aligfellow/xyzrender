@@ -45,6 +45,24 @@ such as suppressing bond orders for periodic/ensemble rendering, apply to both
 parent and region styles after binding. Projection does not reinterpret these
 decisions.
 
+Fitting and paint consume the same bound atom and bond widths, including local
+regions and structure overrides. A global width does not disable a positive
+local bond width or an outline-only bond. Static and full-orbit GIF fits use `scene_bounds`; its padding
+is conservative and retains hidden atoms, rather than measuring text or glow.
+Primary atoms and selected VdW overlays both contribute to the footprint. The
+overlay's independent outline width is bound once, retaining its global fallback.
+Ball-and-stick outlines can precede atom discs; skeletal bonds have one emission
+phase, independently of the configured atom scale.
+An atom fill requests its SVG material when drawn. Only requested circle
+materials receive shared definitions; interlock polygons keep their own geometry.
+
+The API resolves saved-camera admission before source binding and settles the
+automatic-view request before fitting. Fit policies choose physical atoms, TS
+priority and minimum node count; they do not veto an explicit request because
+the model already has a view. Dynamic producers retain their actual source pose
+for cells and companions even when a new view is requested. Standalone public
+surface helpers retain their own known-view default at that input edge.
+
 The retained values describe different data, rather than successive validity flags:
 
 | Value | Responsibility |
@@ -101,6 +119,13 @@ rotation remain unsupported; retained frame cells do not enable those features.
 ## Index domains
 
 These are separate compatibility contracts; one index convention cannot replace them all.
+Drawing graphs require contiguous integer IDs `0..n-1`; insertion order does
+not define those IDs. Conversion to `DrawingScene` checks that domain once,
+orders nodes by ID, and supplies those same rows to projection and fixed motion.
+Diffusion generates its frames from that drawing graph. Graph priority pairs
+are converted to full position rows before PCA applies its fit mask.
+Noncontiguous external graphs can enter through
+selection, which relabels them; unfiltered arbitrary graph keys remain unsupported.
 Filtering preserves existing public labels, or integer input node IDs when no
 labels were supplied, independently of insertion order. Physical frame rows
 remain a separate correspondence and are not used to relabel user requests.
