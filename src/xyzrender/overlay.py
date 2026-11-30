@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -227,10 +228,7 @@ def merge_graphs(
 
     n1 = mol1_graph.number_of_nodes()
     merged = nx.Graph()
-    merged.graph.update(mol1_graph.graph)
-    # Fresh list so merge_aromatic_rings can extend it without mutating mol1_graph.
-    if "aromatic_rings" in mol1_graph.graph:
-        merged.graph["aromatic_rings"] = [set(r) for r in mol1_graph.graph["aromatic_rings"]]
+    merged.graph.update(copy.deepcopy(mol1_graph.graph))
 
     mol1_ids = _node_list(mol1_graph)
     mol1_map = {nid: nid for nid in mol1_ids}

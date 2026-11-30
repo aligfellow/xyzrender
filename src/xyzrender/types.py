@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import base64
+import copy
+import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
+from xyzrender.utils import RigidTransform, axis_angle_matrix, pca_transform
+
 if TYPE_CHECKING:
     import os
 
+    import networkx as nx
+
     from xyzrender.annotations import Annotation
     from xyzrender.contours import SurfaceContours
+    from xyzrender.cube import CubeData
     from xyzrender.esp import ESPSurface
     from xyzrender.nci import NCIContours
+    from xyzrender.parsers import MolData
 
 
 class BondStyle(Enum):
@@ -83,6 +91,329 @@ class CellData:
 
     lattice: np.ndarray  # shape (3, 3), rows = a, b, c in Å
     cell_origin: np.ndarray = field(default_factory=lambda: np.zeros(3))  # (3,) in Å
+
+
+@dataclass(frozen=True, eq=False)
+class SourceInput:
+    """Canonical Angstrom builder input and resolved intent, retained read-only.
+
+    File bonds, charges, colors and camera stay on the existing MolData.
+    Physical preparation replaces this input when geometry changes. Its atoms
+    and cell stay in the same source frame; consumers must not mutate them.
+    """
+
+    data: MolData
+    charge: int | None = 0
+    multiplicity: int | None = None
+    kekule: bool = False
+    rebuild: bool = False
+    quick: bool = False
+    cell_data: CellData | None = None
+    nci_types: frozenset[str] | None = frozenset()
+
+    def __deepcopy__(self, memo):
+        """Share parsed input while graph and cell preparation stay owned."""
+        return self
+
+    @property
+    def chemistry(self) -> tuple:
+        """Describe inputs that must agree before a graph can be shared.
+
+        Coordinates and cells may vary within one topology policy. Atom order,
+        electronic state and effective file chemistry may not.
+        """
+        file_bonds = None if self.rebuild else self.data.bonds
+        return (
+            tuple(symbol for symbol, _ in self.data.atoms),
+            self.charge,
+            self.multiplicity,
+            self.kekule,
+            self.quick,
+            file_bonds,
+            self.data.formal_charges if file_bonds is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class SourceFrame:
+    """Physical source atoms, node correspondence and known model pose.
+
+    Loaded geometry and correspondence are trusted. Supported API operations
+    compose the known pose or remap rows; replacing geometry requires a new
+    source binding. Controlled non-rigid preparation rebases the physical
+    source while independently invalidating the original volume.
+    """
+
+    atoms: tuple[tuple[str, tuple[float, float, float]], ...]
+    nodes: tuple[tuple[int, int], ...]
+    pose: RigidTransform
+    volume_compatible: bool = True
+
+    @classmethod
+    def from_graph(
+        cls,
+        graph: nx.Graph,
+        *,
+        atoms: list[tuple[str, tuple[float, float, float]]] | None = None,
+        volume_compatible: bool = True,
+    ) -> SourceFrame:
+        """Bind owned physical source geometry before controlled preparation."""
+        real = [(node, data) for node, data in graph.nodes(data=True) if data.get("symbol") != "*"]
+        return cls(
+            tuple(atoms) if atoms is not None else tuple((data["symbol"], tuple(data["position"])) for _, data in real),
+            tuple((node, row) for row, (node, _) in enumerate(real)),
+            RigidTransform(np.eye(3), np.zeros(3), np.zeros(3)),
+            volume_compatible,
+        )
+
+    def moved(self, after: RigidTransform) -> SourceFrame:
+        """Compose API-owned motion with the known source pose."""
+        return replace(self, pose=self.pose.then(after))
+
+    def remapped(self, node_map: dict[int, int]) -> SourceFrame:
+        """Retain full source geometry and remap surviving nodes after filtering."""
+        return replace(self, nodes=tuple((node_map[node], row) for node, row in self.nodes if node in node_map))
+
+    def volume_pose(self, cube: CubeData) -> RigidTransform:
+        """Register an attached volume to the source, then use the known pose.
+
+        An external source frame uses the legacy best fit once at this
+        explicit attachment boundary; it need not be exactly congruent.
+        A volume already in the source frame needs no fit, including for
+        single atoms and collinear structures whose roll cannot be inferred.
+        Returned centers use the full cube atom centroid for surface bounds.
+        """
+        if not self.volume_compatible:
+            raise ValueError("Source-volume pose was invalidated by non-rigid physical preparation")
+        if len(cube.atoms) != len(self.atoms) or any(a[0] != b[0] for a, b in zip(cube.atoms, self.atoms, strict=True)):
+            raise ValueError("Surface volume and molecular source must have matching atom identities and order")
+        original = np.array([position for _, position in cube.atoms], dtype=float)
+        source = np.array([position for _, position in self.atoms], dtype=float)
+        pose = self.pose
+        if not np.allclose(original, source, atol=1e-6, rtol=0):
+            registration = RigidTransform.fit(original, source)
+            pose = registration.then(pose)
+        centroid = original.mean(axis=0)
+        return RigidTransform(pose.rotation, centroid, pose.points(centroid))
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class EnsembleFrames:
+    """Per-conformer data for an ensemble loaded with ``load(ensemble=True)``.
+
+    Kept separate from ``Molecule.graph`` (which holds only the reference frame)
+    so the graph always represents a single n_atoms structure regardless of
+    ensemble size.  Consumers (render, render_gif) build the merged multi-
+    conformer graph lazily from these arrays.
+
+    Attributes
+    ----------
+    positions:
+        Stacked conformer positions, shape ``(n_conformers, n_atoms, 3)``.
+        Frames use model coordinates after the requested alignment/view.
+        Canonical source records and known per-frame poses remain separate.
+        Contiguous memory allows vectorised rotation across all conformers
+        simultaneously (single matmul for GIF frames).
+    colors:
+        Resolved hex color string per conformer (``None`` = use CPK).
+    opacities:
+        Per-conformer opacity override (``None`` = fully opaque).
+    conformer_graphs:
+        Optional per-frame graphs for rebuilt topology or independently
+        detected NCI interactions.  ``None`` means all frames share the
+        reference topology.
+    reference_idx:
+        Index into *positions* / *colors* / *opacities* that is the reference.
+        Display realization makes this frame primary without reordering sources.
+    """
+
+    positions: np.ndarray  # shape (n_conformers, n_atoms, 3)
+    colors: list[str | None]  # per-conformer hex color
+    opacities: list[float | None]  # per-conformer opacity
+    conformer_graphs: list[nx.Graph] | None = None
+    reference_idx: int = 0
+    _sources: tuple[SourceInput, ...] = field(default=(), init=False, repr=False, compare=False)
+    _auto_align: bool = field(default=True, init=False, repr=False, compare=False)
+    _align_atoms: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
+    _nci_types: frozenset[str] | None = field(default=frozenset(), init=False, repr=False, compare=False)
+    _poses: tuple[RigidTransform, ...] = field(default=(), init=False, repr=False, compare=False)
+
+
+@dataclass
+class Molecule:
+    """Container for a loaded molecular structure.
+
+    Obtain via :func:`load`.  Pass directly to :func:`render` or
+    :func:`render_gif` to avoid re-parsing the file.
+
+    For ensemble molecules (``load(ensemble=True)``), ``graph`` holds only the
+    reference conformer (n_atoms nodes).  The full per-conformer data lives in
+    ``ensemble``; the merged multi-conformer graph is built lazily at render time.
+
+    Loaded source geometry is maintained by API operations. Declare externally
+    edited raw geometry with a new ``Molecule(graph=...)`` before using it.
+    """
+
+    graph: nx.Graph
+    cube_data: CubeData | None = None
+    cell_data: CellData | None = None
+    oriented: bool = False
+    ensemble: EnsembleFrames | None = None
+    _source_frame: SourceFrame | None = field(default=None, init=False, repr=False, compare=False)
+    _input: SourceInput | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def lattice(self) -> np.ndarray | None:
+        """Crystal lattice as a 3x3 numpy array, or ``None`` if non-periodic."""
+        return self.cell_data.lattice if self.cell_data is not None else None
+
+    def copy(self) -> "Molecule":
+        """Deep-copy the parts that ``render()`` must not mutate.
+
+        Graph and cell_data are deep-copied; cube_data and ensemble frames are
+        read-only after parsing and are shared, as is the parsed source input.
+        Encapsulates the contract from
+        MEMORY.md (render must never mutate caller's mol).
+        """
+        result = copy.copy(self)
+        result.graph = copy.deepcopy(self.graph)
+        result.cell_data = copy.deepcopy(self.cell_data)
+        return result
+
+    def _source(self) -> SourceFrame:
+        """Retain source identity before controlled geometry preparation."""
+        if self._source_frame is None:
+            self._source_frame = SourceFrame.from_graph(self.graph)
+        return self._source_frame
+
+    def _apply_pose(self, pose: RigidTransform, *, positions: np.ndarray | None = None) -> None:
+        """API-owned geometry application keeps source provenance with the model."""
+        source = self._source()
+        if self.ensemble is not None:
+            from xyzrender.ensemble import _move_ensemble
+
+            self.ensemble = _move_ensemble(self.ensemble, pose, self.graph)
+        pose.apply(self.graph, self.cell_data, positions=positions)
+        self._source_frame = source.moved(pose)
+
+    def _surface_pose(self, cube: CubeData) -> RigidTransform:
+        """Register an attached volume against the trusted physical source."""
+        return self._source().volume_pose(cube)
+
+    def orient(
+        self,
+        *,
+        tilt_degrees: float | None = None,
+        priority_pairs: list[tuple[int, int]] | None = None,
+        force: bool = False,
+        return_transform: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """PCA-orient atoms, lattice, and ``graph['lattice']`` atomically.
+
+        Idempotent: no-op when ``self.oriented`` is True unless ``force=True``.
+        Atoms are written back centred at the origin (mean = 0).  Ghost nodes
+        (``symbol == "*"``, NCI dummies) are excluded from the PCA fit so they
+        don't bias the orientation.  Lattice direction vectors and the cell
+        origin are rotated together and synced across ``cell_data`` and
+        ``graph['lattice']`` / ``graph['lattice_origin']``.
+
+        When *return_transform* is True, returns ``(rot, fit_centroid)`` so a
+        caller (e.g. overlay setup) can mirror the same rigid transform onto
+        a second molecule.
+        """
+        if self.oriented and not force:
+            return None
+
+        node_ids = list(self.graph.nodes())
+        if not node_ids:
+            self.oriented = True
+            return None
+
+        pos = np.array([self.graph.nodes[i]["position"] for i in node_ids], dtype=float)
+        _, fit_mask = self._fit_centroid(node_ids, pos)
+
+        pose = pca_transform(pos, priority_pairs=priority_pairs, fit_mask=fit_mask)
+        if tilt_degrees is not None:
+            rx = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
+            pose = RigidTransform(rx @ pose.rotation, pose.source_center, pose.target_center)
+        self._apply_pose(pose, positions=pos)
+        self.oriented = True
+        return (pose.rotation.copy(), pose.source_center.copy()) if return_transform else None
+
+    def _fit_centroid(self, node_ids: list, pos: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """Centroid of the real atoms, plus the mask that selects them.
+
+        Ghost nodes (``symbol == "*"``, NCI dummies) are excluded so they can't
+        bias an orientation fit.  The mask is ``None`` when every node is real.
+        """
+        atom_mask = np.array([self.graph.nodes[i].get("symbol") != "*" for i in node_ids])
+        fit_mask = atom_mask if not atom_mask.all() else None
+        return (pos[fit_mask] if fit_mask is not None else pos).mean(axis=0), fit_mask
+
+    def _apply_camera(self, rotation: np.ndarray, *, source_center: np.ndarray | None = None) -> None:
+        """Rotate into a camera frame read from the file and mark oriented.
+
+        Used for the CJSON ``properties.modelView`` matrix. The selected pivot
+        maps to the origin. By default it is the real-atom centroid, as in
+        :meth:`orient`; an explicit source center preserves the saved-view
+        pivot when physical preparation moves atoms.
+        """
+        node_ids = list(self.graph.nodes())
+        if not node_ids:
+            self.oriented = True
+            return
+
+        pos = np.array([self.graph.nodes[i]["position"] for i in node_ids], dtype=float)
+        centroid = source_center
+        if centroid is None:
+            centroid, _ = self._fit_centroid(node_ids, pos)
+        self._apply_pose(RigidTransform(rotation, centroid, np.zeros(3)), positions=pos)
+        self.oriented = True
+        logger.info("Applied saved camera orientation from file")
+
+    def to_xyz(self, path: str | os.PathLike, title: str = "") -> None:
+        """Write the molecule to an XYZ file.
+
+        If the molecule carries ``cell_data`` (e.g. loaded with ``cell=True``
+        or ``crystal=...``), the file is written in extXYZ format with a
+        ``Lattice=`` header so it can be reloaded with ``load(..., cell=True)``.
+        Ghost (periodic image) atoms are excluded.
+
+        Parameters
+        ----------
+        path:
+            Output path — should end with ``.xyz``.
+        title:
+            Comment line written as the second line of the file.
+        """
+        if not path or not str(path).strip():
+            msg = "to_xyz: output path cannot be empty"
+            raise ValueError(msg)
+        if not str(path).lower().endswith(".xyz"):
+            logger.warning("to_xyz: output path does not end with .xyz: %s", path)
+        nodes = [(i, self.graph.nodes[i]) for i in self.graph.nodes() if self.graph.nodes[i].get("symbol", "") != "*"]
+
+        lines: list[str] = [f"{len(nodes)}\n"]
+
+        if self.cell_data is not None:
+            lat = self.cell_data.lattice  # shape (3, 3), rows = a, b, c in Å
+            flat = " ".join(f"{v:.10g}" for v in lat.ravel())
+            header = f'Lattice="{flat}" Properties=species:S:1:pos:R:3'
+            if title:
+                header = f"{header} # {title}"
+            lines.append(header + "\n")
+        else:
+            lines.append((title or "") + "\n")
+
+        for _, data in nodes:
+            sym = data["symbol"]
+            x, y, z = data["position"]
+            lines.append(f"{sym:<3} {x:15.8f} {y:15.8f} {z:15.8f}\n")
+
+        Path(path).write_text("".join(lines))
 
 
 # ---------------------------------------------------------------------------

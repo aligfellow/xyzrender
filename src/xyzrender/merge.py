@@ -21,11 +21,15 @@ merge bookkeeping.
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from xyzrender.colors import Color, bond_color_from_atom
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import networkx as nx
     import numpy as np
 
@@ -34,6 +38,102 @@ if TYPE_CHECKING:
 # overlay (constant) and ensemble (conformer index) but shared as a single
 # constant so the two paths agree on the magnitude.
 _Z_NUDGE: float = -1e-3
+
+
+def select_graph(graph: nx.Graph, keep_nodes: Iterable[int]) -> tuple[nx.Graph, dict[int, int]]:
+    """Own a selected graph and translate its consumed atom-index metadata.
+
+    Labels belong to this graph, including its local NCI/haptic dummy labels. The
+    request is never expanded: derived interactions/centroids are trimmed when
+    their complete participants are absent. Other conformers must supply their
+    own dummy labels. Remaining nodes retain insertion order, with one map to
+    contiguous IDs; original-source index attributes deliberately stay unchanged.
+    """
+    import networkx as nx
+
+    keep = set(keep_nodes)
+    unknown = keep - graph.nodes
+    if unknown:
+        raise ValueError(f"Graph selection references unknown nodes: {sorted(unknown)}")
+    sites = graph.graph.get("nci_centroid_sites", {})
+    centroids = set(graph.graph.get("nci_centroid", ())) | sites.keys()
+    keep -= centroids - sites.keys()
+    for key in ("nci_centroid_sites", "haptic_centroid_sites"):
+        keep -= {cid for cid, atoms in graph.graph.get(key, {}).items() if not atoms or not set(atoms) <= keep}
+    by_site = {tuple(sorted(atoms)): cid for cid, atoms in sites.items() if cid in keep}
+
+    def endpoint(site: tuple[int, ...]) -> int | None:
+        return site[0] if len(site) == 1 else by_site.get(tuple(sorted(site)))
+
+    interactions = []
+    active_edges: dict[frozenset[int], list[str]] = {}
+    active_centroids = set()
+    for interaction in graph.graph.get("ncis", ()):
+        participants = (*interaction.site_a, *interaction.site_b, *interaction.aux_atoms)
+        if not interaction.site_a or not interaction.site_b or not set(participants) <= keep:
+            continue
+        first = endpoint(interaction.site_a)
+        if interaction.aux_atoms and graph.nodes[interaction.aux_atoms[0]].get("symbol") == "H":
+            first = interaction.aux_atoms[0]
+        second = endpoint(interaction.site_b)
+        if first not in keep or second not in keep:
+            continue
+        interactions.append(interaction)
+        active_edges.setdefault(frozenset((first, second)), []).append(interaction.type)
+        active_centroids.update({first, second} & centroids)
+    if "ncis" in graph.graph:
+        # Explicit dotted bonds without nci_type remain caller-owned.
+        keep -= {
+            cid
+            for cid in (centroids & keep) - active_centroids
+            if not any(
+                neighbour in keep and not (edge.get("NCI") and "nci_type" in edge)
+                for neighbour, edge in graph[cid].items()
+            )
+        }
+
+    node_map = {old: new for new, old in enumerate(node for node in graph if node in keep)}
+    result = nx.Graph()
+    result.add_nodes_from((node_map[node], copy.deepcopy(graph.nodes[node])) for node in node_map)
+    for first, second, edge in graph.subgraph(node_map).edges(data=True):
+        attributes = copy.deepcopy(edge)
+        if "ncis" in graph.graph and edge.get("NCI") and "nci_type" in edge:
+            types = active_edges.get(frozenset((first, second)))
+            if not types:
+                continue
+            if attributes["nci_type"] not in types:
+                attributes["nci_type"] = types[0]
+        if "dative_donor" in attributes:
+            attributes["dative_donor"] = node_map[attributes["dative_donor"]]
+        result.add_edge(node_map[first], node_map[second], **attributes)
+
+    indexed = {"rings", "aromatic_rings", "ncis", "nci_centroid", "nci_centroid_sites", "haptic_centroid_sites"}
+    result.graph.update(copy.deepcopy({key: value for key, value in graph.graph.items() if key not in indexed}))
+    for key in ("rings", "aromatic_rings"):
+        if key in graph.graph:
+            result.graph[key] = [
+                type(ring)(node_map[atom] for atom in ring) for ring in graph.graph[key] if set(ring) <= node_map.keys()
+            ]
+    if "ncis" in graph.graph:
+        result.graph["ncis"] = [
+            replace(
+                copy.deepcopy(interaction),
+                site_a=tuple(node_map[atom] for atom in interaction.site_a),
+                site_b=tuple(node_map[atom] for atom in interaction.site_b),
+                aux_atoms=tuple(node_map[atom] for atom in interaction.aux_atoms),
+            )
+            for interaction in interactions
+        ]
+    if "nci_centroid" in graph.graph:
+        result.graph["nci_centroid"] = [node_map[cid] for cid in graph.graph["nci_centroid"] if cid in node_map]
+    for key in ("nci_centroid_sites", "haptic_centroid_sites"):
+        if key in graph.graph:
+            result.graph[key] = {
+                node_map[cid]: tuple(node_map[atom] for atom in atoms)
+                for cid, atoms in graph.graph[key].items()
+                if cid in node_map
+            }
+    return result, node_map
 
 
 def stamp_structure_nodes(

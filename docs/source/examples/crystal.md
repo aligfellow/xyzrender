@@ -66,17 +66,19 @@ Molecular crystals are often stored with molecules wrapped into the unit cell, s
 xyzrender caffeine_cell.xyz --unwrap -o caffeine_cell_unwrap.svg
 ```
 
-In the Python API this is a `render()` kwarg, or the standalone `unwrap_molecules()` transform on a graph:
+In the Python API, request unwrapping through `render()` so preparation keeps the loaded source state consistent:
 
 ```python
 from xyzrender import load, render
-from xyzrender.crystal import unwrap_molecules
 
 mol = load("caffeine_cell.xyz", cell=True)
 render(mol, unwrap=True, output="caffeine_cell_unwrap.svg")
-
-unwrap_molecules(mol.graph, mol.cell_data)  # apply the transform directly
 ```
+
+The standalone `xyzrender.crystal.unwrap_molecules(graph, cell_data)` transform
+is for independently owned raw graphs. After editing raw geometry, construct a
+new `Molecule(graph=graph, cell_data=cell_data)` to declare its source. Use
+`render(mol, unwrap=True)` for a loaded model with retained parsing or volume state.
 
 ## Periodic codes
 

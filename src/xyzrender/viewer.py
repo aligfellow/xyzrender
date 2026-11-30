@@ -150,6 +150,15 @@ def orient_hkl_to_view(graph: nx.Graph, cell_data: "CellData", axis_str: str, cf
     ValueError
         If *axis_str* is not a valid 3-digit Miller index or resolves to a zero vector.
     """
+    pose = _hkl_view_pose(graph, cell_data, axis_str)
+    pose.apply(graph, cell_data)
+    if hasattr(cfg, "vectors"):
+        for vec in cfg.vectors:
+            vec.vector, vec.origin = pose.directions(vec.vector), pose.points(vec.origin)
+
+
+def _hkl_view_pose(graph: nx.Graph, cell_data: CellData, axis_str: str) -> RigidTransform:
+    """Resolve the HKL pose without moving geometry or losing its known matrix."""
     hkl = axis_str.lstrip("-")
     if not (hkl.isdigit() and len(hkl) >= 3):
         msg = f"axis: expected a 3-digit Miller index string (e.g. '111'), got {axis_str!r}"
@@ -176,11 +185,7 @@ def orient_hkl_to_view(graph: nx.Graph, cell_data: "CellData", axis_str: str, cf
     node_ids = list(graph.nodes())
     pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
     centroid = pos.mean(axis=0)
-    pose = RigidTransform(rot_view, centroid, centroid)
-    pose.apply(graph, cell_data, positions=pos)
-    if hasattr(cfg, "vectors"):
-        for vec in cfg.vectors:
-            vec.vector, vec.origin = pose.directions(vec.vector), pose.points(vec.origin)
+    return RigidTransform(rot_view, centroid, centroid)
 
 
 def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
