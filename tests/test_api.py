@@ -15,6 +15,7 @@ import pytest
 
 from xyzrender import build_config, config, load, measure, render, renderer
 from xyzrender.api import Molecule, SVGResult
+from xyzrender.config import _stereocenter_hydrogens
 from xyzrender.selectors import original_index_map
 from xyzrender.types import ATOM_APPEARANCE
 
@@ -49,10 +50,12 @@ def test_load_returns_molecule(caffeine):
     assert caffeine.oriented is False
 
 
-def test_load_cube_sets_cube_data():
-    mol = load(STRUCTURES / "caffeine_homo.cube")
+@pytest.mark.parametrize("ts_detect", [False, True])
+def test_load_cube_sets_cube_data(caplog, ts_detect):
+    mol = load(STRUCTURES / "caffeine_homo.cube", ts_detect=ts_detect)
     assert mol.cube_data is not None
     assert mol.graph.number_of_nodes() > 0
+    assert ("ts_detect has no effect on cube input" in caplog.text) is ts_detect
 
 
 def test_load_cell_sets_cell_data():
@@ -118,7 +121,9 @@ def test_load_nci_detect_filters_by_group():
 
 
 def test_nci_type_groups_and_exact_names_resolve_distinctly():
-    from xyzrender.nci_filter import resolve_nci_types
+    from xyzgraph.nci import NCIData
+
+    from xyzrender.nci_filter import filter_ncis, resolve_nci_types
 
     assert resolve_nci_types("hbond") == {"hbond"}
     assert resolve_nci_types("HB") == {"hbond", "hbond_bifurcated", "hb_pi"}
@@ -137,13 +142,24 @@ def test_nci_type_groups_and_exact_names_resolve_distinctly():
     assert resolve_nci_types("hb, ionic") == {"hbond", "hbond_bifurcated", "hb_pi", "ionic"}
     assert resolve_nci_types(True) is None
     assert resolve_nci_types("all") is None
+    assert resolve_nci_types(False) == frozenset()
+    ncis = [NCIData("hbond", (0,), (1,), (), {}, 1.0)]
+    assert filter_ncis(ncis, True) is ncis
+    assert filter_ncis(ncis, False) == []
 
 
 def test_nci_type_selection_rejects_unknown_names():
+    from io import StringIO
+
     from xyzrender.nci_filter import resolve_nci_types
 
     with pytest.raises(ValueError, match="Unknown NCI type or group 'dispersion'"):
         resolve_nci_types("dispersion")
+
+    source = StringIO("2\n\nN 0 0 0\nN 0 0 1.1\n")
+    with pytest.raises(ValueError, match="Unknown NCI type or group 'dispersion'"):
+        load(source, nci_detect="dispersion")
+    assert source.tell() == 0
 
 
 def test_render_detect_nci_filters_without_mutating_molecule():
@@ -195,6 +211,12 @@ def test_load_smiles():
     assert mol.graph.number_of_nodes() > 0
 
 
+@pytest.mark.parametrize("collection", ["ensemble", "trajectory"])
+def test_load_rejects_smiles_collections(collection):
+    with pytest.raises(ValueError, match=f"{collection} requires a trajectory source, not a SMILES string"):
+        load("CCO", smiles=True, ensemble=collection == "ensemble", trajectory=collection == "trajectory")
+
+
 def test_load_warns_when_mol_frame_is_ignored(caplog):
     load(STRUCTURES / "caffeine.xyz", mol_frame=1)
     assert "mol_frame has no effect" in caplog.text
@@ -218,16 +240,21 @@ def test_load_cjson_mol_frame(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_svgresult_str(caffeine):
+def test_svgresult_str(caffeine, tmp_path):
+    from xml.etree import ElementTree as ET
+
     result = render(caffeine, orient=False)
     assert isinstance(result, SVGResult)
-    assert str(result).startswith("<svg")
-    assert "</svg>" in str(result)
-
-
-def test_svgresult_jupyter_display(caffeine):
-    result = render(caffeine, orient=False)
-    assert result._repr_svg_().startswith("<svg")
+    svg = str(result)
+    assert svg.startswith("<svg")
+    assert "</svg>" in svg
+    display = result._repr_svg_()
+    assert display.startswith("<svg")
+    root = ET.fromstring(display)
+    assert (root.get("width"), root.get("height")) == ("500", "auto")
+    out = tmp_path / "mol.svg"
+    result.save(out)
+    assert out.read_text() == svg
 
 
 def test_render_svg_ids_are_unique_across_processes():
@@ -249,27 +276,21 @@ def test_render_svg_ids_are_unique_across_processes():
     assert id_sets[0].isdisjoint(id_sets[1])
 
 
-def test_svgresult_save(caffeine, tmp_path):
-    result = render(caffeine, orient=False)
-    out = tmp_path / "mol.svg"
-    result.save(out)
-    assert out.exists()
-    assert out.read_text().startswith("<svg")
-
-
 # ---------------------------------------------------------------------------
 # render() — basic input types
 # ---------------------------------------------------------------------------
 
 
-def test_render_accepts_path():
+def test_render_path_and_output_admission(tmp_path, monkeypatch):
     result = render(STRUCTURES / "ethanol.xyz", orient=False)
     assert isinstance(result, SVGResult)
 
+    def unexpected_admission(*_args, **_kwargs):
+        pytest.fail("unsupported output must be rejected before source admission")
 
-def test_render_accepts_molecule(caffeine):
-    result = render(caffeine, orient=False)
-    assert isinstance(result, SVGResult)
+    monkeypatch.setattr("xyzrender.api._resolve_render_molecule", unexpected_admission)
+    with pytest.raises(ValueError, match="Unsupported output format"):
+        render("unread-source.xyz", output=tmp_path / "figure.unsupported")
 
 
 def _linear_test_molecule() -> Molecule:
@@ -724,8 +745,8 @@ def test_stereocenter_hydrogens():
     stereogenic = _tetrahedral_carbon_graph(("H", "F", "Cl", "Br"))
     non_stereogenic = _tetrahedral_carbon_graph(("H", "F", "F", "Br"))
 
-    assert config._stereocenter_hydrogens(stereogenic) == {1}
-    assert config._stereocenter_hydrogens(non_stereogenic) == set()
+    assert _stereocenter_hydrogens(stereogenic) == {1}
+    assert _stereocenter_hydrogens(non_stereogenic) == set()
 
 
 def test_render_wires_stereocenter_hydrogens(monkeypatch):
@@ -1043,13 +1064,35 @@ def test_build_config_returns_render_config():
 # ---------------------------------------------------------------------------
 
 
-def test_measure_all_keys(caffeine):
-    data = measure(caffeine)
-    assert set(data.keys()) == {"distances", "angles", "dihedrals"}
-    # Distances are 3-tuples: (i, j, Å)
-    assert len(data["distances"]) > 0
-    _i, _j, d = data["distances"][0]
-    assert 0.5 < d < 3.5
+def test_measure_all_keys(capsys):
+    from xyzrender.measure import print_measurements
+
+    graph = nx.Graph()
+    positions = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)]
+    for node, position in zip([2, 4, 7, 9], positions, strict=True):
+        graph.add_node(node, symbol="C", position=position)
+    graph.add_edges_from([(2, 4), (4, 7), (7, 9)])
+    data = measure(Molecule(graph=graph))
+    assert list(data) == ["distances", "angles", "dihedrals"]
+    assert data["distances"] == [(2, 4, 1.0), (4, 7, 1.0), (7, 9, 1.0)]
+    assert data["angles"] == [(2, 4, 7, 90.0), (4, 7, 9, 90.0)]
+    assert data["dihedrals"] == [(2, 4, 7, 9, -90.0)]
+    expected = (
+        "Bond Distances:\n"
+        "     C3 - C5     1.000Å\n"
+        "     C5 - C8     1.000Å\n"
+        "     C8 - C10    1.000Å\n"
+        "Bond Angles:\n"
+        "     C3 - C5 - C8      90.00°\n"
+        "     C5 - C8 - C10     90.00°\n"
+        "Dihedral Angles:\n"
+        "     C3 - C5 - C8 - C10     -90.00°\n"
+    )
+    for modes in ("ALL", ["d", "A", "t"], ["d", "a", "TOR"], ["d", "a", "dih"]):
+        print_measurements(graph, modes)
+        assert capsys.readouterr().out == expected
+    print_measurements(graph, [])
+    assert capsys.readouterr().out == ""
 
 
 def test_measure_modes_subset(caffeine):
@@ -1057,6 +1100,9 @@ def test_measure_modes_subset(caffeine):
     assert "distances" in data
     assert "angles" in data
     assert "dihedrals" not in data
+    assert measure(caffeine, modes=[]) == {}
+    assert measure(caffeine, modes=["all", "D", "tor", "unknown"]) == {}
+    assert list(measure(caffeine, modes=["t", "d"])) == ["distances", "dihedrals"]
 
 
 def test_measure_distances_only(ethanol):
@@ -1079,7 +1125,7 @@ def test_measure_from_path():
 
 def test_render_gradient_uses_defs_and_circles(caffeine):
     """Gradient mode defines radialGradient in <defs> and renders inline <circle fill=url(#...)>."""
-    svg = str(render(caffeine, gradient=True, orient=False))
+    svg = str(render(caffeine, gradient=True, fog=True, orient=False))
     assert "<defs>" in svg
     assert "radialGradient" in svg
     assert 'fill="url(#' in svg
@@ -1090,13 +1136,6 @@ def test_render_fog_without_gradient_uses_circles(ethanol):
     """Fog-only mode renders individual circles, not gradient defs."""
     svg = str(render(ethanol, fog=True, gradient=False, orient=False))
     assert "<circle" in svg
-    assert "<use" not in svg
-
-
-def test_render_gradient_and_fog_combined(caffeine):
-    svg = str(render(caffeine, gradient=True, fog=True, orient=False))
-    assert "<defs>" in svg
-    assert "radialGradient" in svg
     assert "<use" not in svg
 
 

@@ -360,17 +360,29 @@ def test_overlay_show_filters_mol2_atoms(caffeine):
     assert len(re.findall(r"<circle", merged)) == 14 + 4  # primary + overlay nitrogens
 
 
-def test_render_overlay_produces_svg(caffeine):
-    svg = str(render(caffeine, overlay=STRUCTURES / "caffeine.xyz", orient=False))
+def test_render_overlay_inherits_source_state_once(tmp_path, monkeypatch):
+    from xyzrender import api
+
+    path = tmp_path / "chloride.xyz"
+    path.write_text("1\n\nCl 0 0 0\n")
+    primary = api.load(path, charge=-1, multiplicity=1)
+    real_load = api.load
+    admitted = []
+
+    def observe_load(*args, **kwargs):
+        overlay = real_load(*args, **kwargs)
+        admitted.append(overlay)
+        return overlay
+
+    monkeypatch.setattr(api, "load", observe_load)
+    svg = str(api.render(primary, overlay=path, orient=False))
+    overlay = admitted[0]
+    assert overlay._input is not None
+    assert (overlay._input.charge, overlay._input.multiplicity, overlay.graph.nodes[0]["formal_charge"]) == (-1, 1, -1)
     assert svg.startswith("<svg")
     assert "</svg>" in svg
-
-
-def test_render_overlay_color_appears_in_svg(caffeine):
-    from xyzrender.colors import resolve_color
-
-    svg = str(render(caffeine, overlay=caffeine, overlay_color="steelblue", gradient=False, fog=False, orient=False))
-    assert resolve_color("steelblue") in svg
+    api.render(primary, overlay=overlay, orient=False)
+    assert admitted == [overlay]
 
 
 def test_mol_color_plus_overlay_color_keeps_both(caffeine):
@@ -492,52 +504,11 @@ def _write_metallo_benzene(path: Path) -> None:
     path.write_text("\n".join(lines) + "\n")
 
 
-def test_render_overlay_haptic_applies_to_mol2(tmp_path, caffeine):
-    """--haptic replaces eta-coordination bonds on the OVERLAY molecule, not just the base.
-
-    Without aromatic-ring aggregation during merge, _iter_pi_groups can't see mol2's ring
-    and silently skips the overlay — so this test catches regressions in that pathway.
-    """
-    mb_path = tmp_path / "metallo_benzene.xyz"
-    _write_metallo_benzene(mb_path)
-
-    # Overlay the metal-benzene onto caffeine; haptic should introduce a centroid dummy atom
-    # whose bonds attach mol2's Fe to a "*" node (rather than 6 Fe-C bonds).
-    from xyzrender import load as _load
-    from xyzrender.bond_rules import apply_bond_rules
-    from xyzrender.overlay import align as _align
-    from xyzrender.overlay import merge_graphs as _merge_graphs
-
-    mb = _load(mb_path)
-    aligned = _align(caffeine.graph, mb.graph)
-    merged = _merge_graphs(caffeine.graph, copy.deepcopy(mb.graph), aligned, build_config("default"))
-
-    cfg = build_config("default")
-    cfg.haptic = True
-    apply_bond_rules(merged, cfg)
-
-    centroids = [nid for nid in merged.nodes() if merged.nodes[nid].get("symbol") == "*"]
-    assert centroids, "haptic did not create a centroid node on the overlay"
-
-    # The centroid node + its bond must inherit the overlay's per-structure
-    # style so the haptic bond renders in the overlay colour, not the default.
-    for c in centroids:
-        assert merged.nodes[c].get("molecule_index") == 1, "centroid missing overlay molecule_index"
-        assert merged.nodes[c].get("structure_color", "").startswith("#")
-        ((_, bond_data),) = [(nb, merged.edges[c, nb]) for nb in merged.neighbors(c)]
-        assert bond_data.get("molecule_index") == 1
-        assert bond_data.get("bond_color_override", "").startswith("#")
-
-
 def test_render_overlay_with_haptic_public_api(tmp_path):
-    """Public-API equivalent of the test above — `render(mol, overlay=other, haptic=True)`
-    must produce haptic centroids on BOTH the base and the overlay, not just the base.
-
-    `cfg.haptic` is treated as a global setting that runs post-merge on the full graph
-    (see api.py:2445 `_ov_cfg.haptic = False  # haptic is global; runs post-merge…`).
-    This is the seed test for the "haptic on align/overlay" class of bugs the user
-    flagged — extend it as new failure modes are found."""
+    """Haptic processing covers both structures and preserves overlay node/bond style."""
     from unittest.mock import patch
+
+    from xyzrender import OverlayConfig
 
     mb_path = tmp_path / "metallo_benzene.xyz"
     _write_metallo_benzene(mb_path)
@@ -548,7 +519,13 @@ def test_render_overlay_with_haptic_public_api(tmp_path):
         patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
         patch("xyzrender.renderer._paint_svg", return_value="<svg/>"),
     ):
-        render(base, overlay=overlay_mol, haptic=True, orient=False)
+        render(
+            base,
+            overlay=overlay_mol,
+            overlay_config=OverlayConfig(color="#e76f51", bond_color="#264653"),
+            haptic=True,
+            orient=False,
+        )
 
     g = drawing.call_args.args[0]
     centroids = [n for n in g.nodes() if g.nodes[n].get("symbol") == "*"]
@@ -565,6 +542,13 @@ def test_render_overlay_with_haptic_public_api(tmp_path):
     assert indices == [0, 1], (
         f"Haptic centroids should carry distinct molecule_index values [0, 1] for base + overlay; got {indices}"
     )
+
+    overlay_centroid = next(c for c in centroids if g.nodes[c]["molecule_index"] == 1)
+    assert g.nodes[overlay_centroid]["structure_color"] == "#e76f51"
+    (metal,) = g.neighbors(overlay_centroid)
+    bond_data = g.edges[overlay_centroid, metal]
+    assert bond_data["molecule_index"] == 1
+    assert bond_data["bond_color_override"] == "#264653"
 
 
 # ---------------------------------------------------------------------------

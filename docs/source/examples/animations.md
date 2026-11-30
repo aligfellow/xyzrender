@@ -36,7 +36,10 @@ xyzrender caffeine.xyz --gif-rot -go caffeine.gif        # y-axis (default)
 xyzrender caffeine.xyz --gif-rot xy -go caffeine_xy.gif  # xy axes
 ```
 
-Available rotation axes: `x`, `y`, `z`, `xy`, `xz`, `yz`, `yx`, `zx`, `zy`. Prefix `-` to reverse (e.g. `-xy`). For crystal inputs, a 3-digit Miller index (e.g. `111`) rotates around the corresponding lattice direction.
+Available rotation axes: `x`, `y`, `z`, `xy`, `xz`, `yz`, `yx`, `zx`, `zy`. Prefix `-` to reverse (e.g. `-xy`).
+Fixed rotation, bounce and diffuse motion also accept exactly 3-digit Miller
+indices (e.g. `111`) when the prepared scene has a unit cell, using its prepared
+lattice direction. Vibration and trajectory motion support Cartesian axes only.
 
 Control speed and length:
 
