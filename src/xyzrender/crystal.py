@@ -30,7 +30,7 @@ import numpy as np
 from xyzgraph import DATA, build_graph
 from xyzgraph.parameters import BondThresholds
 
-from xyzrender.types import CellData
+from xyzrender.types import _STYLE_SOURCE, CellData
 
 _bond_thresholds = BondThresholds()
 
@@ -476,7 +476,9 @@ def build_supercell(graph: "nx.Graph", cell_data: CellData, repeats: tuple[int, 
 
     Node IDs are ``replica_index * n_base + base_idx`` (replica_index =
     ``ii * n * l + jj * l + kk``), and nodes are inserted in ascending ID
-    order so the first ``n_base`` are the unit cell.
+    order so the first ``n_base`` are the unit cell. The private style-source
+    key names each atom in the input graph, independently of display IDs.
+    Ghost ``source`` links still name immediate cell atoms for face detection.
     """
     import networkx as nx
 
@@ -520,7 +522,14 @@ def build_supercell(graph: "nx.Graph", cell_data: CellData, repeats: tuple[int, 
     # _add_crystal_images_supercell depends on this.
     new_nodes = sorted(
         (
-            (int(gid), {**clean_attrs[i // num_replicas], "position": tuple(pos)})
+            (
+                int(gid),
+                {
+                    **clean_attrs[i // num_replicas],
+                    "position": tuple(pos),
+                    _STYLE_SOURCE: base_nodes[i // num_replicas][0],
+                },
+            )
             for i, (gid, pos) in enumerate(zip(global_ids, all_positions, strict=True))
         ),
         key=lambda nt: nt[0],
@@ -674,6 +683,7 @@ def _add_crystal_images_generic(graph: nx.Graph, crystal_data: CellData) -> int:
                 position=(float(img_pos[0]), float(img_pos[1]), float(img_pos[2])),
                 image=True,
                 source=src_id,
+                **{_STYLE_SOURCE: graph.nodes[src_id].get(_STYLE_SOURCE, src_id)},
             )
             for j in targets:
                 graph.add_edge(img_id, cell_ids[j], bond_order=1.0, image_bond=True)
@@ -794,6 +804,7 @@ def _add_crystal_images_supercell(
                 position=(float(img_pos[0]), float(img_pos[1]), float(img_pos[2])),
                 image=True,
                 source=cell_ids[src_idx],
+                **{_STYLE_SOURCE: graph.nodes[cell_ids[src_idx]].get(_STYLE_SOURCE, cell_ids[src_idx])},
             )
             for tgt_idx in targets:
                 graph.add_edge(img_id, cell_ids[tgt_idx], bond_order=1.0, image_bond=True)
