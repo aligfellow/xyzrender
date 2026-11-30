@@ -23,6 +23,7 @@ from xyzrender.contours import (
     render_lobe_svg,
     resample_loop,
 )
+from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -82,12 +83,7 @@ def build_density_contours(
     lobe_vals = values_flat[flat_indices]
 
     # Rotate positions
-    if rot is not None:
-        if atom_centroid is not None:
-            lobe_pos -= atom_centroid
-        lobe_pos = lobe_pos @ rot.T
-        if target_centroid is not None:
-            lobe_pos += target_centroid
+    lobe_pos = transform_points(lobe_pos, rot, atom_centroid, target_centroid)
 
     z_depth = float(lobe_pos[:, 2].mean())
 

@@ -48,7 +48,7 @@ from xyzrender.cmap import validate_cmap_selection
 from xyzrender.colors import resolve_color
 from xyzrender.config import SurfaceOverrides, validate_gradient
 from xyzrender.types import GIFResult, OverlayConfig, RenderConfig, SVGResult
-from xyzrender.utils import parse_atom_indices
+from xyzrender.utils import RigidTransform, axis_angle_matrix, parse_atom_indices, pca_transform
 
 logger = logging.getLogger(__name__)
 
@@ -150,8 +150,6 @@ class Molecule:
         caller (e.g. overlay setup) can mirror the same rigid transform onto
         a second molecule.
         """
-        from xyzrender.utils import pca_orient
-
         if self.oriented and not force:
             return None
 
@@ -161,29 +159,15 @@ class Molecule:
             return None
 
         pos = np.array([self.graph.nodes[i]["position"] for i in node_ids], dtype=float)
-        fit_centroid, fit_mask = self._fit_centroid(node_ids, pos)
+        _, fit_mask = self._fit_centroid(node_ids, pos)
 
-        oriented_pos, rot = pca_orient(
-            pos,
-            priority_pairs=priority_pairs,
-            fit_mask=fit_mask,
-            return_matrix=True,
-        )
-
+        pose = pca_transform(pos, priority_pairs=priority_pairs, fit_mask=fit_mask)
         if tilt_degrees is not None:
-            theta = np.radians(tilt_degrees)
-            rx = np.array(
-                [
-                    [1.0, 0.0, 0.0],
-                    [0.0, np.cos(theta), -np.sin(theta)],
-                    [0.0, np.sin(theta), np.cos(theta)],
-                ]
-            )
-            rot = rx @ rot
-            oriented_pos = oriented_pos @ rx.T
-
-        self._commit_orientation(node_ids, oriented_pos, rot, fit_centroid)
-        return (rot, fit_centroid) if return_transform else None
+            rx = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
+            pose = RigidTransform(rx @ pose.rotation, pose.source_center, pose.target_center)
+        pose.apply(self.graph, self.cell_data, positions=pos)
+        self.oriented = True
+        return (pose.rotation, pose.source_center) if return_transform else None
 
     def _fit_centroid(self, node_ids: list, pos: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Centroid of the real atoms, plus the mask that selects them.
@@ -194,28 +178,6 @@ class Molecule:
         atom_mask = np.array([self.graph.nodes[i].get("symbol") != "*" for i in node_ids])
         fit_mask = atom_mask if not atom_mask.all() else None
         return (pos[fit_mask] if fit_mask is not None else pos).mean(axis=0), fit_mask
-
-    def _commit_orientation(self, node_ids: list, positions: np.ndarray, rot: np.ndarray, centroid: np.ndarray) -> None:
-        """Write rotated *positions* back and rotate the lattice to match.
-
-        Shared by :meth:`orient` (PCA rotation) and :meth:`_apply_camera` (a
-        rotation read from the file) so the ``cell_data`` /
-        ``graph['lattice']`` sync lives in exactly one place.
-        """
-        for idx, nid in enumerate(node_ids):
-            self.graph.nodes[nid]["position"] = tuple(positions[idx].tolist())
-
-        if self.cell_data is not None:
-            lat = np.asarray(self.cell_data.lattice, dtype=float)
-            origin = np.asarray(self.cell_data.cell_origin, dtype=float)
-            new_lat = lat @ rot.T
-            new_origin = (origin - centroid) @ rot.T
-            self.cell_data.lattice = new_lat
-            self.cell_data.cell_origin = new_origin
-            self.graph.graph["lattice"] = new_lat
-            self.graph.graph["lattice_origin"] = new_origin
-
-        self.oriented = True
 
     def _apply_camera(self, rotation: np.ndarray) -> None:
         """Rotate into a camera frame read from the file and mark oriented.
@@ -231,7 +193,8 @@ class Molecule:
 
         pos = np.array([self.graph.nodes[i]["position"] for i in node_ids], dtype=float)
         centroid, _ = self._fit_centroid(node_ids, pos)
-        self._commit_orientation(node_ids, (pos - centroid) @ rotation.T, rotation, centroid)
+        RigidTransform(rotation, centroid, np.zeros(3)).apply(self.graph, self.cell_data, positions=pos)
+        self.oriented = True
         logger.info("Applied saved camera orientation from file")
 
     def to_xyz(self, path: str | os.PathLike, title: str = "") -> None:
@@ -578,6 +541,9 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
         logger.warning("orient(): no orientation received from viewer; mol.oriented not set")
         return
 
+    assert c1 is not None
+    assert c2 is not None
+
     # Cube-grid alignment at render time is handled by ``align_cube_to_atoms``
     # via Kabsch rotation from original cube atoms → rotated graph.
     # Re-sync cell_data from the rotated graph lattice (rotate_with_viewer
@@ -595,10 +561,7 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
         nodes = list(other.graph.nodes())
         if not nodes:
             continue
-        p = np.array([other.graph.nodes[n]["position"] for n in nodes], dtype=float)
-        q = (p - c1) @ rot.T + c2
-        for i, n in enumerate(nodes):
-            other.graph.nodes[n]["position"] = tuple(q[i])
+        RigidTransform(rot, c1, c2).apply(other.graph, other.cell_data)
         other.oriented = True
 
 
@@ -3312,7 +3275,8 @@ def _apply_overlay(
         # files were already aligned.
         aligned2 = np.array([g2.nodes[n]["position"] for n in g2.nodes()], dtype=float)
         if _pca_rot is not None:
-            aligned2 = (aligned2 - _pca_centroid) @ _pca_rot.T
+            assert _pca_centroid is not None
+            aligned2 = RigidTransform(_pca_rot, _pca_centroid, np.zeros(3)).points(aligned2)
 
     # Visibility filter applied AFTER alignment (so Kabsch uses the full
     # scaffold) and AFTER the overlay unbond/bond rules (so index specs refer

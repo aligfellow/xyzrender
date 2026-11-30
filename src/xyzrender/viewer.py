@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
 
+from xyzrender.utils import RigidTransform
+
 if TYPE_CHECKING:
     import networkx as nx
     from vmol import Vmol
@@ -104,17 +106,13 @@ def rotate_with_viewer(
 
     # Check if the viewer applied cell wrapping (atoms moved relative to
     # each other, not just rotated).
-    rotated_orig = (rot @ (orig_pos - c1).T).T + c2
+    pose = RigidTransform(rot, c1, c2)
+    rotated_orig = pose.points(orig_pos)
     rmsd = float(np.sqrt(np.mean(np.sum((new_pos - rotated_orig) ** 2, axis=1))))
     wrapped = rmsd > 0.1
 
-    if lattice is not None:
-        lat = np.array(lattice, dtype=float)
-        origin = np.array(graph.graph.get("lattice_origin", np.zeros(3)), dtype=float)
-        # Rotation matrix from vmol is exact — apply to lattice regardless
-        # of wrapping (wrapping only affects atom positions, not the lattice).
-        graph.graph["lattice"] = (rot @ lat.T).T
-        graph.graph["lattice_origin"] = rot @ (origin - c1) + c2
+    # Viewer coordinates may be wrapped; apply its known pose only to the cell.
+    pose.apply_lattice(graph)
 
     if wrapped:
         logger.info("Cell wrapping detected (RMSD=%.3f Å), rebuilding bonds", rmsd)
@@ -178,17 +176,11 @@ def orient_hkl_to_view(graph: nx.Graph, cell_data: "CellData", axis_str: str, cf
     node_ids = list(graph.nodes())
     pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
     centroid = pos.mean(axis=0)
-    pos_rot = (rot_view @ (pos - centroid).T).T + centroid
-    for idx, nid in enumerate(node_ids):
-        graph.nodes[nid]["position"] = tuple(pos_rot[idx].tolist())
-    from xyzrender.utils import _apply_rot_to_vecs
-
-    cell_data.lattice, cell_data.cell_origin = _apply_rot_to_vecs(
-        rot_view, cell_data.lattice, cell_data.cell_origin, centroid
-    )
+    pose = RigidTransform(rot_view, centroid, centroid)
+    pose.apply(graph, cell_data, positions=pos)
     if hasattr(cfg, "vectors"):
         for vec in cfg.vectors:
-            vec.vector, vec.origin = _apply_rot_to_vecs(rot_view, vec.vector, vec.origin, centroid)
+            vec.vector, vec.origin = pose.directions(vec.vector), pose.points(vec.origin)
 
 
 def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
@@ -235,7 +227,7 @@ def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
 
     pos = ase_atoms.positions
     centroid = pos.mean(axis=0)
-    new_pos = (pos - centroid) @ axes + centroid
+    new_pos = RigidTransform(axes.T, centroid, centroid).points(pos)
 
     # vmol convention: new_pos = (rot @ (orig - c1).T).T + c2
     # => rot = axes.T
