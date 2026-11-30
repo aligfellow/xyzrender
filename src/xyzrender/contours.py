@@ -365,7 +365,9 @@ def loop_perimeter(loop: np.ndarray) -> float:
 
 
 def gaussian_blur_2d(grid: np.ndarray, sigma: float) -> np.ndarray:
-    """Apply separable Gaussian blur to 2D grid (vectorized, pure numpy)."""
+    """Apply separable Gaussian blur, returning an unchanged copy at zero sigma."""
+    if sigma == 0:
+        return grid.copy()
     size = int(4 * sigma + 0.5) * 2 + 1
     x = np.arange(size) - size // 2
     kernel = np.exp(-0.5 * (x / sigma) ** 2)
@@ -788,7 +790,7 @@ def project_region_to_contours(
     threshold:
         Marching-squares iso threshold.
     blur_sigma:
-        Gaussian blur sigma in grid cells.
+        Gaussian blur sigma in grid cells. Zero disables smoothing.
     upsample_factor:
         Integer upsampling factor before contouring.
     surface_style:

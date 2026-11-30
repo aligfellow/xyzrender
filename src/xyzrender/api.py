@@ -32,21 +32,53 @@ from __future__ import annotations
 import copy
 import logging
 from dataclasses import replace
-from os import PathLike
+from io import TextIOBase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import networkx as nx
 import numpy as np
 
+if TYPE_CHECKING:
+    import os
+    from collections.abc import Mapping, Sequence
+    from os import PathLike
+
+    from xyzrender.types import CellData, VectorArrow
+
+from xyzrender.align import (
+    OVERLAY_VIEW,
+    REFERENCE_VIEW,
+    ROTATION_VIEW,
+    STATIC_VIEW,
+    SURFACE_VIEW,
+    apply_view,
+    prepare_view,
+)
 from xyzrender.cmap import validate_cmap_selection
 from xyzrender.colors import resolve_color
-from xyzrender.config import SurfaceOverrides, validate_gradient
+from xyzrender.config import (
+    SurfaceOverrides,
+    bind_appearance,
+    capture_hydrogen_visibility,
+    load_config,
+    validate_gradient,
+)
+from xyzrender.readers import (
+    _molecule_from_analysis,
+    _molecule_from_source,
+    _unwrap_source_input,
+    load_vibration_source,
+    vibration_reference,
+)
+from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, original_index_map
 from xyzrender.types import (
+    ATOM_APPEARANCE,
     EnsembleFrames,
     GIFResult,
     Molecule,
     OverlayConfig,
+    PreparedScene,
     RenderConfig,
     SourceFrame,
     SourceInput,
@@ -54,22 +86,97 @@ from xyzrender.types import (
 )
 from xyzrender.utils import RigidTransform, parse_atom_indices
 
-if TYPE_CHECKING:
-    import os
-
-    from xyzrender.cube import CubeData
-    from xyzrender.types import CellData, VectorArrow
-
-
 logger = logging.getLogger(__name__)
 
-_ORIGINAL_INDEX_ATTR = "_xyzrender_original_index"
 _AtomSelector = str | list[int]
 
 
 # ---------------------------------------------------------------------------
 # Public API functions
 # ---------------------------------------------------------------------------
+
+
+def _needs_ts_detection(
+    requested: bool,
+    manual_pairs: Sequence[tuple[int, int]] | None,
+    configured_pairs: Sequence[tuple[int, int]] | None,
+) -> bool:
+    """Explicit manual input, including an empty list, suppresses auto TS analysis."""
+    return requested and manual_pairs is None and not configured_pairs
+
+
+def _resolve_gif_motion(
+    *,
+    gif_rot: str | bool | None,
+    gif_bounce: float | tuple[float, str] | None,
+    gif_trj: bool,
+    gif_ts: bool,
+    gif_vib: int | None,
+    gif_diffuse: bool,
+    vib_frames: int | None,
+    vib_scale: float,
+    diffuse_rot: int | None,
+) -> tuple[str | None, float | None, str | None, bool]:
+    """Admit raw motion requests consistently for Python and CLI entry points."""
+    from xyzrender.gif import ROTATION_AXES
+
+    if isinstance(gif_rot, bool):
+        gif_rot = "y" if gif_rot else None
+
+    if isinstance(gif_bounce, tuple):
+        bounce_deg, bounce_ax = gif_bounce
+    else:
+        bounce_deg, bounce_ax = gif_bounce, None
+
+    has_vibration = gif_ts or gif_vib is not None
+
+    if gif_vib is not None and (isinstance(gif_vib, bool) or not isinstance(gif_vib, int) or gif_vib < 0):
+        msg = "render_gif: gif_vib must be a zero-based mode index (an integer >= 0)"
+        raise ValueError(msg)
+    if not np.isfinite(vib_scale) or vib_scale <= 0:
+        msg = "render_gif: vib_scale must be finite and > 0"
+        raise ValueError(msg)
+    if vib_frames is not None and (
+        isinstance(vib_frames, bool) or not isinstance(vib_frames, int) or vib_frames <= 0 or vib_frames % 4 != 0
+    ):
+        msg = "render_gif: vib_frames must be a positive multiple of 4"
+        raise ValueError(msg)
+    if gif_ts and gif_vib is not None:
+        msg = "render_gif: gif_ts and gif_vib are mutually exclusive"
+        raise ValueError(msg)
+    if has_vibration and gif_trj:
+        msg = "render_gif: vibration modes and gif_trj are mutually exclusive"
+        raise ValueError(msg)
+
+    if gif_diffuse and (has_vibration or gif_trj):
+        msg = "render_gif: gif_diffuse is mutually exclusive with vibration / gif_trj modes"
+        raise ValueError(msg)
+
+    if bounce_deg is not None:
+        if bounce_deg <= 0:
+            msg = "render_gif: gif_bounce must be > 0"
+            raise ValueError(msg)
+        if gif_trj or gif_diffuse:
+            msg = "render_gif: gif_bounce is mutually exclusive with gif_trj / gif_diffuse"
+            raise ValueError(msg)
+        if gif_rot:
+            msg = (
+                "render_gif: gif_bounce and gif_rot are mutually exclusive — use gif_bounce=(deg, axis) to set the axis"
+            )
+            raise ValueError(msg)
+
+    if gif_diffuse and diffuse_rot is not None and not gif_rot:
+        gif_rot = "y"
+
+    for _name, _ax in (("gif_rot", gif_rot), ("gif_bounce axis", bounce_ax)):
+        if not _ax or _ax in ROTATION_AXES:
+            continue
+        test = _ax.lstrip("-")
+        if not (test.isdigit() and len(test) >= 3):
+            msg = f"render_gif: invalid {_name} {_ax!r} — use 'x', 'y', 'z', or 3-digit Miller index"
+            raise ValueError(msg)
+
+    return gif_rot, bounce_deg, bounce_ax, has_vibration
 
 
 def load(
@@ -88,9 +195,14 @@ def load(
     quick: bool = False,
     bohr: bool | None = None,
     camera: bool = True,
+    unwrap: bool = False,
     # --- Ensemble (multi-frame trajectory) ---
     ensemble: bool = False,
-    reference_frame: int = 0,
+    trajectory: bool = False,
+    vibration_mode: int | None = None,
+    vibration_frames: int | None = None,
+    var_atoms: bool = False,
+    reference_frame: int | None = None,
     max_frames: int | None = None,
     align_atoms: str | list[int] | None = None,
     ensemble_color: str | list[str] | None = None,
@@ -98,13 +210,15 @@ def load(
     auto_align: bool = True,
     reference_mol: Molecule | None = None,
 ) -> Molecule:
-    """Load a molecule from file, SMILES string, or RDKit Mol and return a :class:`Molecule`.
+    """Load a file, text stream, SMILES string or RDKit Mol as a :class:`Molecule`.
 
     Parameters
     ----------
     molecule:
         Path to the input file, a SMILES string when *smiles* is ``True``, or
-        an RDKit ``Mol`` with embedded conformers.
+        an RDKit ``Mol`` with embedded conformers. An open text stream or
+        ``io.StringIO`` accepts one XYZ frame or bare atom lines, in Angstrom.
+        The caller owns the stream; loading does not close or rewind it.
         Supported extensions: ``.xyz``, ``.cube``, ``.cub``, ``.mol``, ``.sdf``,
         ``.mol2``, ``.pdb``, ``.smi``, ``.cif``, ``.cjson``, and any QM output
         supported by cclib.
@@ -151,12 +265,33 @@ def load(
         ``quick=True`` automatically regardless of this flag.  Ignored when
         *nci_detect* is set: NCI detection needs the formal charges this step
         assigns.
+    unwrap:
+        Reassemble periodic molecules before chemistry is constructed. For a
+        trajectory or ensemble, normalize every retained canonical source.
     ensemble:
         Load as a multi-frame trajectory (or RDKit Mol conformer) ensemble.
         All frames are RMSD-aligned onto *reference_frame* and merged into a
         single graph.
+    trajectory:
+        Retain canonical source frames for :func:`render_gif` with
+        ``gif_trj=True``. The returned graph is one reference geometry, usable
+        for static rendering, measurements and interactive orientation.
+        Mutually exclusive with *ensemble*.
+    vibration_mode:
+        Admit a generated vibrational mode and its actual reference for reuse
+        by static rendering and :func:`render_gif`. Mode zero also supplies
+        manual or automatic TS animations; ``ts_detect`` requests analysis.
+        Separate from trajectory/ensemble loading. Geometry and source policy
+        are retained before style or view binding.
+    vibration_frames:
+        Requested samples for generated QM modes. XYZ inputs already supply
+        their frames. Rendering an admitted mode does not generate it again.
+    var_atoms:
+        Allow differing atom counts when loading a trajectory. Each frame
+        retains its own electronic state and chemistry policy.
     reference_frame:
-        Index of the reference frame for ensemble alignment (default: 0).
+        Reference frame index. Defaults to 0 for ensembles, XYZ trajectories
+        and RDKit conformers, or the last geometry for QM trajectories.
     max_frames:
         Maximum number of frames to include (default: all).
     align_atoms:
@@ -188,21 +323,80 @@ def load(
     -------
     Molecule
     """
-    supports_mol_frame = not (smiles or ensemble or ts_detect) and Path(str(molecule)).suffix.lower() in {
-        ".sdf",
-        ".cjson",
-    }
-    if mol_frame != 0 and not supports_mol_frame:
-        logger.warning("mol_frame has no effect unless loading an SDF or CJSON file")
+    if ensemble and trajectory:
+        raise ValueError("load: ensemble and trajectory are mutually exclusive")
+    if trajectory and smiles:
+        raise ValueError("load: trajectory requires a trajectory source, not a SMILES string")
     if quick and nci_detect:
-        # Bond-order optimisation is where formal charges come from; without them
-        # charge-based NCIs (cation-pi, ionic) vanish.  bo=False still hides orders.
+        # Charge-based NCIs require full bond-order/charge perception.
         logger.info("quick ignored: nci_detect needs full bond-order/charge perception")
         quick = False
+    is_stream = isinstance(molecule, TextIOBase)
+    if vibration_mode is not None:
+        if smiles or is_stream or ensemble or trajectory:
+            raise ValueError("load: vibration_mode requires one file source, separate from trajectory/ensemble")
+        if isinstance(vibration_mode, bool) or not isinstance(vibration_mode, int) or vibration_mode < 0:
+            raise ValueError("vibration_mode must be a non-negative integer")
+        if vibration_frames is not None and (
+            isinstance(vibration_frames, bool)
+            or not isinstance(vibration_frames, int)
+            or vibration_frames <= 0
+            or vibration_frames % 4
+        ):
+            raise ValueError("vibration_frames must be a positive multiple of 4")
+        if ts_detect and vibration_mode != 0:
+            raise ValueError("automatic TS analysis uses mode zero; load a normal mode separately from a TS preview")
+        if unwrap:
+            raise ValueError("vibration unwrap requires prepared equilibrium and displacement sources")
+        from xyzrender.readers import _read_frame_sources, read_source
 
+        path = Path(str(molecule))
+        context: SourceInput | tuple[SourceInput, ...]
+        if path.suffix.lower() == ".xyz":
+            context = tuple(
+                _read_frame_sources(
+                    path, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
+                )
+            )
+        else:
+            context, _ = read_source(
+                path, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick, bohr=bohr
+            )
+        if nci_detect:
+            from xyzrender.nci_filter import resolve_nci_types
+
+            selected_types = resolve_nci_types(nci_detect)
+            context = (
+                replace(context, nci_types=selected_types)
+                if isinstance(context, SourceInput)
+                else tuple(replace(source, nci_types=selected_types) for source in context)
+            )
+        model = load_vibration_source(
+            path,
+            source=context,
+            mode=vibration_mode,
+            ts_frame=ts_frame,
+            n_frames=vibration_frames,
+            analyse=ts_detect,
+            camera=camera,
+        )
+        if cell and model.cell_data is None:
+            logger.warning("load(..., cell=True): no Lattice= found in input file")
+        return model
+    if is_stream and (smiles or ensemble or trajectory or ts_detect):
+        raise ValueError(
+            "load: text streams support a single XYZ or atom-list geometry; use a file for analysis/collections"
+        )
+    supports_mol_frame = not (is_stream or smiles or ensemble or trajectory or ts_detect) and Path(
+        str(molecule)
+    ).suffix.lower() in {".sdf", ".cjson"}
+    if mol_frame != 0 and not supports_mol_frame:
+        logger.warning("mol_frame has no effect unless loading an SDF or CJSON file")
     # A complete canonical source collection owns frame selection and chemistry.
-    if ensemble:
-        from xyzrender.readers import _read_frame_sources
+    trajectory_sources: tuple[SourceInput, ...] = ()
+    trajectory_reference_idx = 0
+    if ensemble or trajectory:
+        from xyzrender.readers import _looks_like_rdkit_mol, _read_frame_sources
 
         sources = _read_frame_sources(
             molecule,
@@ -211,74 +405,144 @@ def load(
             kekule=kekule,
             rebuild=rebuild,
             quick=quick,
+            var_atoms=var_atoms if trajectory else False,
         )
         if len(sources) < 2:
-            raise ValueError("ensemble: trajectory must contain at least two frames")
+            raise ValueError("trajectory must contain at least two frames")
+        if reference_frame is None:
+            reference_frame = (
+                0
+                if ensemble or _looks_like_rdkit_mol(molecule) or Path(str(molecule)).suffix.lower() == ".xyz"
+                else len(sources) - 1
+            )
         if not 0 <= reference_frame < len(sources):
-            raise ValueError(f"ensemble: reference_frame {reference_frame} out of range for {len(sources)} frames")
-        if max_frames is not None:
-            if max_frames < 2:
-                raise ValueError("ensemble: max_frames must be at least 2 when set")
-            sources = sources[:max_frames]
-            if reference_frame >= len(sources):
-                reference_frame = 0
-        ref_symbols = [s for s, _ in sources[reference_frame].data.atoms]
-        for idx, source in enumerate(sources):
-            if [s for s, _ in source.data.atoms] != ref_symbols:
-                raise ValueError(f"ensemble: frame {idx} atom symbols do not match reference frame")
-        return _prepare_ensemble(
-            sources,
-            reference_frame=reference_frame,
-            align_atoms=parse_atom_indices(align_atoms) if align_atoms is not None else None,
-            ensemble_color=ensemble_color,
-            ensemble_opacity=ensemble_opacity,
-            auto_align=auto_align,
-            nci_detect=nci_detect,
-            reference_mol=reference_mol,
-        )
+            raise ValueError(f"reference_frame {reference_frame} out of range for {len(sources)} frames")
+        if trajectory:
+            if nci_detect:
+                from xyzrender.nci_filter import resolve_nci_types
+
+                selected_types = resolve_nci_types(nci_detect)
+                sources = [replace(source, nci_types=selected_types) for source in sources]
+            if not ts_detect:
+                reference_source = sources[reference_frame]
+                if unwrap:
+                    sources = [_unwrap_source_input(source) for source in sources]
+                mol = _molecule_from_source(
+                    sources[reference_frame],
+                    camera=camera,
+                    volume_compatible=sources[reference_frame] is reference_source,
+                )
+                mol._trajectory_sources = tuple(sources)
+                mol._trajectory_reference_idx = reference_frame
+                return mol
+            # graphRC's analysis reference is a separate declared graph; its
+            # geometry need not equal the selected file trajectory geometry.
+            trajectory_sources = tuple(sources)
+            trajectory_reference_idx = reference_frame
+        if ensemble:
+            if max_frames is not None:
+                if max_frames < 2:
+                    raise ValueError("ensemble: max_frames must be at least 2 when set")
+                sources = sources[:max_frames]
+                if reference_frame >= len(sources):
+                    reference_frame = 0
+            ref_symbols = [s for s, _ in sources[reference_frame].data.atoms]
+            for idx, source in enumerate(sources):
+                if [s for s, _ in source.data.atoms] != ref_symbols:
+                    raise ValueError(f"ensemble: frame {idx} atom symbols do not match reference frame")
+            if ts_detect and reference_mol is None:
+                reference_mol = _load_ts_reference(
+                    Path(str(molecule)),
+                    charge=charge,
+                    multiplicity=multiplicity,
+                    ts_frame=ts_frame,
+                    kekule=kekule,
+                    cell=cell,
+                    camera=camera,
+                )
+            if reference_mol is not None:
+                reference_mol = copy.copy(reference_mol)
+                real_nodes = [n for n, data in reference_mol.graph.nodes(data=True) if data.get("symbol") != "*"]
+                frame = reference_mol._source()
+                if [symbol for symbol, _ in frame.atoms] != ref_symbols:
+                    if len(frame.nodes) < len(frame.atoms) or len(real_nodes) != len(ref_symbols):
+                        raise ValueError("ensemble: filtered reference requires known full-source geometry")
+                    reference_mol._input = None
+                    frame = SourceFrame.from_graph(reference_mol.graph, volume_compatible=False)
+                    reference_mol._source_frame = frame
+                by_node = dict(frame.nodes)
+                rows = [by_node[node] for node in real_nodes]
+                if rows != sorted(rows) or [reference_mol.graph.nodes[n]["symbol"] for n in real_nodes] != [
+                    ref_symbols[row] for row in rows
+                ]:
+                    raise ValueError(
+                        "ensemble: reference molecule must use the same atom identities and order as the source"
+                    )
+                source = reference_mol._input or sources[reference_frame]
+                cell_data = copy.deepcopy(reference_mol.cell_data)
+                if cell_data is not None:
+                    frame.pose.inverse().apply_cell(cell_data)
+                if reference_mol._input is None:
+                    data = source.data
+                    if len(real_nodes) == len(ref_symbols):
+                        bonds = [
+                            (by_node[u], by_node[v], edge.get("bond_order", 1.0))
+                            for u, v, edge in reference_mol.graph.edges(data=True)
+                            if u in by_node and v in by_node and not edge.get("NCI") and not edge.get("TS")
+                        ]
+                        charges = [reference_mol.graph.nodes[node].get("formal_charge") for node in real_nodes]
+                        data = replace(
+                            data, bonds=bonds, formal_charges=charges if all(c is not None for c in charges) else None
+                        )
+                    source = replace(
+                        source,
+                        data=data,
+                        charge=reference_mol.graph.graph.get("total_charge", source.charge),
+                        multiplicity=reference_mol.graph.graph.get("multiplicity", source.multiplicity),
+                        rebuild=False,
+                    )
+                sources[reference_frame] = replace(
+                    source,
+                    data=replace(
+                        source.data, atoms=list(frame.atoms), pbc_cell=None if cell_data is None else cell_data.lattice
+                    ),
+                    cell_data=cell_data,
+                )
+            from xyzrender.nci_filter import resolve_nci_types
+
+            original = tuple(sources)
+            normalized = tuple(_unwrap_source_input(source) for source in original) if unwrap else original
+            colors = _resolve_ensemble_colors(ensemble_color, len(sources))
+            return _prepare_ensemble(
+                original,
+                normalized,
+                reference_mol,
+                reference_frame=reference_frame,
+                align_atoms=parse_atom_indices(align_atoms) if align_atoms is not None else None,
+                auto_align=auto_align,
+                nci_types=resolve_nci_types(nci_detect) if nci_detect else frozenset(),
+                colors=colors if colors is not None else [None] * len(sources),
+                opacities=[ensemble_opacity if i != reference_frame else None for i in range(len(sources))],
+            )
 
     import xyzrender.parsers as fmt
     from xyzrender.readers import _looks_like_rdkit_mol, read_source
 
-    source: SourceInput | None = None
+    source: SourceInput
     cube_data = None
-    cell_data = None
-    data = None
     mol_path = Path(str(molecule))
-    if _looks_like_rdkit_mol(molecule):
-        get_num_conformers = getattr(molecule, "GetNumConformers", None)
-        if not callable(get_num_conformers):
-            raise TypeError("rdkit MolObject does not expose GetNumConformers")
-        if get_num_conformers() == 0:
-            raise ValueError("rdkit MolObject has no conformers; embed it first or use smiles")
-        data = fmt.parse_molobject(molecule, kekule=kekule)
-    elif smiles:
-        logger.info("Loading SMILES: %s", molecule)
-        data = fmt.parse_smiles(str(molecule), kekule=kekule)
-    elif not mol_path.is_file():
-        raise FileNotFoundError(f"[Errno 2] No such file or directory: '{mol_path}'")
-    elif ts_detect and mol_path.suffix.lower() not in {".cube", ".cub"}:
-        from xyzrender.readers import load_ts_molecule
-
-        graph, _frames = load_ts_molecule(
-            mol_path,
-            charge=charge,
-            multiplicity=multiplicity,
-            ts_frame=ts_frame,
-            kekule=kekule,
-        )
-    else:
-        source, cube_data = read_source(
-            mol_path,
-            frame=mol_frame,
-            charge=charge,
-            multiplicity=multiplicity,
-            kekule=kekule,
-            rebuild=rebuild,
-            quick=quick,
-            bohr=bohr,
-        )
-    if data is not None:
+    is_rdkit = _looks_like_rdkit_mol(molecule)
+    if is_rdkit or smiles:
+        if is_rdkit:
+            get_num_conformers = getattr(molecule, "GetNumConformers", None)
+            if not callable(get_num_conformers):
+                raise TypeError("rdkit MolObject does not expose GetNumConformers")
+            if get_num_conformers() == 0:
+                raise ValueError("rdkit MolObject has no conformers; embed it first or use smiles")
+            data = fmt.parse_molobject(molecule, kekule=kekule)
+        else:
+            logger.info("Loading SMILES: %s", molecule)
+            data = fmt.parse_smiles(str(molecule), kekule=kekule)
         source = SourceInput(
             data,
             charge=charge if charge != 0 else data.charge,
@@ -287,37 +551,70 @@ def load(
             rebuild=rebuild,
             quick=quick,
         )
-    if source is not None:
-        if nci_detect:
-            from xyzrender.nci_filter import resolve_nci_types
-
-            source = replace(source, nci_types=resolve_nci_types(nci_detect))
-        if cell and source.cell_data is None:
-            logger.warning("load(..., cell=True): no Lattice= found in input file")
-        return _molecule_from_source(source, cube_data, camera=camera, volume_compatible=True)
-
-    # Legacy analysis graphs can still supply a lattice independently of a
-    # parsed input. Ordinary parsed sources carry it in their retained record.
-    if cell_data is None and "lattice" in graph.graph:
-        from xyzrender.types import CellData
-
-        cell_data = CellData(
-            lattice=np.array(graph.graph["lattice"], dtype=float),
-            cell_origin=np.array(graph.graph.get("lattice_origin", np.zeros(3)), dtype=float),
+    elif not is_stream and not mol_path.is_file():
+        raise FileNotFoundError(f"[Errno 2] No such file or directory: '{mol_path}'")
+    elif ts_detect and mol_path.suffix.lower() not in {".cube", ".cub"}:
+        mol = _load_ts_reference(
+            mol_path,
+            charge=charge,
+            multiplicity=multiplicity,
+            ts_frame=ts_frame,
+            kekule=kekule,
+            nci_detect=nci_detect,
+            cell=cell,
+            camera=camera,
         )
-    elif cell and cell_data is None:
-        logger.warning("load(..., cell=True): no Lattice= found in input file")
-
+        if trajectory_sources:
+            symbols = [data["symbol"] for _, data in mol.graph.nodes(data=True) if data["symbol"] != "*"]
+            if symbols != [symbol for symbol, _ in trajectory_sources[trajectory_reference_idx].data.atoms]:
+                raise ValueError("trajectory TS reference must use the selected source atom identities and order")
+            mol._trajectory_sources = trajectory_sources
+            mol._trajectory_reference_idx = trajectory_reference_idx
+        return _prepare_model(mol, unwrap=unwrap)
+    else:
+        source, cube_data = read_source(
+            cast("TextIOBase", molecule) if is_stream else mol_path,
+            frame=mol_frame,
+            charge=charge,
+            multiplicity=multiplicity,
+            kekule=kekule,
+            rebuild=rebuild,
+            quick=quick,
+            bohr=bohr,
+        )
     if nci_detect:
-        from xyzrender.readers import detect_nci
+        from xyzrender.nci_filter import resolve_nci_types
 
-        graph = detect_nci(graph, nci_detect)
+        source = replace(source, nci_types=resolve_nci_types(nci_detect))
+    if cell and source.cell_data is None:
+        logger.warning("load(..., cell=True): no Lattice= found in input file")
+    return _molecule_from_source(source, cube_data, camera=camera, unwrap=unwrap, volume_compatible=True)
 
-    mol = Molecule(graph=graph, cube_data=cube_data, cell_data=cell_data)
-    mol._source()
-    camera_rotation = graph.graph.pop("camera_rotation", None)
-    if camera_rotation is not None and camera:
-        mol._apply_camera(np.asarray(camera_rotation, dtype=float))
+
+def _load_ts_reference(
+    path: Path,
+    *,
+    charge: int,
+    multiplicity: int | None,
+    ts_frame: int,
+    kekule: bool,
+    cell: bool,
+    camera: bool,
+    nci_detect: bool | str | list[str] = False,
+) -> Molecule:
+    """Admit the declared analysis reference independently of collection slots.
+
+    The analysis graph owns chemistry, physical reference geometry and any
+    cell metadata. Collections detect their NCIs through their frame owner.
+    Physical preparation follows at the caller, after trajectory attachment
+    or through the existing ensemble preparation recipe.
+    """
+    from xyzrender.readers import load_ts_molecule
+
+    graph, _frames = load_ts_molecule(path, charge=charge, multiplicity=multiplicity, ts_frame=ts_frame, kekule=kekule)
+    mol = _molecule_from_analysis(graph, nci_detect=nci_detect, camera=camera)
+    if cell and mol.cell_data is None:
+        logger.warning("load(..., cell=True): no Lattice= found in input file")
     return mol
 
 
@@ -377,6 +674,10 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
         mol._source_frame = replace(source, atoms=tuple(atoms), volume_compatible=False)
         if mol._input is not None:
             mol._input = replace(mol._input, data=replace(mol._input.data, atoms=atoms))
+            if mol._trajectory_sources:
+                sources = list(mol._trajectory_sources)
+                sources[mol._trajectory_reference_idx] = mol._input
+                mol._trajectory_sources = tuple(sources)
         if mol.ensemble is not None:
             ens = mol.ensemble  # _apply_pose already owns the moved collection
             ens.positions[ens.reference_idx] = positions
@@ -505,7 +806,7 @@ def _tile_pore_centroids_radii(
 
 def _apply_hull_pore_workflow(
     cfg: "RenderConfig",
-    graph: "nx.Graph | None",
+    graph: "nx.Graph",
     *,
     hull: bool | str | list[int] | list[list[int]] | None,
     hull_color: str | list[str] | None,
@@ -521,14 +822,10 @@ def _apply_hull_pore_workflow(
     ring_min_size: int,
     face_planarity: float,
     cell_data: "CellData | None",
-    skip_hull_if_active: bool = False,
     color_graph: "nx.Graph | None" = None,
 ) -> None:
     """Detect hull faces/pores and apply hull + pore settings."""
     from xyzrender.hull import apply_hull_to_config, normalize_hull_subsets, resolve_hull_faces, resolve_hull_pores
-
-    if graph is None:
-        return
 
     # 1. Flag Initialization (hull may also be list[list[int]] for subsets)
     is_face = isinstance(hull, str) and hull in {"face", "faces"}
@@ -572,7 +869,7 @@ def _apply_hull_pore_workflow(
         _apply_graph = None if hide_graph else graph
 
     # 4. Apply Hull Configuration
-    if hull is not None and not (skip_hull_if_active and cfg.show_convex_hull):
+    if hull is not None:
         apply_hull_to_config(
             cfg,
             hull,
@@ -605,11 +902,161 @@ def _apply_hull_pore_workflow(
         cfg.pore_sphere_opacity = pore_opacity
 
 
+def _redetect_nci(mol: Molecule, selection: bool | str | list[str]) -> None:
+    """Decorate an owned model while retaining per-conformer chemistry."""
+    if mol.ensemble is not None:
+        ens = copy.copy(mol.ensemble)
+        from xyzrender.nci_filter import resolve_nci_types
+
+        graphs = copy.deepcopy(ens.conformer_graphs) if ens.conformer_graphs is not None else None
+        ens.conformer_graphs = _detect_ensemble_ncis(
+            mol.graph, ens.positions, resolve_nci_types(selection), conformer_graphs=graphs
+        )
+        mol.ensemble = ens
+        mol.graph = ens.conformer_graphs[ens.reference_idx]
+    else:
+        from xyzrender.readers import detect_nci
+
+        mol.graph = detect_nci(mol.graph, selection)
+
+
+def _finish_scene(
+    mol: Molecule,
+    cfg: RenderConfig,
+    *,
+    rotation: bool = False,
+    detect_nci: bool | str | list[str] = False,
+    ref: str | os.PathLike | None = None,
+    no_cell: bool = False,
+    axes: bool | None = None,
+    axis: str | None = None,
+    supercell: tuple[int, int, int] = (1, 1, 1),
+    ghosts: bool | None = None,
+    unwrap: bool = False,
+    labels: Sequence[str | Sequence[str]] | None = None,
+    label_file: str | None = None,
+    stereo: bool | list[str] = False,
+    stereo_style: str = "atom",
+    overlay: str | os.PathLike | Molecule | None = None,
+    overlay_color: str | None = None,
+    opacity: float | None = None,
+    align_atoms: str | list[int] | None = None,
+    surface_active: bool = False,
+    mo: bool = False,
+    hull: bool | str | list[int] | list[list[int]] | None = None,
+    hull_color: str | list[str] | None = None,
+    hull_opacity: float | None = None,
+    hull_edge: bool | None = None,
+    hull_edge_width_ratio: float | None = None,
+    hull_color_type: str = "type",
+    pore: bool = False,
+    pore_color: str | None = None,
+    pore_opacity: float | None = None,
+    ring_max_size: int = 100,
+    ring_min_size: int = 3,
+    face_planarity: float = 0.25,
+    hide_metals: bool = False,
+) -> PreparedScene:
+    """Own one feature order for static projection and rotation motion.
+
+    Source/style inputs are already admitted. Work on owned geometry, bind
+    source-dependent features before global bond/visibility edits, then resolve
+    the view. Unit-cell analysis retains its unexpanded graph; hull colouring
+    and display indices use realized geometry. The returned value is the only
+    input passed to private painting or rotation consumers.
+
+    Rotation changes depth-tie handling and the declared camera fit policy,
+    not feature order. Surface projection/encoding belongs to its consumer.
+    """
+    if supercell != (1, 1, 1) and mol.cell_data is None:
+        raise ValueError("supercell requires an input with a unit cell (lattice).")
+    rmol = mol.copy()
+    if detect_nci:
+        _redetect_nci(rmol, detect_nci)
+    if ref is not None:
+        path = Path(ref)
+        if path.is_file():
+            if mol.oriented:
+                logger.warning("ref overrides interactive orientation (ref file %s exists)", path)
+            _apply_ref_orientation(rmol, path, cfg)
+        else:
+            _apply_and_save_ref(rmol, cfg, path)
+    from xyzrender.annotations import bind_annotations
+
+    bind_annotations(cfg, rmol.graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style)
+    if rmol.ensemble is not None:
+        rmol = _realize_ensemble(
+            rmol,
+            z_nudge=not rotation,
+            overlay=overlay is not None,
+            surfaces=surface_active,
+            axis=axis,
+            supercell=supercell,
+            ghosts=ghosts,
+            axes=axes,
+        )
+    unit_graph = rmol.graph
+    if rmol.cell_data is not None:
+        unit_graph = _apply_cell_config(
+            rmol,
+            cfg,
+            axis=axis,
+            axes=(not no_cell) if axes is None else axes,
+            supercell=supercell,
+            ghosts=ghosts,
+            unwrap=unwrap,
+        )
+    elif "lattice" in mol.graph.graph:
+        logger.info("Lattice found in graph; use load(..., cell=True) to draw the unit cell box")
+    capture_hydrogen_visibility(rmol.graph, cfg)
+    if overlay is not None:
+        view_pose = prepare_view(rmol, cfg, OVERLAY_VIEW)
+        rmol = _apply_overlay(
+            mol,
+            rmol,
+            cfg,
+            overlay,
+            view_pose=view_pose,
+            overlay_color=overlay_color,
+            overlay_opacity=opacity,
+            align_atoms=align_atoms,
+            has_surfaces=surface_active,
+        )
+    _apply_hull_pore_workflow(
+        cfg,
+        unit_graph,
+        hull=hull,
+        hull_color=hull_color,
+        hull_opacity=hull_opacity,
+        hull_edge=hull_edge,
+        hull_edge_width_ratio=hull_edge_width_ratio,
+        hull_color_type=hull_color_type,
+        pore=pore,
+        pore_color=pore_color,
+        pore_opacity=pore_opacity,
+        supercell=supercell,
+        face_planarity=face_planarity,
+        cell_data=rmol.cell_data,
+        ring_max_size=ring_max_size,
+        ring_min_size=ring_min_size,
+        color_graph=rmol.graph,
+    )
+    if surface_active and cfg.show_convex_hull:
+        raise ValueError("convex hull and surface rendering (mo/dens/esp/nci) are mutually exclusive")
+    legend = bind_appearance(rmol.graph, cfg)
+    if hide_metals:
+        rmol = _hide_metals(rmol, cfg)
+    if overlay is None:
+        policy = ROTATION_VIEW if rotation else SURFACE_VIEW if surface_active else STATIC_VIEW
+        prepare_view(rmol, cfg, policy, tilt_degrees=-30.0 if mo and rmol.cube_data is not None else None)
+    return PreparedScene(rmol, cfg, legend)
+
+
 def render(
     molecule: str | os.PathLike | Molecule,
     *,
-    config: str | RenderConfig = "default",
-    # --- Style (only when config is a preset name or file path) ---
+    config: str | Mapping[str, Any] | RenderConfig = "default",
+    # --- Style (preset name, file or definition; pre-built configs retain values) ---
     canvas_size: int | None = None,
     atom_scale: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
@@ -670,7 +1117,7 @@ def render(
     detect_nci: bool | str | list[str] = False,
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
-    vdw: bool | list[int] | None = None,
+    vdw: bool | str | list[int] | None = None,
     idx: bool | str = False,
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
@@ -684,12 +1131,12 @@ def render(
     # lists).  Affects the atom circle only; adjacent bonds stay opaque.
     atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
     # --- Annotations ---
-    labels: list[str] | None = None,
+    labels: Sequence[str | Sequence[str]] | None = None,
     label_file: str | None = None,
     stereo: bool | list[str] = False,
     stereo_style: str = "atom",
     # --- Vector arrows ---
-    vector: str | Path | dict | list[VectorArrow] | None = None,
+    vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
     vector_scale: float | None = None,
     vector_color: str | None = None,
     # --- Surface opacity ---
@@ -760,10 +1207,10 @@ def render(
         A :class:`Molecule` from :func:`load`, or a file path (loaded with
         defaults).
     config:
-        Config preset name (``"default"``, ``"flat"``, …), path to a JSON
-        config file, or a pre-built :class:`~xyzrender.types.RenderConfig`
-        from :func:`build_config`.  Style kwargs below are only applied when
-        *config* is a string.
+        Preset name, JSON path or mapping using the preset schema, or a
+        pre-built :class:`~xyzrender.types.RenderConfig` from :func:`build_config`.
+        Preset definitions receive source-dependent defaults; pre-built
+        configs retain their values. Style kwargs apply to preset definitions.
     orient:
         ``True`` / ``False`` to force / suppress PCA auto-orientation.
         ``None`` (default) enables auto-orientation, unless the molecule was
@@ -833,7 +1280,9 @@ def render(
         Defaults to ``viridis`` for ``cmap=...`` and ``rainbow`` for ESP
         when not specified explicitly.
     labels:
-        Inline annotation spec strings (e.g. ``["1 2 d", "3 a", "1 NBO"]``).
+        Inline annotation strings (e.g. ``["1 2 d", "3 a", "1 NBO"]``) or
+        token sequences, preserving custom text within a token. Requests bind
+        to the filtered physical reference before display expansion.
     label_file:
         Path to an annotation file (same format as ``--label``).
     stereo:
@@ -920,21 +1369,24 @@ def render(
     SVGResult
         Wrapper around the SVG string.  Displays inline in Jupyter.
     """
-    from xyzrender.renderer import render_svg
+    from xyzrender.renderer import _paint_svg, drawing_scene
 
     mol = _resolve_render_molecule(molecule, unwrap=unwrap)
     if only is not None or exclude is not None:
         mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
 
-    # Supercell requires lattice/cell_data
-    if supercell != (1, 1, 1) and mol.cell_data is None:
-        raise ValueError("supercell requires an input with a unit cell (lattice).")
-
-    _is_ensemble = mol.ensemble is not None
-
+    active_surfaces = tuple(
+        name
+        for name, active in (("mo", mo), ("dens", dens), ("esp", esp is not None), ("nci", nci is not None))
+        if active
+    )
     cfg = _prepare_source_style(
         config,
         mol,
+        vector=vector,
+        vector_scale=vector_scale,
+        vector_color=vector_color,
+        surface_modes=active_surfaces,
         no_cell=no_cell,
         cell_color=cell_color,
         cell_width=cell_width,
@@ -1007,95 +1459,42 @@ def render(
         auto_align=auto_align,
         opacity=None if overlay is not None else opacity,
     )
-    rmol = mol.copy()
-
-    if detect_nci:
-        if _is_ensemble:
-            ens = copy.copy(rmol.ensemble)
-            assert ens is not None
-            ens.conformer_graphs = _detect_ensemble_ncis(
-                rmol.graph, ens.positions, detect_nci, conformer_graphs=ens.conformer_graphs
-            )
-            rmol.ensemble = ens
-            rmol.graph = ens.conformer_graphs[ens.reference_idx]
-        else:
-            from xyzrender.readers import detect_nci as _detect_nci
-
-            rmol.graph = _detect_nci(rmol.graph, detect_nci)
-
-    # --- Orientation reference ---
-    if ref is not None:
-        ref_path = Path(ref)
-        if ref_path.is_file():
-            if mol.oriented:
-                logger.warning("ref overrides interactive orientation (ref file %s exists)", ref_path)
-            _apply_ref_orientation(rmol, ref_path, cfg)
-        else:
-            _apply_and_save_ref(rmol, cfg, ref_path)
-
-    if _is_ensemble:
-        rmol = _realize_ensemble(
-            rmol,
-            z_nudge=True,
-            overlay=overlay is not None,
-            surfaces=bool(mo or dens or esp is not None or nci is not None),
-            axis=axis,
-            supercell=supercell,
-            ghosts=ghosts,
-            axes=axes,
-        )
-
-    # --- Vectors (user-supplied + crystal axes) ---
-    # axes=None (default) → show axes unless no_cell is set.
-    _show_axes = (not no_cell) if axes is None else axes
-    _combine_vector_sources(
+    has_surface = bool(active_surfaces)
+    scene = _finish_scene(
+        mol,
         cfg,
-        rmol.graph,
-        vector=vector,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        cell_data=rmol.cell_data,
-        axes=_show_axes,
+        detect_nci=detect_nci,
+        ref=ref,
+        no_cell=no_cell,
+        axes=axes,
+        axis=axis,
+        supercell=supercell,
+        ghosts=ghosts,
+        unwrap=unwrap,
+        labels=labels,
+        label_file=label_file,
+        stereo=stereo,
+        stereo_style=stereo_style,
+        overlay=overlay,
+        overlay_color=overlay_color,
+        opacity=opacity,
+        align_atoms=align_atoms,
+        surface_active=has_surface,
+        mo=mo,
+        hull=hull,
+        hull_color=hull_color,
+        hull_opacity=hull_opacity,
+        hull_edge=hull_edge,
+        hull_edge_width_ratio=hull_edge_width_ratio,
+        hull_color_type=hull_color_type,
+        pore=pore,
+        pore_color=pore_color,
+        pore_opacity=pore_opacity,
+        ring_max_size=ring_max_size,
+        ring_min_size=ring_min_size,
+        face_planarity=face_planarity,
+        hide_metals=hide_metals,
     )
-
-    # --- Cell / crystal config ---
-    if rmol.cell_data is not None:
-        _apply_cell_config(
-            rmol,
-            cfg,
-            axis=axis,
-            supercell=supercell,
-            ghosts=ghosts,
-            bo_explicit=bo,
-            unwrap=unwrap,
-        )
-    elif "lattice" in mol.graph.graph:
-        logger.info("Lattice found in graph; use load(..., cell=True) to draw the unit cell box")
-
-    # --- Annotations ---
-    if labels or label_file:
-        from xyzrender.annotations import parse_annotations
-
-        inline = [s.split() for s in labels] if labels else None
-        cfg.annotations = parse_annotations(inline_specs=inline, file_path=label_file, graph=rmol.graph)
-    if stereo:
-        from xyzrender.stereo import build_stereo_annotations
-
-        _cls = set(stereo) if isinstance(stereo, list) else None
-        cfg.annotations.extend(build_stereo_annotations(rmol.graph, rs_style=stereo_style, classes=_cls))
-
-    # --- Overlay ---
-    if overlay is not None:
-        rmol = _apply_overlay(
-            mol,
-            rmol,
-            cfg,
-            overlay,
-            overlay_color=overlay_color,
-            overlay_opacity=opacity,
-            align_atoms=align_atoms,
-            has_surfaces=mo or dens or esp is not None or nci is not None,
-        )
 
     # --- Warn about ignored surface-specific params ---
     if not mo and (mo_pos_color or mo_neg_color or mo_blur is not None or mo_upsample is not None or flat_mo):
@@ -1107,15 +1506,12 @@ def render(
     if hull is None and (hull_color is not None or hull_opacity is not None or hull_edge is not None):
         logger.warning("hull params ignored (hull not active)")
 
-    # --- Surfaces ---
     _validate_and_compute_surfaces(
-        rmol,
-        cfg,
+        scene,
         mo=mo,
         dens=dens,
         esp=esp,
         nci=nci,
-        vdw=vdw,
         overrides=SurfaceOverrides(
             iso=iso,
             mo_pos_color=mo_pos_color,
@@ -1129,46 +1525,11 @@ def render(
         ),
     )
 
-    # --- Bond rules (unbond / bond / haptic) ---
-    if cfg.unbond or cfg.bond or cfg.haptic:
-        from xyzrender.bond_rules import apply_bond_rules
-
-        apply_bond_rules(rmol.graph, cfg)
-
-    # --- Convex hull + pore spheres ---
-    # Pass color_graph=rmol.graph so ring fingerprinting uses the expanded
-    # supercell graph for per-type/per-env hull coloring. The gif path
-    # leaves color_graph=None because its graph is still the unit cell at
-    # this point — see _apply_hull_pore_workflow for the fallback.
-    _apply_hull_pore_workflow(
-        cfg,
-        rmol.graph,
-        hull=hull,
-        hull_color=hull_color,
-        hull_opacity=hull_opacity,
-        hull_edge=hull_edge,
-        hull_edge_width_ratio=hull_edge_width_ratio,
-        hull_color_type=hull_color_type,
-        pore=pore,
-        pore_color=pore_color,
-        pore_opacity=pore_opacity,
-        supercell=supercell,
-        face_planarity=face_planarity,
-        cell_data=mol.cell_data,
-        ring_max_size=ring_max_size,
-        ring_min_size=ring_min_size,
-        color_graph=rmol.graph,
-    )
-
-    if hide_metals:
-        rmol = _hide_metals(rmol, cfg)
-
-    # --- Render ---
-    svg = render_svg(rmol.graph, cfg)
+    svg = _paint_svg(drawing_scene(scene.model.graph, scene.config, scene.legend))
 
     # --- Write output ---
     if output is not None:
-        _write_output(svg, Path(output), cfg)
+        _write_output(svg, Path(output), scene.config)
 
     return SVGResult(svg)
 
@@ -1202,8 +1563,8 @@ def render_gif(
     vib_scale: float = 1.0,
     vib_label: bool = False,
     ts_frame: int = 0,
-    config: str | RenderConfig = "default",
-    # --- Style (same as render(), only used when config is a string) ---
+    config: str | Mapping[str, Any] | RenderConfig = "default",
+    # --- Style (same preset-definition contract as render()) ---
     canvas_size: int | None = None,
     atom_scale: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
@@ -1284,6 +1645,14 @@ def render_gif(
     detect_nci: bool | str | list[str] = False,
     # --- Manual TS bonds (1-indexed atom numbering) ---
     ts_bonds: list[tuple[int, int]] | None = None,
+    nci_bonds: list[tuple[int, int]] | None = None,
+    vdw: bool | str | list[int] | None = None,
+    idx: bool | str = False,
+    atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
+    labels: Sequence[str | Sequence[str]] | None = None,
+    label_file: str | None = None,
+    stereo: bool | list[str] = False,
+    stereo_style: str = "atom",
     # --- Scalar colormaps (same 1-indexed public inputs as render) ---
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
@@ -1291,8 +1660,8 @@ def render_gif(
     cmap_palette: str | None = None,
     cmap_symm: bool = False,
     cbar: bool = False,
-    # --- Vector arrows (gif_rot only) ---
-    vector: str | Path | dict | list[VectorArrow] | None = None,
+    # --- Fixed user vector arrows ---
+    vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
     vector_scale: float | None = None,
     vector_color: str | None = None,
     # --- Surfaces (gif_rot only) ---
@@ -1342,16 +1711,19 @@ def render_gif(
     Parameters
     ----------
     molecule:
-        A :class:`Molecule` from :func:`load`, or a file path.  For
-        *gif_ts*, *gif_vib*, and *gif_trj* modes, a file path is required (the
-        trajectory or vibration data is read directly from disk).
+        A :class:`Molecule` from :func:`load`, or a file path. Trajectory
+        models must be loaded with ``trajectory=True``. Vibration models
+        use ``load(..., vibration_mode=MODE, vibration_frames=N)``;
+        automatic TS sources also request ``ts_detect=True``. File inputs
+        use this same admission before style and feature binding.
     gif_rot:
         Rotation axis: ``"x"``, ``"y"``, ``"z"``, diagonal (``"xy"``,
         …), or a 3-digit Miller index (``"111"``). Pass ``True`` to use
         the default ``"y"`` axis.
     gif_trj:
-        Trajectory animation — *molecule* must be a multi-frame XYZ with a
-        fixed atom count, unless *var_atoms* is set.
+        Animate an admitted trajectory model or a trajectory file. File paths
+        load with default chemistry; use ``load(..., trajectory=True)`` to
+        retain explicit load options or an interactive view.
     trj_bonds:
         Rebuild the molecular graph from every frame instead of once from
         the last frame, so changing connectivity (e.g. NEB-TS MEPs) is shown
@@ -1365,18 +1737,22 @@ def render_gif(
         The same frame is used to derive a rotation that is applied to all
         trajectory frames. By default this matches the frame used by
         :func:`load`: the first frame for XYZ and the last geometry for QM
-        outputs.
+        outputs, or the reference selected when loading a trajectory model.
+        An explicit index selects that source while retaining the known view.
     gif_bounce:
         Bounce rotation GIF. Either an amplitude in degrees (axis defaults
         to ``"y"``) or a ``(degrees, axis)`` tuple — e.g. ``50`` or
         ``(50, "xy")``. *axis* uses the same vocabulary as *gif_rot*.
         Mutually exclusive with *gif_rot*.
     gif_ts:
-        Transition-state vibration animation (requires ``xyzrender[ts]``).
+        Transition-state vibration animation. Automatic analysis requires
+        ``xyzrender[ts]``; manual XYZ input reuses its canonical file frames.
     gif_vib:
         Animate a vibrational transition from a frequency calculation.
     vib_frames:
-        Vibration frame count (a positive multiple of four).
+        Requested generation samples (a positive multiple of four). For an
+        admitted model this must match its load request; generation is not
+        repeated. XYZ files already supply their frame count.
     vib_scale:
         Positive multiplier for the vibration displacement amplitude.
     vib_label:
@@ -1409,7 +1785,8 @@ def render_gif(
     annotation_graph:
         Trajectory TS/NCI edge attributes to copy without changing orientation.
     config:
-        Preset name, JSON path, or pre-built :class:`~xyzrender.types.RenderConfig`.
+        Preset name, JSON path, preset-definition mapping, or pre-built
+        :class:`~xyzrender.types.RenderConfig`, with the same precedence as :func:`render`.
 
     Returns
     -------
@@ -1417,61 +1794,26 @@ def render_gif(
         Wrapper with path to the written GIF file.
     """
     from xyzrender.gif import (
-        ROTATION_AXES,
-        render_diffuse_gif,
-        render_rotation_gif,
+        _render_diffuse_gif,
+        _render_rotation_gif,
+        _render_vibration_gif,
         render_trajectory_gif,
-        render_vibration_gif,
     )
 
-    if isinstance(gif_rot, bool):
-        gif_rot = "y" if gif_rot else None
-
-    if isinstance(gif_bounce, tuple):
-        bounce_deg, bounce_ax = gif_bounce
-    else:
-        bounce_deg, bounce_ax = gif_bounce, None
-
-    has_vibration = gif_ts or gif_vib is not None
-
-    if not (gif_rot or bounce_deg is not None or gif_trj or has_vibration or gif_diffuse):
+    if not (gif_rot or gif_bounce is not None or gif_trj or gif_ts or gif_vib is not None or gif_diffuse):
         msg = "render_gif: set gif_rot, gif_bounce, gif_trj=True, gif_ts=True, gif_vib=MODE, or gif_diffuse=True"
         raise ValueError(msg)
-
-    if gif_vib is not None and (isinstance(gif_vib, bool) or not isinstance(gif_vib, int) or gif_vib < 0):
-        msg = "render_gif: gif_vib must be a zero-based mode index (an integer >= 0)"
-        raise ValueError(msg)
-    if not np.isfinite(vib_scale) or vib_scale <= 0:
-        msg = "render_gif: vib_scale must be finite and > 0"
-        raise ValueError(msg)
-    if vib_frames is not None and (
-        isinstance(vib_frames, bool) or not isinstance(vib_frames, int) or vib_frames <= 0 or vib_frames % 4 != 0
-    ):
-        msg = "render_gif: vib_frames must be a positive multiple of 4"
-        raise ValueError(msg)
-    if gif_ts and gif_vib is not None:
-        msg = "render_gif: gif_ts and gif_vib are mutually exclusive"
-        raise ValueError(msg)
-    if has_vibration and gif_trj:
-        msg = "render_gif: vibration modes and gif_trj are mutually exclusive"
-        raise ValueError(msg)
-
-    if gif_diffuse and (has_vibration or gif_trj):
-        msg = "render_gif: gif_diffuse is mutually exclusive with vibration / gif_trj modes"
-        raise ValueError(msg)
-
-    if bounce_deg is not None:
-        if bounce_deg <= 0:
-            msg = "render_gif: gif_bounce must be > 0"
-            raise ValueError(msg)
-        if gif_trj or gif_diffuse:
-            msg = "render_gif: gif_bounce is mutually exclusive with gif_trj / gif_diffuse"
-            raise ValueError(msg)
-        if gif_rot:
-            msg = (
-                "render_gif: gif_bounce and gif_rot are mutually exclusive — use gif_bounce=(deg, axis) to set the axis"
-            )
-            raise ValueError(msg)
+    gif_rot, bounce_deg, bounce_ax, has_vibration = _resolve_gif_motion(
+        gif_rot=gif_rot,
+        gif_bounce=gif_bounce,
+        gif_trj=gif_trj,
+        gif_ts=gif_ts,
+        gif_vib=gif_vib,
+        gif_diffuse=gif_diffuse,
+        vib_frames=vib_frames,
+        vib_scale=vib_scale,
+        diffuse_rot=diffuse_rot,
+    )
 
     if (mo or dens) and (has_vibration or gif_trj or gif_diffuse):
         active_surf = "mo" if mo else "dens"
@@ -1488,22 +1830,6 @@ def render_gif(
     if overlay is not None and (mo or dens):
         msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens)"
         raise ValueError(msg)
-
-    # skeletal_style is a 2D line diagram — GIF rotation/animation is not meaningful
-    _cd_flag = (isinstance(config, str) and config == "skeletal") or (
-        not isinstance(config, str) and config.skeletal_style
-    )
-    if _cd_flag:
-        msg = "render_gif: skeletal_style is not supported with GIF rendering"
-        raise ValueError(msg)
-
-    for _name, _ax in (("gif_rot", gif_rot), ("gif_bounce axis", bounce_ax)):
-        if not _ax or _ax in ROTATION_AXES:
-            continue
-        test = _ax.lstrip("-")
-        if not (test.isdigit() and len(test) >= 3):
-            msg = f"render_gif: invalid {_name} {_ax!r} — use 'x', 'y', 'z', or 3-digit Miller index"
-            raise ValueError(msg)
 
     if rot_frames != 120 and not gif_rot and bounce_deg is None:
         logger.warning("rot_frames has no effect without gif_rot")
@@ -1523,56 +1849,87 @@ def render_gif(
     if vib_label and not has_vibration:
         logger.warning("vib_label has no effect without gif_ts or gif_vib")
 
-    # Resolve input once; retain the source path for trajectory reading and output naming.
+    # Resolve input once; source-specific binding follows actual admission.
     if isinstance(molecule, Molecule):
-        if has_vibration or gif_trj:
-            msg = (
-                "render_gif: pass a file path (not a Molecule) for gif_ts / gif_vib / gif_trj modes — "
-                "the trajectory is read from disk."
-            )
-            raise ValueError(msg)
         mol_path = None
     else:
         mol_path = Path(str(molecule))
     trajectory_sources = None
     trajectory_reference = None
-    if gif_trj:
-        from xyzrender.readers import _read_frame_sources
-
-        assert mol_path is not None
-        trajectory_sources = _read_frame_sources(mol_path, var_atoms=var_atoms)
-        if len(trajectory_sources) < 2:
-            raise ValueError("render_gif(gif_trj=True) requires a multi-frame XYZ file")
-        trajectory_reference = trj_reference_frame
-        if trajectory_reference is None:
-            trajectory_reference = 0 if mol_path.suffix.lower() == ".xyz" else len(trajectory_sources) - 1
-        if not 0 <= trajectory_reference < len(trajectory_sources):
-            raise ValueError(
-                f"Trajectory reference frame {trajectory_reference} is out of range "
-                f"for {len(trajectory_sources)} frames"
+    if has_vibration:
+        # Read preset syntax before admission; contextual defaults/selectors
+        # still bind once below, against the actual generated reference.
+        config = config if isinstance(config, RenderConfig) else load_config(config)
+        configured_pairs = config.ts_bonds if isinstance(config, RenderConfig) else config.get("ts_bonds", ())
+        analyse = _needs_ts_detection(gif_ts, ts_bonds, configured_pairs)
+        mode = gif_vib if gif_vib is not None else 0
+        if isinstance(molecule, Molecule):
+            mol = molecule
+            data = mol._vibration
+            if data is None:
+                raise ValueError("render_gif: load the model with vibration_mode= for gif_ts/gif_vib")
+            if mode != data.mode or (vib_frames is not None and vib_frames != data.frame_request):
+                raise ValueError("render_gif: mode/frame generation differs from the admitted vibration input")
+            if ts_frame not in (0, data.reference_idx):
+                raise ValueError("render_gif: ts_frame differs from the admitted vibration reference")
+            if analyse and mol._input is not None:
+                raise ValueError("render_gif: automatic TS animation requires load(..., ts_detect=True)")
+            if gif_vib is not None and mol._input is None:
+                raise ValueError("render_gif: load a normal mode without ts_detect=True")
+            mol = vibration_reference(mol)
+        else:
+            mol = load(
+                molecule,
+                vibration_mode=mode,
+                vibration_frames=vib_frames,
+                ts_frame=ts_frame,
+                ts_detect=analyse,
             )
-        volume_compatible = True
-        if unwrap:
-            normalized = [_unwrap_source_input(source) for source in trajectory_sources]
-            volume_compatible = normalized[trajectory_reference] is None
-            trajectory_sources = [
-                new if new is not None else old for old, new in zip(trajectory_sources, normalized, strict=True)
-            ]
-        if reference_graph is not None:
-            varying = len({len(source.data.atoms) for source in trajectory_sources}) > 1
-            trajectory_sources = [
-                replace(
-                    source,
-                    charge=reference_graph.graph.get("total_charge", 0),
-                    multiplicity=source.multiplicity if varying else reference_graph.graph.get("multiplicity"),
-                )
-                for source in trajectory_sources
-            ]
-        mol = _molecule_from_source(
-            trajectory_sources[trajectory_reference],
-            camera=False,
-            volume_compatible=volume_compatible,
-        )
+    elif gif_trj:
+        if isinstance(molecule, Molecule):
+            mol = _prepare_model(molecule, unwrap=unwrap)
+            if not mol._trajectory_sources:
+                raise ValueError("render_gif(gif_trj=True): load the model with trajectory=True")
+            if trj_reference_frame is not None:
+                if not 0 <= trj_reference_frame < len(mol._trajectory_sources):
+                    raise ValueError(
+                        f"Trajectory reference frame {trj_reference_frame} is out of range "
+                        f"for {len(mol._trajectory_sources)} frames"
+                    )
+                if trj_reference_frame != mol._trajectory_reference_idx:
+                    previous = mol
+                    if previous._input is None:
+                        # Re-selection is a new join for an independent analysis graph.
+                        symbols = [symbol for symbol, _ in previous._source().atoms]
+                        if symbols != [
+                            symbol for symbol, _ in previous._trajectory_sources[trj_reference_frame].data.atoms
+                        ]:
+                            raise ValueError(
+                                "trajectory TS reference must use the selected source atom identities and order"
+                            )
+                        mol = copy.copy(previous)
+                    else:
+                        mol = _molecule_from_source(
+                            previous._trajectory_sources[trj_reference_frame],
+                            camera=False,
+                            volume_compatible=True,
+                        )
+                        if previous.oriented:
+                            mol._apply_pose(previous._source().pose)
+                            mol.oriented = True
+                    mol._trajectory_sources = previous._trajectory_sources
+                    mol._trajectory_reference_idx = trj_reference_frame
+        else:
+            mol = load(
+                molecule, trajectory=True, var_atoms=var_atoms, reference_frame=trj_reference_frame, unwrap=unwrap
+            )
+        trajectory_reference = mol._trajectory_reference_idx
+        trajectory_sources = mol._trajectory_sources
+        selected_nci_types = trajectory_sources[trajectory_reference].nci_types
+        if not detect_nci and (selected_nci_types is None or selected_nci_types):
+            detect_nci = True if selected_nci_types is None else sorted(selected_nci_types)
+        if annotation_graph is None and reference_graph is None:
+            annotation_graph = mol.graph
     else:
         mol = _resolve_render_molecule(molecule, unwrap=unwrap)
     if only is not None or exclude is not None:
@@ -1581,6 +1938,14 @@ def render_gif(
     cfg = _prepare_source_style(
         config,
         mol,
+        vector=vector,
+        vector_scale=vector_scale,
+        vector_color=vector_color,
+        surface_modes=tuple(name for name, active in (("mo", mo), ("dens", dens)) if active),
+        nci_bonds=nci_bonds,
+        vdw=vdw,
+        idx=idx,
+        atom_opacity=atom_opacity,
         no_cell=no_cell,
         cell_color=cell_color,
         cell_width=cell_width,
@@ -1651,49 +2016,8 @@ def render_gif(
         auto_align=auto_align,
     )
 
-    _dynamic_nci = gif_ts or gif_trj
-    if detect_nci and not _dynamic_nci:
-        mol = mol.copy()
-        if mol.ensemble is not None:
-            ens = copy.copy(mol.ensemble)
-            ens.conformer_graphs = _detect_ensemble_ncis(
-                mol.graph, ens.positions, detect_nci, conformer_graphs=ens.conformer_graphs
-            )
-            mol.ensemble = ens
-            mol.graph = ens.conformer_graphs[ens.reference_idx]
-        else:
-            from xyzrender.readers import detect_nci as _detect_nci
-
-            mol.graph = _detect_nci(mol.graph, detect_nci)
-
-    # --- Convex hull / pore (detection + config) ---
-    _apply_hull_pore_workflow(
-        cfg,
-        mol.graph,
-        hull=hull,
-        hull_color=hull_color,
-        hull_opacity=hull_opacity,
-        hull_edge=hull_edge,
-        hull_edge_width_ratio=hull_edge_width_ratio,
-        hull_color_type=hull_color_type,
-        pore=pore,
-        pore_color=pore_color,
-        pore_opacity=pore_opacity,
-        supercell=supercell,
-        face_planarity=face_planarity,
-        cell_data=mol.cell_data,
-        ring_max_size=ring_max_size,
-        ring_min_size=ring_min_size,
-        skip_hull_if_active=True,
-    )
-
-    if hide_metals:
-        mol = _hide_metals(mol, cfg)
-
-    # Surface / hull mutual exclusivity (also catches hull set on pre-built config)
-    if cfg.show_convex_hull and (mo or dens):
-        msg = "render_gif: convex hull and surface rendering (mo/dens) are mutually exclusive"
-        raise ValueError(msg)
+    if cfg.skeletal_style:
+        raise ValueError("render_gif: skeletal_style is not supported with GIF rendering")
 
     # Resolve output path
     if output is not None:
@@ -1710,48 +2034,75 @@ def render_gif(
         msg = f"render_gif: output must have .gif extension, got {gif_path.suffix!r}"
         raise ValueError(msg)
 
-    # Resolve the caller's reference once, before dispatching any GIF mode.
-    rmol = mol.copy()
+    # File-driven modes retain their explicit frame preparation. Ordinary
+    # rotation uses the same feature producer as static rendering below.
+    rmol = mol
+    if has_vibration or gif_trj or gif_diffuse:
+        rmol = mol if has_vibration else mol.copy()
+        if detect_nci and gif_diffuse:
+            _redetect_nci(rmol, detect_nci)
 
-    if ref is not None and not gif_diffuse:
-        _ref_mol = rmol
-        if (gif_trj or has_vibration) and reference_graph is not None:
-            _ref_mol = Molecule(graph=copy.deepcopy(reference_graph), cell_data=copy.deepcopy(mol.cell_data))
-        _ref_path = Path(ref)
-        if _ref_path.is_file():
-            _apply_ref_orientation(_ref_mol, _ref_path, cfg)
-        else:
-            _apply_and_save_ref(_ref_mol, cfg, _ref_path)
-        rmol = _ref_mol
-        if gif_trj or has_vibration:
-            reference_graph = rmol.graph
+        if gif_diffuse:
+            capture_hydrogen_visibility(rmol.graph, cfg)
+
+        # --- Convex hull / pore (detection + config) ---
+        _apply_hull_pore_workflow(
+            cfg,
+            rmol.graph,
+            hull=hull,
+            hull_color=hull_color,
+            hull_opacity=hull_opacity,
+            hull_edge=hull_edge,
+            hull_edge_width_ratio=hull_edge_width_ratio,
+            hull_color_type=hull_color_type,
+            pore=pore,
+            pore_color=pore_color,
+            pore_opacity=pore_opacity,
+            supercell=supercell,
+            face_planarity=face_planarity,
+            cell_data=rmol.cell_data,
+            ring_max_size=ring_max_size,
+            ring_min_size=ring_min_size,
+        )
+
+        # Resolve the caller's reference once, before dispatching any GIF mode.
+        if ref is not None and not gif_diffuse:
+            _ref_path = Path(ref)
+            if _ref_path.is_file():
+                _apply_ref_orientation(rmol, _ref_path, cfg)
+            else:
+                _apply_and_save_ref(rmol, cfg, _ref_path)
+            reference_graph = None  # The explicit file view now owns the pose.
+
+        if gif_trj or gif_diffuse:
+            from xyzrender.annotations import bind_annotations
+
+            bind_annotations(
+                cfg, rmol.graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style
+            )
 
     # --- Dispatch ---
 
     if has_vibration:
-        # render_vibration_gif reads mol_path directly — no ref_graph load needed.
         _vib_axis = bounce_ax or gif_rot or ("y" if bounce_deg is not None else None)
         vib_cfg = cfg
         if gif_vib is not None and cfg.ts_bonds:
             vib_cfg = copy.copy(cfg)
             vib_cfg.ts_bonds = []
-        render_vibration_gif(
-            path=str(mol_path),
+        _render_vibration_gif(
+            mol=rmol,
             config=vib_cfg,
             output=str(gif_path),
-            charge=mol.graph.graph.get("total_charge", 0),
-            multiplicity=mol.graph.graph.get("multiplicity"),
             gif_vib=gif_vib,
-            vib_frames=vib_frames,
             vib_scale=vib_scale,
             vib_label=vib_label,
             fps=gif_fps,
-            ts_frame=ts_frame,
             reference_graph=reference_graph,
             detect_nci=detect_nci,
-            # Ordinary normal modes must never enter graphRC's TS-analysis
-            # path.  TS auto-detection is only meaningful for gif_ts.
-            auto_detect_ts=gif_ts and ts_bonds is None and not cfg.ts_bonds,
+            labels=labels,
+            label_file=label_file,
+            stereo=stereo,
+            stereo_style=stereo_style,
             axis=_vib_axis,
             n_frames=rot_frames if _vib_axis else None,
             bounce_degrees=float(bounce_deg) if bounce_deg is not None else None,
@@ -1778,6 +2129,7 @@ def render_gif(
             reference_graph=reference_graph,
             reference_frame=trajectory_reference,
             annotation_graph=annotation_graph,
+            _source_pose=rmol._source().pose if rmol.oriented else None,
             axis=gif_rot,
             trj_bonds=trj_bonds,
             detect_nci=detect_nci,
@@ -1788,14 +2140,12 @@ def render_gif(
     elif gif_diffuse:
         from xyzrender.diffuse import parse_anchor
 
-        if cfg.unbond or cfg.bond or cfg.haptic:
-            from xyzrender.bond_rules import apply_bond_rules
-
-            apply_bond_rules(rmol.graph, cfg)
-
-        render_diffuse_gif(
-            graph=rmol.graph,
-            config=cfg,
+        legend = bind_appearance(rmol.graph, cfg)
+        if hide_metals:
+            rmol = _hide_metals(rmol, cfg)
+        prepare_view(rmol, cfg, ROTATION_VIEW)
+        _render_diffuse_gif(
+            PreparedScene(rmol, cfg, legend),
             output=str(gif_path),
             fps=gif_fps,
             n_frames=diffuse_frames,
@@ -1803,71 +2153,56 @@ def render_gif(
             bonds=diffuse_bonds,
             reverse=diffuse_reverse,
             rotation_axis=gif_rot,
-            rotation_degrees=float(diffuse_rot) if diffuse_rot else 360.0,
+            rotation_degrees=float(diffuse_rot) if diffuse_rot is not None else 360.0,
             anchor=parse_anchor(anchor),
         )
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
     else:
-        if rmol.ensemble is not None:
-            rmol = _realize_ensemble(
-                rmol,
-                z_nudge=False,
-                overlay=overlay is not None,
-                surfaces=bool(mo or dens),
-                axis=axis,
-                supercell=supercell,
-                ghosts=ghosts,
-                axes=axes,
-            )
-
-        # Overlay & Bond Rules
-        if overlay is not None:
-            # _setup_overlay PCA-orients and clears cfg.auto_orient — let it through.
-            rmol = _apply_overlay(
-                mol,
-                rmol,
-                cfg,
-                overlay,
-                overlay_color=overlay_color,
-                overlay_opacity=opacity,
-                align_atoms=align_atoms,
-                has_surfaces=bool(mo or dens),
-            )
-
-        if cfg.unbond or cfg.bond or cfg.haptic:
-            from xyzrender.bond_rules import apply_bond_rules
-
-            apply_bond_rules(rmol.graph, cfg)
-
-        # Vectors & Cell Config
-        _combine_vector_sources(
+        scene = _finish_scene(
+            mol,
             cfg,
-            rmol.graph,
-            vector=vector,
-            vector_scale=vector_scale,
-            vector_color=vector_color,
-            cell_data=rmol.cell_data,
-            axes=(not no_cell) if axes is None else axes,
+            rotation=True,
+            detect_nci=detect_nci,
+            ref=ref,
+            no_cell=no_cell,
+            axes=axes,
+            axis=axis,
+            supercell=supercell,
+            ghosts=ghosts,
+            unwrap=unwrap,
+            labels=labels,
+            label_file=label_file,
+            stereo=stereo,
+            stereo_style=stereo_style,
+            overlay=overlay,
+            overlay_color=overlay_color,
+            opacity=opacity,
+            align_atoms=align_atoms,
+            surface_active=bool(mo or dens),
+            mo=mo,
+            hull=hull,
+            hull_color=hull_color,
+            hull_opacity=hull_opacity,
+            hull_edge=hull_edge,
+            hull_edge_width_ratio=hull_edge_width_ratio,
+            hull_color_type=hull_color_type,
+            pore=pore,
+            pore_color=pore_color,
+            pore_opacity=pore_opacity,
+            ring_max_size=ring_max_size,
+            ring_min_size=ring_min_size,
+            face_planarity=face_planarity,
+            hide_metals=hide_metals,
         )
-
-        if rmol.cell_data is not None:
-            _apply_cell_config(
-                rmol,
-                cfg,
-                axis=axis,
-                supercell=supercell,
-                ghosts=ghosts,
-                bo_explicit=bo,
-                unwrap=unwrap,
-            )
+        rmol, cfg = scene.model, scene.config
 
         # Surfaces
-        cube_data = rmol.cube_data
-        mo_p = dens_p = None
-        if cube_data is not None and (mo or dens):
+        surfaces = ()
+        if mo or dens:
             from xyzrender.config import build_surface_params
+            from xyzrender.surfaces import bind_surface
 
             mo_p, dens_p, _, _ = build_surface_params(
                 cfg,
@@ -1883,20 +2218,18 @@ def render_gif(
                 has_mo=mo,
                 has_dens=dens,
             )
+            surfaces = tuple(
+                bind_surface(rmol, rmol.cube_data, cfg, params) for params in (mo_p, dens_p) if params is not None
+            )
 
-        render_rotation_gif(
-            graph=rmol.graph,
-            config=cfg,
+        _render_rotation_gif(
+            scene,
             output=str(gif_path),
             fps=gif_fps,
             n_frames=rot_frames,
             axis=bounce_ax or gif_rot or "y",
             bounce_degrees=float(bounce_deg) if bounce_deg is not None else None,
-            mo_params=mo_p,
-            mo_cube=cube_data if mo_p is not None else None,
-            dens_params=dens_p,
-            dens_cube=cube_data if dens_p is not None else None,
-            _surface_pose=rmol._surface_pose(cube_data) if cube_data is not None and (mo_p or dens_p) else None,
+            surfaces=surfaces,
         )
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
@@ -1942,29 +2275,26 @@ def _resolve_ensemble_colors(
 def _detect_ensemble_ncis(
     reference_graph: nx.Graph,
     aligned_positions: list[np.ndarray] | np.ndarray,
-    selection: bool | str | list[str] = True,
+    selected_types: frozenset[str] | None,
     *,
     conformer_graphs: list[nx.Graph] | None = None,
 ) -> list[nx.Graph]:
-    """Detect selected NCIs, preserving independently rebuilt topology."""
+    """Decorate owned topology with canonical collection NCI intent."""
     from xyzgraph.nci import NCIAnalyzer, build_nci_graph
 
-    from xyzrender.nci_filter import resolve_nci_types
-
-    selected_types = resolve_nci_types(selection)
     if conformer_graphs is not None:
         from xyzrender.readers import detect_nci
 
+        selection = True if selected_types is None else sorted(selected_types) or False
         result = []
-        for source, positions in zip(conformer_graphs, aligned_positions, strict=True):
-            graph = copy.deepcopy(source)
+        for graph, positions in zip(conformer_graphs, aligned_positions, strict=True):
             real_nodes = [n for n, data in graph.nodes(data=True) if data.get("symbol") != "*"]
             for node, position in zip(real_nodes, positions, strict=True):
                 graph.nodes[node]["position"] = tuple(float(value) for value in position)
             result.append(detect_nci(graph, selection))
         return result
 
-    topology_graph = copy.deepcopy(reference_graph)
+    topology_graph = reference_graph
     topology_graph.remove_edges_from([(i, j) for i, j, data in topology_graph.edges(data=True) if data.get("NCI")])
     topology_graph.remove_nodes_from(topology_graph.graph.get("nci_centroid", []))
     for key in ("ncis", "nci_centroid", "nci_centroid_sites"):
@@ -2022,168 +2352,74 @@ def _realize_ensemble(
 
 
 def _prepare_ensemble(
-    molecule: list[SourceInput] | Molecule,
+    original: tuple[SourceInput, ...],
+    sources: tuple[SourceInput, ...],
+    reference_mol: Molecule | None,
     *,
-    reference_frame: int = 0,
-    align_atoms: list[int] | None = None,
-    ensemble_color: str | list[str] | None = None,
-    ensemble_opacity: float | None = None,
-    auto_align: bool = True,
-    nci_detect: bool | str | list[str] = False,
-    reference_mol: Molecule | None = None,
-    unwrap: bool = False,
+    reference_frame: int,
+    align_atoms: list[int] | None,
+    auto_align: bool,
+    nci_types: frozenset[str] | None,
+    colors: Sequence[str | None],
+    opacities: Sequence[float | None],
 ) -> Molecule:
-    """Admit and prepare a new source collection or an existing ensemble.
+    """Own the reference transition, compile canonical frames, restore visibility.
 
-    Canonical frames are RMSD-aligned onto *reference_frame* using
-    index-based pairing (atom *i* in each frame corresponds to atom *i* in
-    the reference frame).
+    New-reference joins have already happened at load. Existing models retain
+    their canonical recipe without re-admission; their edge returns no-op
+    requests before this owner copies geometry. Source identity describes the
+    physical transition, independently of original-volume eligibility.
 
-    Canonical builder inputs own geometry, units, cell and resolved chemistry.
-    Alignment rows are already zero-based here. Chemistry is shared only when
-    source policies agree; a rebuild request binds each frame independently.
-    Load has already checked collection size, reference bounds and atom order.
-    Full-scaffold chemistry and alignment precede visibility filtering. This
-    owner admits the reference and normalizes requested physical geometry
-    before compiling frames; re-preparation does not re-admit a built model.
-    SourceFrame owns visible source rows; their order is preserved regardless
-    of graph node labels or the correspondence tuple's storage order.
+    Parsed changed references bind the full scaffold before final visibility.
+    Declared graphs preserve their chemistry/metadata and require complete
+    source geometry for changed collections. Untracked companions still reject
+    physical changes. Current SourceFrame rows remain independent of the
+    correspondence tuple's storage order and of public style indices.
 
-    With fixed topology, NCI detection reuses one analyzer but decorates each
-    conformer independently so geometry-dependent interactions remain distinct.
-
-    Source inputs construct a new collection, even when a supplied reference
-    is itself an ensemble. An existing model retains its preparation recipe
-    and appearance, and a no-op physical request returns that model unchanged.
+    Full-source alignment and chemistry compilation precede restoring the
+    requested visible rows. The already-posed reference receives no second pose.
     """
-    from xyzrender.ensemble import _alignment_poses
-
-    previous = molecule if isinstance(molecule, Molecule) else None
-    retained = previous.ensemble if previous is not None else None
-    if previous is not None:
-        if retained is None or not retained._sources or not retained._poses:
-            raise ValueError("ensemble unwrap requires complete canonical frame sources")
-        sources = list(retained._sources)
-        reference_mol = previous
-        reference_frame = retained.reference_idx
-        align_atoms = list(retained._align_atoms) if retained._align_atoms is not None else None
-        auto_align = retained._auto_align
-        nci_detect = True if retained._nci_types is None else sorted(retained._nci_types)
+    selected = sources[reference_frame]
+    if reference_mol is None:
+        reference = _molecule_from_source(
+            selected, camera=False, volume_compatible=selected is original[reference_frame]
+        )
+        visible_rows = tuple(range(len(selected.data.atoms)))
     else:
-        assert isinstance(molecule, list)
-        sources = list(molecule)
-    ref_symbols = [s for s, _ in sources[reference_frame].data.atoms]
-
-    # Admission reads graph/cell data; own those only when compilation changes
-    # them. A no-op unwrap returns the original collection without a graph copy.
-    reference = copy.copy(reference_mol) if reference_mol is not None else None
-    if reference is not None:
-        reference.ensemble = None
-    rows = list(range(len(ref_symbols)))
-    view = RigidTransform(np.eye(3), np.zeros(3), np.zeros(3))
-    if reference is not None:
-        real_nodes = [n for n, d in reference.graph.nodes(data=True) if d.get("symbol") != "*"]
-        frame = reference._source()
-        if previous is not None:
-            # Loaded collections already own canonical sources and source rows.
-            view = frame.pose
-            by_node = dict(frame.nodes)
-            rows = [by_node[node] for node in real_nodes]
-        else:
-            if [s for s, _ in frame.atoms] == ref_symbols and len(frame.nodes) == len(real_nodes):
-                view = frame.pose
-                by_node = dict(frame.nodes)
-                rows = [by_node[node] for node in real_nodes]
-                canonical_atoms = list(frame.atoms)
-                source = reference._input or sources[reference_frame]
-            else:
-                if len(frame.nodes) < len(frame.atoms) or len(real_nodes) != len(ref_symbols):
-                    raise ValueError("ensemble: filtered reference requires known full-source geometry")
-                canonical_atoms = [
-                    (reference.graph.nodes[n]["symbol"], tuple(reference.graph.nodes[n]["position"]))
-                    for n in real_nodes
-                ]
-                source = sources[reference_frame]
-                reference._input = None
-                reference._source_frame = SourceFrame.from_graph(reference.graph, volume_compatible=False)
-            if rows != sorted(rows) or [reference.graph.nodes[n]["symbol"] for n in real_nodes] != [
-                ref_symbols[i] for i in rows
-            ]:
-                raise ValueError(
-                    "ensemble: reference molecule must use the same atom identities and order as the source"
-                )
-            cell = copy.deepcopy(reference.cell_data)
-            if cell is not None:
-                view.inverse().apply_cell(cell)
-            if reference._input is None:
-                # A supplied graph owns its declared chemistry; the source file
-                # cannot supply replacement charges or topology for this reference.
-                data = source.data
-                if len(real_nodes) == len(ref_symbols):
-                    node_rows = dict(reference._source().nodes)
-                    bonds = [
-                        (node_rows[u], node_rows[v], edge.get("bond_order", 1.0))
-                        for u, v, edge in reference.graph.edges(data=True)
-                        if u in node_rows and v in node_rows and not edge.get("NCI") and not edge.get("TS")
-                    ]
-                    charges = [reference.graph.nodes[node].get("formal_charge") for node in real_nodes]
-                    data = replace(
-                        data, bonds=bonds, formal_charges=charges if all(c is not None for c in charges) else None
-                    )
-                source = replace(
-                    source,
-                    data=data,
-                    charge=reference.graph.graph.get("total_charge", source.charge),
-                    multiplicity=reference.graph.graph.get("multiplicity", source.multiplicity),
-                    rebuild=False,
-                )
-            sources[reference_frame] = replace(
-                source,
-                data=replace(source.data, atoms=canonical_atoms, pbc_cell=None if cell is None else cell.lattice),
-                cell_data=cell,
-            )
-
-    normalized = [_unwrap_source_input(source) for source in sources] if unwrap else [None] * len(sources)
-    if unwrap and previous is not None and all(source is None for source in normalized):
-        return previous
-    selected_rows = None
-    if any(source is not None for source in normalized):
-        if reference is not None:
-            assert reference_mol is not None
-            frame = reference._source()
-            known_nci = nci_detect or sources[reference_frame].nci_types is None or sources[reference_frame].nci_types
-            if not known_nci and (
-                "ncis" in reference.graph.graph
-                or any(d.get("symbol") == "*" for _, d in reference.graph.nodes(data=True))
+        frame = reference_mol._source()
+        by_node = dict(frame.nodes)
+        visible_rows = tuple(
+            by_node[node] for node, data in reference_mol.graph.nodes(data=True) if data.get("symbol") != "*"
+        )
+        if any(new is not old for old, new in zip(original, sources, strict=True)):
+            source_nci = original[reference_frame].nci_types
+            if not (nci_types is None or nci_types or source_nci is None or source_nci) and (
+                "ncis" in reference_mol.graph.graph
+                or any(data.get("symbol") == "*" for _, data in reference_mol.graph.nodes(data=True))
             ):
                 raise ValueError("ensemble unwrap requires the original companion preparation requests")
-            selected_rows = rows
-            if reference._input is None:
+            if reference_mol._input is None:
                 if len(frame.nodes) != len(frame.atoms):
                     raise ValueError("ensemble unwrap requires complete declared reference chemistry")
-                reference = _prepare_model(reference, unwrap=True)
-                if reference.graph is reference_mol.graph:
-                    reference = reference.copy()
+                reference = (
+                    reference_mol.copy()
+                    if selected is original[reference_frame]
+                    else _apply_normalized_atoms(
+                        reference_mol, [selected.data.atoms[row] for row in visible_rows], visible_rows, source=frame
+                    )
+                )
             else:
                 reference = _molecule_from_source(
-                    normalized[reference_frame] or sources[reference_frame],
+                    selected,
                     camera=False,
-                    volume_compatible=frame.volume_compatible and normalized[reference_frame] is None,
+                    volume_compatible=frame.volume_compatible and selected is original[reference_frame],
                 )
-                reference._apply_pose(view)
+                reference._apply_pose(frame.pose)
                 reference.oriented = reference_mol.oriented
-            # Changed physical geometry is compiled on the complete scaffold;
-            # the original visibility is applied once to the finished collection.
-            rows = list(range(len(ref_symbols)))
-        sources = [new if new is not None else old for old, new in zip(sources, normalized, strict=True)]
-    elif reference is not None:
-        reference = reference.copy()
-    if reference is None:
-        reference = _molecule_from_source(
-            sources[reference_frame], camera=False, volume_compatible=normalized[reference_frame] is None
-        )
+        else:
+            reference = reference_mol.copy()
     if reference._input is not None:
-        reference._input = sources[reference_frame]
+        reference._input = selected
     if reference.cell_data is not None:
         reference.graph.graph.update(
             lattice=reference.cell_data.lattice, lattice_origin=reference.cell_data.cell_origin
@@ -2192,71 +2428,64 @@ def _prepare_ensemble(
         reference.graph.graph.pop("lattice", None)
         reference.graph.graph.pop("lattice_origin", None)
 
+    # Compile complete canonical frames against the owned reference.
+    from xyzrender.ensemble import _alignment_poses
+
+    frame = reference._source()
+    by_node = dict(frame.nodes)
+    rows = [by_node[node] for node, data in reference.graph.nodes(data=True) if data.get("symbol") != "*"]
     source_positions = [np.asarray([point for _, point in source.data.atoms], dtype=float) for source in sources]
     alignments = (
         _alignment_poses(source_positions, reference_frame=reference_frame, align_atoms=align_atoms)
         if auto_align
         else [RigidTransform(np.eye(3), np.zeros(3), np.zeros(3)) for _ in sources]
     )
-    poses = [pose.then(view) for pose in alignments]
+    poses = [pose.then(frame.pose) for pose in alignments]
     positions = [pose.points(points)[rows] for pose, points in zip(poses, source_positions, strict=True)]
-    if reference_mol is None:
-        reference._apply_pose(poses[reference_frame])
-
     rebuild = any(source.rebuild for source in sources) or any(
         source.chemistry != sources[reference_frame].chemistry for source in sources
     )
     conformer_graphs = None
     if rebuild:
         conformer_graphs = []
-        for i, source in enumerate(sources):
-            if i == reference_frame:
+        for idx, source in enumerate(sources):
+            if idx == reference_frame:
                 model = reference
             else:
                 model = _molecule_from_source(source, camera=False, volume_compatible=True)
-                model._apply_pose(poses[i])
-                if len(rows) != len(ref_symbols):
+                model._apply_pose(poses[idx])
+                if len(rows) != len(source.data.atoms):
                     model = _filter_molecule_atoms(model, only=",".join(str(row + 1) for row in rows))
             conformer_graphs.append(model.graph)
-    if nci_detect:
+    if nci_types is None or nci_types:
         conformer_graphs = _detect_ensemble_ncis(
-            reference.graph,
-            positions,
-            nci_detect,
-            conformer_graphs=conformer_graphs,
+            reference.graph, positions, nci_types, conformer_graphs=conformer_graphs
         )
         reference.graph = conformer_graphs[reference_frame]
         for source, pose, graph in zip(sources, poses, conformer_graphs, strict=True):
-            cell = copy.deepcopy(source.cell_data)
-            if cell is not None:
-                pose.apply_lattice(graph, cell)
+            cell_data = copy.deepcopy(source.cell_data)
+            if cell_data is not None:
+                pose.apply_lattice(graph, cell_data)
             else:
                 graph.graph.pop("lattice", None)
                 graph.graph.pop("lattice_origin", None)
-    colors = _resolve_ensemble_colors(ensemble_color, len(sources)) if retained is None else retained.colors
     ensemble = EnsembleFrames(
         positions=np.stack(positions),
-        colors=list(colors) if colors is not None else [None] * len(sources),
-        opacities=(
-            [ensemble_opacity if i != reference_frame else None for i in range(len(sources))]
-            if retained is None
-            else list(retained.opacities)
-        ),
+        colors=list(colors),
+        opacities=list(opacities),
         conformer_graphs=conformer_graphs,
         reference_idx=reference_frame,
     )
-    ensemble._sources = tuple(sources)
+    ensemble._sources = sources
     ensemble._auto_align = auto_align
     ensemble._align_atoms = tuple(align_atoms) if align_atoms is not None else None
-    if nci_detect:
-        from xyzrender.nci_filter import resolve_nci_types
-
-        ensemble._nci_types = resolve_nci_types(nci_detect)
-    ensemble._poses = tuple(poses)
+    ensemble._nci_types = nci_types
     reference.cube_data = None
     reference.ensemble = ensemble
-    if selected_rows is not None and len(selected_rows) != len(ref_symbols):
-        reference = _filter_molecule_atoms(reference, only=",".join(str(row + 1) for row in selected_rows))
+
+    # Restore the requested visibility after full-source alignment/chemistry.
+    if len(visible_rows) != len(reference._source().nodes):
+        reference = _filter_molecule_atoms(reference, only=",".join(str(row + 1) for row in visible_rows))
     return reference
 
 
@@ -2312,6 +2541,7 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
     """
     from xyzgraph import DATA
 
+    from xyzrender.annotations import remap_annotations, remap_vector_hosts
     from xyzrender.hull import normalize_hull_subsets
 
     metal_ids = {n for n, d in mol.graph.nodes(data=True) if d.get("symbol") in DATA.metals}
@@ -2319,8 +2549,10 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
         logger.warning("hide_metals=True but no metal atoms found in the molecular graph")
         return mol
 
-    keep = [n for n in mol.graph.nodes() if n not in metal_ids]
-    old_to_new = {old: idx for idx, old in enumerate(keep)}
+    result = _filter_molecule_atoms(mol, exclude="M")
+    old_to_new = {data[ATOM_APPEARANCE].identity: node for node, data in result.graph.nodes(data=True)}
+    cfg.annotations = remap_annotations(cfg.annotations, old_to_new)
+    cfg.vectors = remap_vector_hosts(cfg.vectors, old_to_new)
 
     def _remap_subsets(raw: list[int] | list[list[int]] | None) -> list[list[int]] | None:
         if raw is None:
@@ -2346,84 +2578,80 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
                 remapped_pores.append(news)
         cfg.pore_node_ids = remapped_pores or None
 
-    return _filter_molecule_atoms(mol, exclude="M")
-
-
-def _unwrap_source_input(source: SourceInput) -> SourceInput | None:
-    """Normalize canonical atoms/cell together, returning None for no change."""
-    if source.cell_data is None:
-        return None
-    from xyzrender.crystal import unwrap_source_atoms
-
-    data = source.data
-    atoms = unwrap_source_atoms(data.atoms, source.cell_data, bonds=None if source.rebuild else data.bonds)
-    if np.allclose([p for _, p in atoms], [p for _, p in data.atoms], atol=1e-8, rtol=0):
-        return None
-    return replace(source, data=replace(data, atoms=atoms, pbc_cell=source.cell_data.lattice))
-
-
-def _molecule_from_source(
-    source: SourceInput,
-    cube_data: CubeData | None = None,
-    *,
-    volume_compatible: bool,
-    camera: bool = True,
-    unwrap: bool = False,
-) -> Molecule:
-    """Bind canonical input once with explicit original-volume eligibility."""
-    from xyzrender.readers import build_source, detect_nci
-
-    normalized = _unwrap_source_input(source) if unwrap else None
-    camera_center = None
-    if normalized is not None:
-        camera_center = np.array([p for sym, p in source.data.atoms if sym != "*"], dtype=float).mean(axis=0)
-        source = normalized
-    graph = build_source(source)
-    if source.nci_types is None or source.nci_types:
-        graph = detect_nci(graph, True if source.nci_types is None else sorted(source.nci_types))
-    mol = Molecule(graph=graph, cube_data=cube_data, cell_data=copy.deepcopy(source.cell_data))
-    mol._input = source
-    mol._source_frame = SourceFrame.from_graph(
-        graph,
-        atoms=source.data.atoms,
-        volume_compatible=volume_compatible and normalized is None,
-    )
-    rotation = graph.graph.pop("camera_rotation", None)
-    if rotation is not None and camera:
-        mol._apply_camera(np.asarray(rotation, dtype=float), source_center=camera_center)
-    return mol
+    return result
 
 
 def _resolve_render_molecule(molecule: str | PathLike | Molecule, *, unwrap: bool) -> Molecule:
     """Share entry preparation while public load still returns a usable graph."""
     if isinstance(molecule, Molecule):
         return _prepare_model(molecule, unwrap=unwrap)
-    if not unwrap or not isinstance(molecule, (str, PathLike)):
-        return _prepare_model(load(molecule), unwrap=unwrap)
-    from xyzrender.readers import read_source
+    return load(molecule, unwrap=unwrap)
 
-    path = Path(molecule)
-    if not path.is_file():
-        raise FileNotFoundError(f"[Errno 2] No such file or directory: '{path}'")
-    source, cube = read_source(path)
-    return _molecule_from_source(source, cube, unwrap=True, volume_compatible=True)
+
+def _apply_normalized_atoms(
+    mol: Molecule,
+    atoms: list[tuple[str, tuple[float, float, float]]],
+    rows: Sequence[int],
+    *,
+    source: SourceFrame,
+) -> Molecule:
+    """Commit canonical normalized atoms to an owned declared graph.
+
+    Each atom corresponds to the same-position source row in rows. The domain
+    may be visible-only for scalar graphs or complete for collection references.
+    Declared chemistry and unrelated graph metadata retain their authority.
+    """
+    if len(source.nodes) != mol.graph.number_of_nodes() or "ncis" in mol.graph.graph:
+        raise ValueError(
+            "Cannot unwrap a supplied decorated graph without its source and companion preparation requests"
+        )
+    result = mol.copy()
+    physical = list(source.atoms)
+    nodes = {row: node for node, row in source.nodes}
+    positions = source.pose.points(np.array([point for _, point in atoms], dtype=float))
+    for row, atom, position in zip(rows, atoms, positions, strict=True):
+        physical[row] = atom
+        result.graph.nodes[nodes[row]]["position"] = tuple(position)
+    result._source_frame = replace(source, atoms=tuple(physical), volume_compatible=False)
+    return result
 
 
 def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
-    """Normalize full physical geometry before selection and feature binding.
+    """Normalize the actual physical domain, then apply it through one owner.
 
-    Parsed inputs own resolved chemistry policy and file topology; their graph
-    chemistry is derived. Supplied graphs own their chemistry and declared
-    bonds guide geometry directly.
-    Only a changed geometry needs a new graph. Its retained input and physical
-    source share canonical atoms; the known view stays separate from volume
-    eligibility. The caller remains untouched.
+    Parsed chemistry derives from the full canonical source; declared graphs
+    retain their visible chemistry and normalize only visible geometry. The
+    caller stays untouched and no-op requests preserve model identity.
     """
     if not unwrap:
         return mol
     if mol.ensemble is not None:
-        return _prepare_ensemble(mol, unwrap=True)
-    if mol.cell_data is None:
+        ensemble = mol.ensemble
+        original = ensemble._sources
+        if not original:
+            raise ValueError("ensemble unwrap requires complete canonical frame sources")
+        normalized = tuple(_unwrap_source_input(source) for source in original)
+        if all(new is old for old, new in zip(original, normalized, strict=True)):
+            return mol
+        return _prepare_ensemble(
+            original,
+            normalized,
+            mol,
+            reference_frame=ensemble.reference_idx,
+            align_atoms=list(ensemble._align_atoms) if ensemble._align_atoms is not None else None,
+            auto_align=ensemble._auto_align,
+            nci_types=ensemble._nci_types,
+            colors=ensemble.colors,
+            opacities=ensemble.opacities,
+        )
+    trajectory_sources = mol._trajectory_sources
+    if trajectory_sources:
+        normalized_sources = tuple(_unwrap_source_input(source) for source in trajectory_sources)
+        if all(new is old for old, new in zip(trajectory_sources, normalized_sources, strict=True)):
+            return mol
+        if mol._input is None:
+            raise ValueError("trajectory unwrap requires a canonical reference rather than an analysis graph")
+    elif mol.cell_data is None:
         return mol
 
     from xyzrender.crystal import unwrap_source_atoms
@@ -2431,11 +2659,19 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
     source = mol._source_frame or SourceFrame.from_graph(mol.graph)
     parsed = mol._input
     if parsed is not None:
-        cell = copy.deepcopy(mol.cell_data)
-        source.pose.inverse().apply_cell(cell)
-        normalized = _unwrap_source_input(replace(parsed, cell_data=cell))
-        if normalized is None:
-            return mol
+        if trajectory_sources:
+            normalized = normalized_sources[mol._trajectory_reference_idx]
+            if normalized is parsed:
+                result = copy.copy(mol)
+                result._trajectory_sources = normalized_sources
+                return result
+        else:
+            cell = copy.deepcopy(cast("CellData", mol.cell_data))
+            source.pose.inverse().apply_cell(cell)
+            candidate = replace(parsed, cell_data=cell)
+            normalized = _unwrap_source_input(candidate)
+            if normalized is candidate:
+                return mol
         result = _molecule_from_source(normalized, mol.cube_data, camera=False, volume_compatible=False)
         result._apply_pose(source.pose)
         result.oriented = mol.oriented
@@ -2444,6 +2680,8 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
             if any(d.get("symbol") == "*" for _, d in mol.graph.nodes(data=True)):
                 rows.extend(n for n, d in result.graph.nodes(data=True) if d.get("symbol") == "*")
             result = _filter_molecule_atoms(result, only=",".join(str(row + 1) for row in rows))
+        result._trajectory_sources = normalized_sources if trajectory_sources else ()
+        result._trajectory_reference_idx = mol._trajectory_reference_idx
         return result
 
     real = [(node, d) for node, d in mol.graph.nodes(data=True) if d.get("symbol") != "*"]
@@ -2454,23 +2692,13 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
         for u, v, edge in mol.graph.edges(data=True)
         if u in row and v in row and not edge.get("NCI") and not edge.get("TS")
     ]
-    normalized = unwrap_source_atoms(atoms, mol.cell_data, bonds=bonds)
-    if np.allclose([p for _, p in normalized], [p for _, p in atoms], atol=1e-8, rtol=0):
+    normalized = unwrap_source_atoms(atoms, cast("CellData", mol.cell_data), bonds=bonds)
+    if np.allclose([point for _, point in normalized], [point for _, point in atoms], atol=1e-8, rtol=0):
         return mol
-    if len(real) != mol.graph.number_of_nodes() or "ncis" in mol.graph.graph:
-        raise ValueError(
-            "Cannot unwrap a supplied decorated graph without its source and companion preparation requests"
-        )
-    result = mol.copy()
-    result._input = None  # the supplied graph now owns geometry and chemistry
-    for (node, _), (_, position) in zip(real, normalized, strict=True):
-        result.graph.nodes[node]["position"] = position
-    positions = source.pose.inverse().points(np.array([p for _, p in normalized], dtype=float))
-    physical = list(source.atoms)
-    for node, source_row in source.nodes:
-        physical[source_row] = (physical[source_row][0], tuple(positions[row[node]]))
-    result._source_frame = replace(source, atoms=tuple(physical), volume_compatible=False)
-    return result
+    positions = source.pose.inverse().points(np.array([point for _, point in normalized], dtype=float))
+    canonical = [(symbol, tuple(point)) for (symbol, _), point in zip(normalized, positions, strict=True)]
+    by_node = dict(source.nodes)
+    return _apply_normalized_atoms(mol, canonical, [by_node[node] for node, _ in real], source=source)
 
 
 def _filter_molecule_atoms(
@@ -2538,30 +2766,16 @@ def _filter_molecule_atoms(
         ensemble.opacities = list(original_ensemble.opacities)
         ensemble.conformer_graphs = conformer_graphs
 
-    result = Molecule(
-        graph=filtered,
-        cube_data=mol.cube_data,
-        cell_data=copy.deepcopy(mol.cell_data) if mol.cell_data is not None else None,
-        oriented=mol.oriented,
-        ensemble=ensemble,
-    )
+    result = copy.copy(mol)
+    result.graph = filtered
+    result.cell_data = copy.deepcopy(mol.cell_data) if mol.cell_data is not None else None
+    result.ensemble = ensemble
     source = mol._source_frame or SourceFrame.from_graph(mol.graph)
     result._source_frame = source.remapped(node_map)
-    result._input = mol._input
     return result
 
 
-def _original_to_render_index(graph: "nx.Graph") -> dict[int, int] | None:
-    if not any(_ORIGINAL_INDEX_ATTR in data for _, data in graph.nodes(data=True)):
-        return None
-    return {
-        int(data.get(_ORIGINAL_INDEX_ATTR, nid)): idx
-        for idx, (nid, data) in enumerate(graph.nodes(data=True))
-        if data.get("symbol", "") != "*"
-    }
-
-
-def _remap_original_atom_index(idx_1based: int, mapping: dict[int, int] | None, *, what: str) -> int:
+def _remap_original_atom_index(idx_1based: int, mapping: Mapping[int, int] | None, *, what: str) -> int:
     if mapping is None:
         return idx_1based - 1
     original = idx_1based - 1
@@ -2574,6 +2788,7 @@ def _remap_original_atom_index(idx_1based: int, mapping: dict[int, int] | None, 
 def _apply_highlight(
     cfg: "RenderConfig",
     *,
+    mapping: Mapping[int, int] | None,
     highlight: "str | list[int] | list[list[int] | str] | list[tuple] | None" = None,
     graph: "nx.Graph | None" = None,
 ) -> None:
@@ -2631,7 +2846,6 @@ def _apply_highlight(
     else:
         return
 
-    mapping = _original_to_render_index(graph) if graph is not None else None
     from xyzrender.selectors import resolve_atom_indices
 
     seen: set[int] = set()
@@ -2666,6 +2880,7 @@ def _apply_style_regions(
     cfg: "RenderConfig",
     graph: "nx.Graph",
     *,
+    mapping: Mapping[int, int] | None,
     regions: "list[tuple[str | list[int], str | RenderConfig]] | None" = None,
 ) -> None:
     """Resolve atom specs and apply style-region overrides to *cfg*.
@@ -2687,7 +2902,6 @@ def _apply_style_regions(
     from xyzrender.selectors import resolve_atom_indices
     from xyzrender.types import StyleRegion
 
-    mapping = _original_to_render_index(graph)
     seen: set[int] = set()
 
     # Preset regions first — so user regions can override with a warning
@@ -2759,12 +2973,15 @@ def _apply_style_regions(
 
 
 def _prepare_source_style(
-    config: str | RenderConfig,
+    config: str | Mapping[str, Any] | RenderConfig,
     mol: Molecule,
     *,
+    vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
+    vector_scale: float | None = None,
+    vector_color: str | None = None,
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
-    vdw: bool | list[int] | None = None,
+    vdw: bool | str | list[int] | None = None,
     idx: bool | str = False,
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
@@ -2796,6 +3013,7 @@ def _prepare_source_style(
     glow_strength: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
     surface_style: str | None = None,
+    surface_modes: tuple[str, ...] = (),
     no_cell: bool = False,
     cell_color: str | None = None,
     cell_width: float | None = None,
@@ -2814,7 +3032,12 @@ def _prepare_source_style(
     real-atom selector grammar excludes centroid nodes. Numeric admission,
     mode motion, camera execution and late radius_scale resolution retain
     their existing contracts; normal-mode hydrogen visibility is explicit.
+
+    User arrow origins are fixed snapshots of the primary source, before
+    display copies and further views. Literal points and directions use the
+    admitted model axes; every subsequent pose moves all arrows together.
     """
+    from xyzrender.annotations import load_vectors, remap_vector_hosts
     from xyzrender.config import apply_hydrogen_flags, build_config
 
     graph = mol.graph
@@ -2822,7 +3045,7 @@ def _prepare_source_style(
         graph = nx.subgraph_view(graph, filter_edge=lambda a, b: not mol.graph.edges[a, b].get("NCI", False))
     if orient is None and mol.oriented:
         orient = False
-    if isinstance(config, str):
+    if not isinstance(config, RenderConfig):
         if mol.ensemble is not None:
             if hy is None and not no_hy:
                 hy = True
@@ -2842,6 +3065,14 @@ def _prepare_source_style(
         cfg.cell_data = copy.deepcopy(config.cell_data)
         if orient is not None:
             cfg.auto_orient = orient
+    if vector_scale is not None:
+        cfg.vector_scale = vector_scale
+    if vector_color is not None:
+        cfg.vector_color = resolve_color(vector_color)
+    if vector is not None:
+        cfg.vectors.extend(load_vectors(vector, graph, default_color=cfg.vector_color))
+    if cfg.vectors:
+        cfg.vectors = remap_vector_hosts(cfg.vectors, {node: node for node in graph})
     cfg.show_cell = cfg.show_cell and not no_cell
     if cell_color is not None:
         cfg.cell_color = resolve_color(cell_color)
@@ -2864,7 +3095,7 @@ def _prepare_source_style(
         atom=cmap is not None or cfg.atom_cmap is not None,
         bond=bond_cmap is not None or cfg.bond_cmap is not None,
     )
-    mapping = _original_to_render_index(graph)
+    mapping = original_index_map(graph, real_atoms=True)
     if ts_bonds is not None:
         cfg.ts_bonds = [
             (
@@ -2881,17 +3112,20 @@ def _prepare_source_style(
             )
             for a, b in nci_bonds
         ]
-    if vdw is not None:
-        cfg.vdw_indices = (
-            [_remap_original_atom_index(i, mapping, what="vdw") for i in vdw] if isinstance(vdw, list) else []
-        )
+    if isinstance(hy, list) and (normal_mode or not isinstance(config, RenderConfig)):
+        cfg.show_h_indices = sorted(_resolve_source_indices(hy, graph, what="hy", mapping=mapping))
+    if isinstance(vdw, bool):
+        cfg.vdw_indices = [] if vdw else None
+    elif vdw is not None:
+        selected = _resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)
+        cfg.vdw_indices = sorted(selected) if selected else ([] if vdw == [] else None)
     if idx:
         cfg.show_indices = True
         cfg.idx_format = idx if isinstance(idx, str) else "sn"
     if cmap is not None:
-        cfg.atom_cmap = _resolve_cmap(cmap, graph)
+        cfg.atom_cmap = _resolve_cmap(cmap, graph, mapping=mapping)
     if bond_cmap is not None:
-        cfg.bond_cmap = _resolve_bond_cmap(bond_cmap, graph)
+        cfg.bond_cmap = _resolve_bond_cmap(bond_cmap, graph, mapping=mapping)
     if cmap_range is not None:
         cfg.cmap_range = cmap_range
     if cmap_palette is not None:
@@ -2903,7 +3137,7 @@ def _prepare_source_style(
     if opacity is not None:
         cfg.surface_opacity = opacity
     if atom_opacity is not None:
-        cfg.atom_opacity = _resolve_atom_opacity(atom_opacity, graph)
+        cfg.atom_opacity = _resolve_atom_opacity(atom_opacity, graph, mapping=mapping)
 
     if mo and opacity is None:
         from xyzrender.mo import MO_DEFAULT_OPACITY
@@ -2911,13 +3145,18 @@ def _prepare_source_style(
         cfg.surface_opacity = MO_DEFAULT_OPACITY
     if mol_color is not None:
         cfg.mol_color = resolve_color(mol_color)
-    _apply_highlight(cfg, highlight=highlight, graph=graph)
-    _apply_style_regions(cfg, graph, regions=regions)
+    _apply_highlight(cfg, highlight=highlight, graph=graph, mapping=mapping)
+    _apply_style_regions(cfg, graph, regions=regions, mapping=mapping)
     if mol.ensemble is not None:
         cfg.bond_orders = False
         cfg.style_regions = [
             replace(region, config=replace(region.config, bond_orders=False)) for region in cfg.style_regions
         ]
+    elif mol.cell_data is not None:
+        # One source-context display policy for static and every GIF mode.
+        if bo:
+            logger.warning("Bond orders are not supported for periodic structures (--bo ignored)")
+        cfg.bond_orders = False
     if ts_color is not None:
         cfg.ts_color = resolve_color(ts_color)
     if nci_color is not None:
@@ -2935,17 +3174,28 @@ def _prepare_source_style(
             raise ValueError("glow_strength must be >= 0")
         cfg.glow_strength = glow_strength
     if glow is not None:
-        cfg.glow_indices = sorted(_resolve_glow_indices(glow, graph))
+        cfg.glow_indices = sorted(_resolve_source_indices(glow, graph, what="glow", mapping=mapping))
     if radius_scale is not None:
         cfg.radius_scale = radius_scale
     if surface_style is not None:
         cfg.surface_style = surface_style
+    if len(surface_modes) > 1:
+        raise ValueError(f"Surface flags are mutually exclusive: {', '.join(surface_modes)}")
+    has_vdw = cfg.vdw_indices is not None
+    if cfg.skeletal_style and surface_modes:
+        raise ValueError("skeletal_style is mutually exclusive with surface rendering (mo/dens/esp/nci)")
+    if cfg.skeletal_style and has_vdw:
+        raise ValueError("skeletal_style is mutually exclusive with vdw spheres")
+    if has_vdw and surface_modes:
+        raise ValueError("vdw spheres and surface rendering (mo/dens/esp/nci) are mutually exclusive")
     return cfg
 
 
 def _resolve_atom_opacity(
     spec: dict[int, float] | list[tuple[str | list[int], float]],
     graph: "nx.Graph",
+    *,
+    mapping: Mapping[int, int] | None,
 ) -> dict[int, float]:
     """Resolve *spec* to a 0-indexed ``{atom_idx: opacity}`` dict.
 
@@ -2957,48 +3207,41 @@ def _resolve_atom_opacity(
       Later specs overwrite earlier ones for overlapping atoms.
     """
     if isinstance(spec, dict):
-        mapping = _original_to_render_index(graph)
         return {_remap_original_atom_index(int(k), mapping, what="atom_opacity"): float(v) for k, v in spec.items()}
-
-    from xyzrender.selectors import resolve_atom_indices
-    from xyzrender.utils import parse_atom_indices
 
     out: dict[int, float] = {}
     for sel, val in spec:
-        if isinstance(sel, str):
-            indices = resolve_atom_indices(sel, graph)
-        else:
-            mapping = _original_to_render_index(graph)
-            if mapping is not None:
-                indices = {_remap_original_atom_index(i, mapping, what="atom_opacity") for i in sel}
-            else:
-                indices = set(parse_atom_indices(sel))  # 1-indexed list → 0-indexed
+        indices = _resolve_source_indices(sel, graph, what="atom_opacity", mapping=mapping)
         fval = float(val)
         for idx in indices:
             out[idx] = fval
     return out
 
 
-def _resolve_glow_indices(
+def _resolve_source_indices(
     spec: str | list[int],
     graph: "nx.Graph",
+    *,
+    what: str,
+    mapping: Mapping[int, int] | None,
 ) -> set[int]:
-    """Resolve glow atom selection to 0-indexed atom indices."""
+    """Resolve a public source selector to current 0-indexed atom identities."""
     if isinstance(spec, str):
         from xyzrender.selectors import resolve_atom_indices
 
         return set(resolve_atom_indices(spec, graph))
     from xyzrender.utils import parse_atom_indices
 
-    mapping = _original_to_render_index(graph)
     if mapping is not None:
-        return {_remap_original_atom_index(i, mapping, what="glow") for i in spec}
+        return {_remap_original_atom_index(i, mapping, what=what) for i in spec}
     return set(parse_atom_indices(spec))
 
 
 def _resolve_cmap(
     cmap: str | os.PathLike | dict[int, float],
     graph: nx.Graph | None,
+    *,
+    mapping: Mapping[int, int] | None,
 ) -> dict[int, float]:
     """Resolve *cmap* to a 0-indexed ``{atom_idx: value}`` dict.
 
@@ -3009,7 +3252,6 @@ def _resolve_cmap(
         from typing import cast
 
         d = cast("dict[int, float]", cmap)
-        mapping = _original_to_render_index(graph) if graph is not None else None
         return {_remap_original_atom_index(k, mapping, what="cmap"): v for k, v in d.items()}
     # File path
     from xyzrender.annotations import load_cmap
@@ -3020,13 +3262,14 @@ def _resolve_cmap(
 def _resolve_bond_cmap(
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float],
     graph: nx.Graph | None,
+    *,
+    mapping: Mapping[int, int] | None,
 ) -> dict[tuple[int, int], float]:
     """Resolve canonical 0-based pairs without changing topology before merging."""
     if isinstance(bond_cmap, dict):
         from typing import cast
 
         d = cast("dict[tuple[int, int], float]", bond_cmap)
-        mapping = _original_to_render_index(graph) if graph is not None else None
         result: dict[tuple[int, int], float] = {}
         for (a, b), v in d.items():
             i = _remap_original_atom_index(int(a), mapping, what="bond cmap")
@@ -3043,58 +3286,6 @@ def _resolve_bond_cmap(
     from xyzrender.annotations import read_bond_cmap
 
     return read_bond_cmap(str(bond_cmap), graph)
-
-
-def _combine_vector_sources(
-    cfg: "RenderConfig",
-    graph: "nx.Graph",
-    *,
-    vector=None,
-    vector_scale: "float | None" = None,
-    vector_color: "str | None" = None,
-    cell_data: "CellData | None" = None,
-    axes: bool | None = None,
-) -> None:
-    """Populate ``cfg.vectors`` from user-supplied vectors and crystal axis arrows.
-
-    Must be called *before* :func:`_apply_cell_config` so that all vectors are
-    already in ``cfg.vectors`` when :func:`orient_hkl_to_view` applies the HKL
-    rotation to the whole list in one pass.
-    """
-    if vector_scale is not None:
-        cfg.vector_scale = vector_scale
-    if vector_color is not None:
-        cfg.vector_color = resolve_color(vector_color)
-    if vector is not None:
-        if not isinstance(vector, list):
-            from xyzrender.annotations import load_vectors
-
-            _vec_src = vector if isinstance(vector, dict) else Path(vector)
-            vector = load_vectors(_vec_src, graph, default_color=cfg.vector_color)
-        cfg.vectors.extend(copy.deepcopy(vector))
-    if cell_data is not None and axes:
-        from xyzrender.types import VectorArrow
-
-        lat = cell_data.lattice
-        orig3d = cell_data.cell_origin
-        for vec, color, label in zip(lat, cfg.axis_colors, ("a", "b", "c"), strict=True):
-            length = float(np.linalg.norm(vec))
-            if length < 1e-6:
-                continue
-            frac = min(0.25, 2.0 / length)
-            cfg.vectors.append(
-                VectorArrow(
-                    vector=vec * frac,
-                    origin=orig3d,
-                    color=color,
-                    label=label,
-                    scale=1.0,
-                    draw_on_top=True,
-                    is_axis=True,
-                    font_size=cfg.label_font_size * 1.8,
-                    width=cfg.bond_width * 1.1,
-                )
-            )
 
 
 def _apply_ref_orientation(rmol: Molecule, ref_path: Path, cfg: "RenderConfig") -> None:
@@ -3152,10 +3343,7 @@ def _apply_ref_orientation(rmol: Molecule, ref_path: Path, cfg: "RenderConfig") 
         g2_idx = [all_nodes.index(n) for n in g2_ids]
         pose = RigidTransform.fit(all_pos[g2_idx], ref_pos[g1_idx])
 
-    rmol._apply_pose(pose, positions=all_pos)
-
-    # Reference IS the orientation — --orient ignored
-    cfg.auto_orient = False
+    apply_view(rmol, cfg, pose, positions=all_pos)
 
 
 def _apply_and_save_ref(rmol: Molecule, cfg: "RenderConfig", ref_path: Path) -> None:
@@ -3168,10 +3356,7 @@ def _apply_and_save_ref(rmol: Molecule, cfg: "RenderConfig", ref_path: Path) -> 
         msg = "--ref is not supported for periodic structures"
         raise ValueError(msg)
 
-    if cfg.auto_orient and rmol.graph.number_of_nodes() > 1:
-        rmol.orient()
-
-    cfg.auto_orient = False
+    prepare_view(rmol, cfg, REFERENCE_VIEW)
     rmol.to_xyz(ref_path, title="xyzrender orientation reference")
 
 
@@ -3181,6 +3366,7 @@ def _apply_overlay(
     cfg: "RenderConfig",
     overlay: "str | os.PathLike | Molecule",
     *,
+    view_pose: RigidTransform | None,
     overlay_color: str | None,
     overlay_opacity: float | None,
     align_atoms: "str | list[int] | None",
@@ -3188,8 +3374,8 @@ def _apply_overlay(
 ) -> Molecule:
     """Load, align, and merge an overlay molecule onto *rmol*.
 
-    Validates mutual exclusivity with crystal and surface modes, PCA-orients
-    the main molecule, Kabsch-aligns the overlay, resolves any per-overlay
+    Consumes the resolved primary view, validates crystal/surface exclusivity,
+    Kabsch-aligns the overlay, resolves any per-overlay
     style overrides onto ``cfg.overlay``, and returns a new :class:`Molecule`
     with the merged graph.
     """
@@ -3211,16 +3397,7 @@ def _apply_overlay(
         overlay_mol = load(overlay, charge=_ov_charge, multiplicity=_ov_mult)
     g1 = rmol.graph
     g2 = copy.deepcopy(overlay_mol.graph)
-
-    # PCA-orient g1 via Molecule.orient(); capture (rot, centroid) so we can
-    # mirror the same rigid transform onto g2 when auto_align is off.
-    _pca_rot: np.ndarray | None = None
-    _pca_centroid: np.ndarray | None = None
-    if cfg.auto_orient and g1.number_of_nodes() > 1:
-        transform = rmol.orient(return_transform=True, force=True)
-        if transform is not None:
-            _pca_rot, _pca_centroid = transform
-    cfg.auto_orient = False
+    capture_hydrogen_visibility(g2, cfg)
 
     if overlay_color is not None:
         cfg.overlay.color = resolve_color(overlay_color)
@@ -3247,9 +3424,8 @@ def _apply_overlay(
         # received during PCA-orientation so the two stay co-registered when the
         # files were already aligned.
         aligned2 = np.array([g2.nodes[n]["position"] for n in g2.nodes()], dtype=float)
-        if _pca_rot is not None:
-            assert _pca_centroid is not None
-            aligned2 = RigidTransform(_pca_rot, _pca_centroid, np.zeros(3)).points(aligned2)
+        if view_pose is not None:
+            aligned2 = view_pose.points(aligned2)
 
     # Visibility filter applied AFTER alignment (so Kabsch uses the full
     # scaffold) and AFTER the overlay unbond/bond rules (so index specs refer
@@ -3287,55 +3463,26 @@ def _apply_overlay(
 
 
 def _validate_and_compute_surfaces(
-    rmol: Molecule,
-    cfg: "RenderConfig",
+    scene: PreparedScene,
     *,
     mo: bool,
     dens: bool,
     esp: "str | os.PathLike | None",
     nci: "str | os.PathLike | None",
-    vdw: "bool | list[int] | None",
     overrides: SurfaceOverrides,
 ) -> None:
-    """Validate surface flag combinations and compute active surfaces.
+    """Compute admitted surfaces after checking their physical volume inputs.
 
-    Checks mutual exclusivity (surfaces vs hull vs vdw vs skeletal), verifies
-    cube data availability, builds surface params, and runs the compute
-    functions that populate *cfg* with contour data.
+    Request compatibility belongs to source-style admission. This consumer
+    checks cube availability, builds surface parameters and populates the
+    config with contour data.
     """
     from xyzrender.config import build_surface_params
 
+    rmol, cfg = scene.model, scene.config
     iso_was_explicit = overrides.iso is not None
 
-    # --- Skeletal-style validation ---
-    if cfg.skeletal_style:
-        if mo or dens or esp is not None or nci is not None:
-            msg = "skeletal_style is mutually exclusive with surface rendering (mo/dens/esp/nci)"
-            raise ValueError(msg)
-        if vdw is not None:
-            msg = "skeletal_style is mutually exclusive with vdw spheres"
-            raise ValueError(msg)
-
-    # --- Surface validation ---
     cube_data = rmol.cube_data
-    _hull_active = cfg.show_convex_hull
-    if _hull_active and (mo or dens or esp is not None or nci is not None):
-        msg = "convex hull and surface rendering (mo/dens/esp/nci) are mutually exclusive"
-        raise ValueError(msg)
-    if vdw is not None and (mo or dens or esp is not None or nci is not None):
-        msg = "vdw spheres and surface rendering (mo/dens/esp/nci) are mutually exclusive"
-        raise ValueError(msg)
-    n_surf = sum([mo, dens, esp is not None, nci is not None])
-    if n_surf > 1:
-        active = [n for n, v in [("mo", mo), ("dens", dens), ("esp", esp), ("nci", nci)] if v]
-        msg = f"Surface flags are mutually exclusive: {', '.join(active)}"
-        raise ValueError(msg)
-    if mo and cube_data is None:
-        msg = "mo=True requires a .cube or .cub file loaded via load()"
-        raise ValueError(msg)
-    if dens and cube_data is None:
-        msg = "dens=True requires a .cube or .cub file loaded via load()"
-        raise ValueError(msg)
     if esp is not None and cube_data is None:
         msg = "esp= requires a density .cube or .cub file loaded via load()"
         raise ValueError(msg)
@@ -3360,13 +3507,18 @@ def _validate_and_compute_surfaces(
     )
 
     from xyzrender.cube import parse_cube
-    from xyzrender.surfaces import compute_dens_surface, compute_esp_surface, compute_mo_surface, compute_nci_surface
+    from xyzrender.surfaces import (
+        _compute_dens_surface,
+        _compute_esp_surface,
+        _compute_mo_surface,
+        _compute_nci_surface,
+    )
 
-    if mo_params is not None and cube_data is not None:
-        compute_mo_surface(rmol, cube_data, cfg, mo_params)
+    if mo_params is not None:
+        _compute_mo_surface(rmol, cube_data, cfg, mo_params)
 
-    if dens_params is not None and cube_data is not None:
-        compute_dens_surface(rmol, cube_data, cfg, dens_params)
+    if dens_params is not None:
+        _compute_dens_surface(rmol, cube_data, cfg, dens_params)
 
     if esp_params is not None and esp is not None and cube_data is not None:
         if cfg.cmap_range is not None and cfg.cmap_symm:
@@ -3375,11 +3527,11 @@ def _validate_and_compute_surfaces(
         if cfg.surface_style != "solid":
             logger.info("ESP uses raster rendering; --surface-style %s is ignored", cfg.surface_style)
         esp_cube = parse_cube(str(esp))
-        compute_esp_surface(rmol, cube_data, esp_cube, cfg, esp_params)
+        _compute_esp_surface(rmol, cube_data, esp_cube, cfg, esp_params)
 
     if nci_params is not None and nci is not None and cube_data is not None:
         nci_cube = parse_cube(str(nci))
-        compute_nci_surface(rmol, cube_data, nci_cube, cfg, nci_params, iso_was_explicit=iso_was_explicit)
+        _compute_nci_surface(rmol, cube_data, nci_cube, cfg, nci_params, iso_was_explicit=iso_was_explicit)
 
 
 def _apply_cell_config(
@@ -3387,30 +3539,50 @@ def _apply_cell_config(
     cfg: RenderConfig,
     *,
     axis: str | None,
+    axes: bool,
     supercell: tuple[int, int, int] = (1, 1, 1),
     ghosts: bool | None,
-    bo_explicit: bool | None,
     unwrap: bool = False,
-) -> None:
-    """Configure crystal/cell display options on *cfg* from *mol.cell_data*."""
+) -> nx.Graph:
+    """Configure cell display and return the unexpanded graph for source analysis."""
     mol._source()
-    cell_data = mol.cell_data
-    assert cell_data is not None  # caller guarantees this
+    cell_data = cast("CellData", mol.cell_data)
     cfg.cell_data = cell_data
     # PCA auto-orient makes no sense for full periodic crystals (unless user overrides)
-    if cfg.auto_orient:
-        cfg.auto_orient = False
+    cfg.auto_orient = False
+
+    if axes:
+        from xyzrender.types import VectorArrow
+
+        lat = cell_data.lattice
+        orig3d = cell_data.cell_origin
+        for vec, color, label in zip(lat, cfg.axis_colors, ("a", "b", "c"), strict=True):
+            length = float(np.linalg.norm(vec))
+            if length < 1e-6:
+                continue
+            frac = min(0.25, 2.0 / length)
+            cfg.vectors.append(
+                VectorArrow(
+                    vector=vec * frac,
+                    origin=orig3d,
+                    color=color,
+                    label=label,
+                    scale=1.0,
+                    draw_on_top=True,
+                    is_axis=True,
+                    font_size=cfg.label_font_size * 1.8,
+                    width=cfg.bond_width * 1.1,
+                )
+            )
 
     # axis HKL: orient so [hkl] points along the viewing (+z) axis
     if axis is not None:
         from xyzrender.viewer import _hkl_view_pose
 
         pose = _hkl_view_pose(mol.graph, cell_data, axis)
-        mol._apply_pose(pose)
-        for vec in cfg.vectors:
-            vec.vector, vec.origin = pose.directions(vec.vector), pose.points(vec.origin)
-        cfg.auto_orient = False
+        apply_view(mol, cfg, pose)
 
+    unit_graph = mol.graph
     # Supercell replication (must occur before adding ghost atoms)
     _supercell_lattice = None
     _n_base = None
@@ -3443,6 +3615,9 @@ def _apply_cell_config(
         from xyzrender.crystal import add_crystal_images
         from xyzrender.types import CellData as _CellData
 
+        # Keep the scientific unit graph separate from generated display nodes.
+        if mol.graph is unit_graph:
+            mol.graph = copy.deepcopy(unit_graph)
         ghost_cd = (
             _CellData(lattice=_supercell_lattice, cell_origin=cell_data.cell_origin)
             if _supercell_lattice is not None
@@ -3456,11 +3631,7 @@ def _apply_cell_config(
             n_base=_n_base,
         )
 
-    # Bond orders are not meaningful for periodic structures (xyzgraph bond
-    # order assignment assumes isolated molecules).
-    if bo_explicit:
-        logger.warning("Bond orders are not supported for periodic structures (--bo ignored)")
-    cfg.bond_orders = False
+    return unit_graph
 
 
 def _write_output(svg: str, output: Path, cfg: RenderConfig) -> None:

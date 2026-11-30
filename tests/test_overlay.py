@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from xyzrender import load, render
+from xyzrender import load, render, renderer
 from xyzrender.config import build_config
 from xyzrender.overlay import align, kabsch_align, merge_graphs
 
@@ -197,6 +197,7 @@ def test_overlay_no_align_follows_pca_orientation(caffeine):
     """
     import numpy as np
 
+    from xyzrender.align import OVERLAY_VIEW, prepare_view
     from xyzrender.api import Molecule, _apply_overlay
 
     mol1 = caffeine
@@ -204,13 +205,14 @@ def test_overlay_no_align_follows_pca_orientation(caffeine):
 
     cfg = build_config("default")
     cfg.auto_align = False
-    # auto_orient defaults to True → PCA runs inside _apply_overlay
+    # Prepare the primary view once; the overlay helper consumes that pose.
     rmol = Molecule(graph=copy.deepcopy(mol1.graph))
     merged_mol = _apply_overlay(
         mol1,
         rmol,
         cfg,
         mol2,
+        view_pose=prepare_view(rmol, cfg, OVERLAY_VIEW),
         overlay_color=None,
         overlay_opacity=None,
         align_atoms=None,
@@ -245,6 +247,7 @@ def test_overlay_no_align_keeps_raw_positions(caffeine, tmp_path):
         rmol,
         cfg,
         mol2,
+        view_pose=None,
         overlay_color=None,
         overlay_opacity=None,
         align_atoms=None,
@@ -541,17 +544,13 @@ def test_render_overlay_with_haptic_public_api(tmp_path):
     base = load(mb_path)  # base = metallo-benzene → triggers haptic on base
     overlay_mol = load(mb_path)  # overlay = also metallo-benzene → triggers haptic on overlay
 
-    captured: dict = {}
-
-    def _spy(graph, cfg, **_kwargs):
-        captured["graph"] = graph
-        captured["cfg"] = cfg
-        return "<svg/>"
-
-    with patch("xyzrender.renderer.render_svg", side_effect=_spy):
+    with (
+        patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
+        patch("xyzrender.renderer._paint_svg", return_value="<svg/>"),
+    ):
         render(base, overlay=overlay_mol, haptic=True, orient=False)
 
-    g = captured["graph"]
+    g = drawing.call_args.args[0]
     centroids = [n for n in g.nodes() if g.nodes[n].get("symbol") == "*"]
     assert len(centroids) == 2, (
         f"Expected one haptic centroid each on base + overlay (=2), got {len(centroids)}. "

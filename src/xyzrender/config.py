@@ -4,20 +4,41 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from xyzrender.colors import resolve_color
+import networkx as nx
+from xyzgraph import DATA
+
+from xyzrender.cmap import bond_color_hex, cmap_value_range, scalar_color
+from xyzrender.colors import DEFAULT_CMAP_PALETTE, Color, bond_color_from_atom, get_color, resolve_color
+from xyzrender.selectors import resolve_atom_indices
 from xyzrender.types import (
+    _HIDDEN_HYDROGEN,
+    ATOM_APPEARANCE,
+    BOND_APPEARANCE,
+    AtomAppearance,
+    BondAppearance,
+    BondStyle,
     DensParams,
     ESPParams,
     MOParams,
     NCIParams,
     OverlayConfig,
     RenderConfig,
+    ScalarLegend,
 )
+
+if TYPE_CHECKING:
+    from typing import Any
+
+
+ATOM_RADIUS_SCALE = 0.075
+_CENTROID_VDW = 0.5
 
 
 @dataclass(frozen=True)
@@ -72,13 +93,15 @@ def _merge_onto_default(overrides: dict) -> dict:
     return base
 
 
-def load_config(name_or_path: str) -> dict:
-    """Load config from a built-in preset name or a JSON file path.
+def load_config(name_or_path: str | Mapping[str, Any]) -> dict:
+    """Own a preset definition from a name, JSON file or mapping.
 
     All presets (including named built-ins like ``"flat"`` or ``"paton"``) are
     merged on top of ``default.json`` so unspecified keys always inherit the
     standard defaults.  The ``"default"`` preset itself is returned as-is.
     """
+    if isinstance(name_or_path, Mapping):
+        return _merge_onto_default(deepcopy(dict(name_or_path)))
     # Built-in default — returned as-is (it IS the base)
     if name_or_path == "default":
         return _load_default()
@@ -193,6 +216,7 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
         "fog_color",
         "bond_color",
         "bond_outline_color",
+        "vdw_outline_color",
         "mo_outline_color",
         "ts_color",
         "nci_color",
@@ -277,7 +301,7 @@ def apply_hydrogen_flags(cfg: RenderConfig, *, hy: bool | list[int] | None, no_h
 
 
 def build_config(
-    config_name: str = "default",
+    config_name: str | Mapping[str, Any] = "default",
     *,
     canvas_size=None,
     atom_scale=None,
@@ -337,7 +361,7 @@ def build_config(
     ----------
     config_name:
         Preset name (``"default"``, ``"flat"``, ``"paton"``, …) or path to a
-        custom JSON config file.
+        custom JSON config file, or a mapping using the same preset schema.
     canvas_size, atom_scale, bond_width, …:
         Style overrides; any ``None`` value falls back to the preset default.
     orient:
@@ -366,8 +390,8 @@ def build_config(
         render(mol2, config=cfg)
 
     Bond/index/cmap params use **0-indexed** atom numbering (the internal
-    convention). The Python API converts from user-facing 1-indexed values
-    before calling this function; the CLI passes _parse_pairs() output directly.
+    convention). Source requests passed to render/render_gif instead use
+    public 1-indexed numbering and bind against the admitted model there.
     """
     config_data = load_config(config_name)
     overrides: dict = {}
@@ -412,6 +436,8 @@ def build_config(
         overrides["transparent"] = True
     if hide_bonds:
         overrides["hide_bonds"] = True
+    if bond_color is not None:
+        overrides["bond_color_by_element"] = False
 
     cfg = build_render_config(config_data, overrides)
     cfg.auto_orient = orient if orient is not None else True
@@ -436,7 +462,8 @@ def build_config(
         cfg.atom_cmap = atom_cmap
     if cmap_range is not None:
         cfg.cmap_range = cmap_range
-    cfg.cmap_palette = cmap_palette
+    if cmap_palette is not None:
+        cfg.cmap_palette = cmap_palette
     if cbar:
         cfg.cbar = True
     if cmap_symm:
@@ -516,3 +543,265 @@ def build_surface_params(
         )
 
     return mo_params, dens_params, esp_params, nci_params
+
+
+def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
+    """Return H atoms bonded to point stereocenters detected by xyzgraph.
+
+    Only covalent atoms and bonds participate, matching xyzgraph's unified
+    stereo annotator while avoiding unrelated E/Z, axial, and planar work.
+    """
+    from xyzgraph.stereo import assign_rs
+
+    def is_specified_atom(node: int) -> bool:
+        """Exclude nodes (atoms) with unspecified/wildcard symbols."""
+        return graph.nodes[node].get("symbol") != "*"
+
+    def is_not_ts_or_nci(left: int, right: int) -> bool:
+        """Exclude edges pertaining to NCIs or TSs."""
+        bond = graph.edges[left, right]
+        return not bond.get("NCI", False) and not bond.get("TS", False)
+
+    covalent_graph = nx.subgraph_view(graph, filter_node=is_specified_atom, filter_edge=is_not_ts_or_nci)
+    centers = set(assign_rs(covalent_graph))
+    return {
+        neighbor
+        for center in centers
+        for neighbor in covalent_graph.neighbors(center)
+        if covalent_graph.nodes[neighbor].get("symbol") == "H"
+    }
+
+
+def capture_hydrogen_visibility(graph: nx.Graph, cfg: RenderConfig) -> None:
+    """Retain scientific C-H visibility before display bond edits.
+
+    Every H must carry this fact through graph construction. Non-H companions
+    need none. Final NCI/manual-pair protection belongs to :func:`bind_appearance`.
+    """
+    if not cfg.hide_h:
+        return
+    protected = _stereocenter_hydrogens(graph)
+    for node, data in graph.nodes(data=True):
+        if data["symbol"] == "H":
+            neighbors = [
+                neighbor
+                for neighbor, edge in graph[node].items()
+                if graph.nodes[neighbor]["symbol"] != "*" and not edge.get("TS") and not edge.get("NCI")
+            ]
+            data[_HIDDEN_HYDROGEN] = (
+                bool(neighbors)
+                and node not in protected
+                and all(graph.nodes[neighbor]["symbol"] == "C" for neighbor in neighbors)
+            )
+
+
+def _display_pairs(graph: nx.Graph, cfg: RenderConfig) -> tuple[dict[frozenset[int], BondStyle], set[frozenset[int]]]:
+    """Materialize display-only pairs after scientific analysis and bond rules."""
+    manual_styles = {}
+    new_pairs: set[frozenset[int]] = set()
+    for pairs, manual_style in (
+        (cfg.bond_cmap or (), None),
+        (cfg.ts_bonds, BondStyle.DASHED),
+        (cfg.nci_bonds, BondStyle.DOTTED),
+    ):
+        for first, second in pairs:
+            label = "bond cmap" if manual_style is None else "Display bond"
+            if first == second:
+                raise ValueError(f"{label}: atom indices must differ (got {first + 1} {second + 1})")
+            if first not in graph or second not in graph:
+                raise ValueError(f"{label}: atom pair ({first + 1}, {second + 1}) not in molecule")
+            if not graph.has_edge(first, second):
+                graph.add_edge(first, second, bond_order=1.0, **({"NCI": True} if manual_style is None else {}))
+                new_pairs.add(frozenset((first, second)))
+            if manual_style is not None:
+                manual_styles[frozenset((first, second))] = manual_style
+    return manual_styles, new_pairs
+
+
+def _bind_aromatic_rings(graph: nx.Graph) -> None:
+    """Retain ring metadata, filling uncovered aromatic bonds from raw order."""
+    rings = [set(ring) for ring in graph.graph.get("aromatic_rings", ())]
+    aromatic_edges = [(u, v) for u, v, edge in graph.edges(data=True) if 1.3 < edge.get("bond_order", 1.0) < 1.7]
+    if any(not any(first in ring and second in ring for ring in rings) for first, second in aromatic_edges):
+        rings = [set(ring) for ring in nx.minimum_cycle_basis(nx.Graph(aromatic_edges))]
+    graph.graph["aromatic_rings"] = rings
+
+
+def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
+    """Resolve owned node/edge presentation once before visibility filtering.
+
+    Scientific hydrogen facts must already have been captured. Global bond
+    rules precede manual display pairs and immutable presentation records.
+    Shared styles remain read-only; frame motion changes geometry, not style.
+    Return the resolved scalar legend, or None when no scalar map is active.
+    """
+    if cfg.unbond or cfg.bond or cfg.haptic:
+        from xyzrender.bond_rules import apply_bond_rules
+
+        apply_bond_rules(graph, cfg)
+    manual_styles, new_pairs = _display_pairs(graph, cfg)
+    scalar_values = cfg.atom_cmap if cfg.atom_cmap is not None else cfg.bond_cmap
+    legend = None
+    if scalar_values is not None:
+        vmin, vmax = cmap_value_range(scalar_values.values(), cmap_range=cfg.cmap_range, cmap_symm=cfg.cmap_symm)
+        legend = ScalarLegend(vmin, vmax, cfg.cmap_palette or DEFAULT_CMAP_PALETTE)
+
+    region_styles = {node: region.config for region in cfg.style_regions for node in region._index_set}
+    highlights = {node: group for group in cfg.highlight_groups for node in group._index_set}
+    highlight_colors = {id(group): Color.from_str(group.color) for group in cfg.highlight_groups}
+    radius_multipliers = dict.fromkeys(graph, 1.0)
+    for spec, factor in cfg.radius_scale:
+        selector = spec if isinstance(spec, str) else ",".join(str(node) for node in spec)
+        for node in resolve_atom_indices(selector, graph):
+            if node in radius_multipliers:
+                radius_multipliers[node] *= factor
+    show_h = set(cfg.show_h_indices)
+    show_h.update(node for pair in (*cfg.nci_bonds, *cfg.ts_bonds) for node in pair)
+    vdw = set(graph) if cfg.vdw_indices == [] else set(cfg.vdw_indices or ())
+    vdw_stroke_width = cfg.vdw_outline_width if cfg.vdw_outline_width is not None else cfg.atom_stroke_width
+    glow = set(cfg.glow_indices)
+    flat = Color.from_str(cfg.mol_color) if cfg.mol_color is not None else None
+    centroid_sites = {**graph.graph.get("nci_centroid_sites", {}), **graph.graph.get("haptic_centroid_sites", {})}
+
+    for node, data in graph.nodes(data=True):
+        symbol = data["symbol"]
+        style = cfg if symbol == "*" else region_styles.get(node, cfg)
+        if cfg.atom_cmap is not None and legend is not None:
+            color = (
+                scalar_color(cfg.atom_cmap[node], legend.palette, legend.vmin, legend.vmax)
+                if node in cfg.atom_cmap
+                else Color.from_hex(cfg.cmap_unlabeled)
+            )
+        else:
+            color = get_color(DATA.s2n.get(symbol, 0), style.color_overrides)
+            if data.get("file_color"):
+                color = Color.from_str(data["file_color"])
+        structure_color = data.get("structure_color")
+        if structure_color:
+            color = Color.from_str(structure_color)
+        if flat is not None and structure_color is None:
+            color = flat
+        if node in highlights:
+            color = highlight_colors[id(highlights[node])]
+        endpoint_hex = color.hex
+        members = centroid_sites.get(node)
+        if members:
+            modal = Counter(graph.nodes[member]["symbol"] for member in members).most_common(1)[0][0]
+            endpoint_hex = get_color(DATA.s2n.get(modal, 0), cfg.color_overrides).hex
+        atom_scale = data.get("structure_atom_scale")
+        if atom_scale is None:
+            atom_scale = style.atom_scale
+        raw_vdw = (
+            _CENTROID_VDW if symbol == "*" else DATA.vdw.get(symbol, 1.5) * (cfg.h_scale if symbol == "H" else 1.0)
+        )
+        sphere_vdw = (
+            _CENTROID_VDW if symbol == "*" else DATA.vdw.get(symbol, 1.5) * (cfg.vdw_h_scale if symbol == "H" else 1.0)
+        )
+        stroke_width = data.get("structure_atom_stroke_width")
+        if stroke_width is None:
+            stroke_width = style.atom_stroke_width
+        stroke_color = data.get("structure_atom_stroke_color") or style.atom_stroke_color
+        opacity = cfg.periodic_image_opacity if data.get("image") else data.get("structure_opacity")
+        if opacity is None:
+            opacity = 1.0
+        if node in cfg.atom_opacity:
+            opacity = min(opacity, cfg.atom_opacity[node])
+        hidden = (
+            cfg.hide_h
+            and symbol == "H"
+            and data[_HIDDEN_HYDROGEN]
+            and node not in show_h
+            and not any(graph.nodes[neighbor]["symbol"] != "C" for neighbor in graph.neighbors(node))
+        )
+        data[ATOM_APPEARANCE] = AtomAppearance(
+            node,
+            style,
+            color,
+            endpoint_hex,
+            atom_scale,
+            raw_vdw,
+            raw_vdw * atom_scale * ATOM_RADIUS_SCALE * radius_multipliers[node],
+            sphere_vdw * radius_multipliers[node] * cfg.vdw_scale,
+            vdw_stroke_width,
+            stroke_width,
+            color.hex if stroke_color == "atom" else stroke_color,
+            opacity,
+            hidden,
+            node in glow,
+            node in vdw,
+        )
+
+    scalar_bonds = (
+        {
+            frozenset(pair): bond_color_hex(value, legend.palette, legend.vmin, legend.vmax)
+            for pair, value in cfg.bond_cmap.items()
+        }
+        if cfg.bond_cmap is not None and legend is not None
+        else {}
+    )
+    for first, second, edge in graph.edges(data=True):
+        pair = frozenset((first, second))
+        style = manual_styles.get(
+            pair, BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
+        )
+        left, right = graph.nodes[first][ATOM_APPEARANCE], graph.nodes[second][ATOM_APPEARANCE]
+        config = left.style if style == BondStyle.SOLID and left.style is right.style else cfg
+        color = edge.get("bond_color_override")
+        explicit_color = color is not None
+        if not explicit_color:
+            if flat is not None and style == BondStyle.SOLID:
+                color = bond_color_from_atom(flat)
+            if pair in scalar_bonds:
+                color = scalar_bonds[pair]
+            if style == BondStyle.SOLID and first in highlights and highlights.get(second) is highlights[first]:
+                color = bond_color_from_atom(highlight_colors[id(highlights[first])])
+        by_element = (
+            color is None
+            and config.bond_color_by_element
+            and (
+                style == BondStyle.SOLID
+                or (style == BondStyle.DASHED and config.ts_element and config.ts_color is None)
+                or (style == BondStyle.DOTTED and config.nci_element and config.nci_color is None)
+            )
+        )
+        if color is None and not by_element:
+            color = config.bond_color
+            if style == BondStyle.DASHED and config.ts_color is not None:
+                color = config.ts_color
+            elif style == BondStyle.DOTTED and config.nci_color is not None:
+                color = config.nci_color
+        width = edge.get("bond_width_override")
+        if width is None:
+            width = config.bond_width
+        if style != BondStyle.SOLID:
+            width = min(width, 20.0)
+        outline_width = edge.get("bond_outline_width_override")
+        if outline_width is None:
+            outline_width = config.bond_outline_width
+        outline_color = edge.get("bond_outline_color_override")
+        if outline_color is None:
+            outline_color = config.bond_outline_color
+        if graph.nodes[first].get("image") or graph.nodes[second].get("image"):
+            opacity = cfg.periodic_image_opacity
+        else:
+            structure_opacities = [
+                graph.nodes[node]["structure_opacity"]
+                for node in (first, second)
+                if graph.nodes[node].get("structure_opacity") is not None
+            ]
+            opacity = min(structure_opacities, default=1.0)
+        if edge.get("diffuse_opacity") is not None:
+            opacity = min(opacity, edge["diffuse_opacity"])
+        edge[BOND_APPEARANCE] = BondAppearance(
+            edge.get("bond_order", 1.0) if config.bond_orders else 1.0,
+            style,
+            config,
+            color,
+            width,
+            outline_width,
+            outline_color,
+            opacity,
+            display_only=pair in new_pairs,
+        )
+    _bind_aromatic_rings(graph)
+    return legend

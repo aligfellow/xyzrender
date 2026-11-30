@@ -675,13 +675,13 @@ def test_render_hull_pore_with_pore_color_kwarg_propagates_to_cfg():
 
     captured: dict = {}
 
-    def _spy(graph, cfg, **_kwargs):
-        captured["color"] = cfg.pore_sphere_color
-        captured["opacity"] = cfg.pore_sphere_opacity
-        captured["pore_node_ids"] = cfg.pore_node_ids
+    def _spy(scene, **_kwargs):
+        captured["color"] = scene.config.pore_sphere_color
+        captured["opacity"] = scene.config.pore_sphere_opacity
+        captured["pore_node_ids"] = scene.config.pore_node_ids
         return "<svg/>"
 
-    with patch("xyzrender.renderer.render_svg", side_effect=_spy):
+    with patch("xyzrender.renderer._paint_svg", side_effect=_spy):
         xr.render(mol, hull="pore", pore_color="#ff00ff", pore_opacity=0.42)
 
     assert captured.get("pore_node_ids"), "hull='pore' didn't populate cfg.pore_node_ids"
@@ -1050,13 +1050,13 @@ def test_hide_metals_keeps_metals_hull():
 
     captured: dict = {}
 
-    def _spy(graph, cfg, **_kwargs):
-        captured["symbols"] = [graph.nodes[n].get("symbol") for n in graph.nodes()]
-        captured["hull"] = cfg.hull_atom_indices
-        captured["show"] = cfg.show_convex_hull
+    def _spy(scene, **_kwargs):
+        captured["symbols"] = [data.get("symbol") for _, data in scene.graph.nodes(data=True)]
+        captured["hull"] = scene.config.hull_atom_indices
+        captured["show"] = scene.config.show_convex_hull
         return "<svg/>"
 
-    with patch("xyzrender.renderer.render_svg", side_effect=_spy):
+    with patch("xyzrender.renderer._paint_svg", side_effect=_spy):
         xr.render(mol, hull="metals", hide_metals=True, orient=False)
 
     assert captured["show"] is True

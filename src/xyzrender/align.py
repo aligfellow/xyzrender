@@ -11,22 +11,35 @@ Public entry points used by :mod:`overlay`:
 
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 import random
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 from xyzgraph import DATA
 
 from xyzrender.selectors import _STATIC_CATEGORIES
-from xyzrender.utils import kabsch_rotation, pca_matrix
+from xyzrender.types import ViewPolicy
+from xyzrender.utils import RigidTransform, axis_angle_matrix, kabsch_rotation, pca_matrix, pca_transform
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import networkx as nx
 
+    from xyzrender.types import Molecule, RenderConfig
 
-# Cap anchor-permutation enumeration to bound memory + runtime.
+
+STATIC_VIEW = ViewPolicy(ts_priority=True, min_nodes=2)
+ROTATION_VIEW = ViewPolicy(real_atoms=False)
+SURFACE_VIEW = ViewPolicy(respect_oriented=True)
+OVERLAY_VIEW = ViewPolicy(min_nodes=2)
+REFERENCE_VIEW = ViewPolicy(respect_oriented=True, min_nodes=2)
+
+
 _MAX_ANCHOR_CANDIDATES = 1024
 
 
@@ -490,3 +503,114 @@ def _align_metal_fragments(
         msg = "metal-fragment: no viable metal pairing"
         raise ValueError(msg)
     return best_result
+
+
+def resolve_frame_rotation(
+    reference_atoms: Sequence[tuple[str, tuple[float, float, float]]],
+    first_positions: np.ndarray,
+    *,
+    reference_graph: nx.Graph | None = None,
+    known_rotation: np.ndarray | None = None,
+    auto_orient: bool = True,
+) -> np.ndarray | None:
+    """Choose explicit reference, known view or first-frame PCA once.
+
+    Reference display centroids do not participate in the physical atom join.
+    Mode callers retain their own explicit frame-centering policy.
+    """
+    if reference_graph is not None:
+        real = [data for _, data in reference_graph.nodes(data=True) if data.get("symbol") != "*"]
+        if len(real) != len(reference_atoms):
+            raise ValueError(
+                "Trajectory reference orientation requires the reference graph and source frame "
+                "to have the same atom count"
+            )
+        if [data.get("symbol") for data in real] != [symbol for symbol, _ in reference_atoms]:
+            raise ValueError("Trajectory reference graph and source frame must use the same atom order")
+        return kabsch_rotation(
+            np.array([point for _, point in reference_atoms]), np.array([data["position"] for data in real])
+        )
+    if known_rotation is not None:
+        return known_rotation
+    return pca_matrix(first_positions) if auto_orient else None
+
+
+def prepare_view(
+    mol: Molecule,
+    cfg: RenderConfig,
+    policy: ViewPolicy = STATIC_VIEW,
+    *,
+    tilt_degrees: float | None = None,
+) -> RigidTransform | None:
+    """Consume an automatic-view request and return its applied known pose.
+
+    The caller owns the model and mutable config. On return geometry, cell,
+    vector origins/directions, pore centroids and source registration agree.
+    Projection and frame workers consume this view without auto-orientation.
+    Explicit file/reference/viewer poses reach this stage with auto-view off.
+    """
+    requested = cfg.auto_orient
+    cfg.auto_orient = False
+    if not requested or (policy.respect_oriented and mol.oriented) or len(mol.graph) < policy.min_nodes:
+        return None
+
+    nodes = list(mol.graph)
+    positions = np.array([mol.graph.nodes[node]["position"] for node in nodes], dtype=float)
+    mask = np.array([mol.graph.nodes[node]["symbol"] != "*" for node in nodes]) if policy.real_atoms else None
+    pairs = None
+    if policy.ts_priority:
+        pairs = list(cfg.ts_bonds) + [(u, v) for u, v, edge in mol.graph.edges(data=True) if edge.get("TS")]
+        rows = {node: row for row, node in enumerate(nodes)}
+        pairs = [(rows[first], rows[second]) for first, second in pairs]
+    pose = pca_transform(positions, pairs or None, fit_mask=mask)
+    if tilt_degrees is not None:
+        tilt = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
+        pose = RigidTransform(tilt @ pose.rotation, pose.source_center, pose.target_center)
+
+    apply_view(mol, cfg, pose, positions=positions)
+    return pose
+
+
+def apply_view(
+    mol: Molecule,
+    cfg: RenderConfig,
+    pose: RigidTransform,
+    *,
+    positions: np.ndarray | None = None,
+) -> None:
+    """Apply a resolved camera, reference or Miller view to all owned geometry."""
+    mol._apply_pose(pose, positions=positions)
+    if cfg.cell_data is not None and cfg.cell_data is not mol.cell_data:
+        pose.apply_cell(cfg.cell_data)
+    apply_companion_pose(cfg, pose)
+    cfg.auto_orient = False
+    mol.oriented = True
+
+
+def apply_companion_pose(cfg: RenderConfig, pose: RigidTransform) -> None:
+    """Move attached points/directions without mutating baseline records.
+
+    The caller owns the config. New vector records and pore-coordinate lists
+    let frame configs share an untransformed baseline safely between tasks.
+    """
+    cfg.vectors = [
+        replace(vector, origin=pose.points(vector.origin), vector=pose.directions(vector.vector))
+        for vector in cfg.vectors
+    ]
+    if cfg.pore_centroids:
+        cfg.pore_centroids = [tuple(point) for point in pose.points(np.array(cfg.pore_centroids))]
+
+
+def canonical_frame_config(cfg: RenderConfig, reference_pose: RigidTransform) -> RenderConfig:
+    """Own fixed reference geometry in canonical axes before frame viewing.
+
+    Source cells already use canonical axes. A configured fallback cell and
+    fixed points/directions arrive in the admitted reference model's view.
+    """
+    result = copy.copy(cfg)
+    result.cell_data = copy.deepcopy(cfg.cell_data)
+    inverse = reference_pose.inverse()
+    apply_companion_pose(result, inverse)
+    if result.cell_data is not None:
+        inverse.apply_cell(result.cell_data)
+    return result

@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from xyzrender.renderer import BondStyle, _proj, _ring_side, blend_fog
+from xyzrender.colors import blend_fog
+from xyzrender.types import BondStyle
+from xyzrender.utils import project_point, ring_side
 
 if TYPE_CHECKING:
     from xyzrender.colors import Color
@@ -79,8 +81,8 @@ def skeletal_bond_svg(
     if np.dot(end - start, d) <= 0:
         return
 
-    x1, y1 = _proj(start, scale, cx, cy, canvas_w, canvas_h)
-    x2, y2 = _proj(end, scale, cx, cy, canvas_w, canvas_h)
+    x1, y1 = project_point(start, scale, cx, cy, canvas_w, canvas_h)
+    x2, y2 = project_point(end, scale, cx, cy, canvas_w, canvas_h)
     dx, dy = x2 - x1, y2 - y1
     ln = (dx * dx + dy * dy) ** 0.5
     if ln < 1:
@@ -118,7 +120,7 @@ def skeletal_bond_svg(
 
     is_aromatic = 1.3 < bo < 1.7
     if is_aromatic:
-        side = _ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h)
+        side = ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h)
         w = _bw
         # Solid component: centre line
         svg.append(
