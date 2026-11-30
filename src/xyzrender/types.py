@@ -116,6 +116,14 @@ class SourceInput:
         """Share parsed input while graph and cell preparation stay owned."""
         return self
 
+    def to_frame(self) -> dict:
+        """Project animation coordinates while retaining their canonical source."""
+        return {
+            "symbols": [symbol for symbol, _ in self.data.atoms],
+            "positions": [position for _, position in self.data.atoms],
+            "_source": self,
+        }
+
     @property
     def chemistry(self) -> tuple:
         """Describe inputs that must agree before a graph can be shared.
@@ -313,9 +321,19 @@ class Molecule:
         """API-owned geometry application keeps source provenance with the model."""
         source = self._source()
         if self.ensemble is not None:
-            from xyzrender.ensemble import _move_ensemble
-
-            self.ensemble = _move_ensemble(self.ensemble, pose, self.graph)
+            ensemble = self.ensemble
+            moved = copy.copy(ensemble)
+            moved.positions = pose.points(ensemble.positions)
+            if ensemble.conformer_graphs is not None:
+                moved.conformer_graphs = []
+                for idx, graph in enumerate(ensemble.conformer_graphs):
+                    if idx == ensemble.reference_idx:
+                        moved.conformer_graphs.append(self.graph)
+                    else:
+                        owned_graph = copy.deepcopy(graph)
+                        pose.apply(owned_graph)
+                        moved.conformer_graphs.append(owned_graph)
+            self.ensemble = moved
         pose.apply(self.graph, self.cell_data, positions=positions)
         self._source_frame = source.moved(pose)
 
@@ -458,9 +476,7 @@ class ViewPolicy:
 
 
 ATOM_APPEARANCE = "_xyzrender_atom_appearance"
-
 BOND_APPEARANCE = "_xyzrender_bond_appearance"
-
 _HIDDEN_HYDROGEN = "_xyzrender_hidden_hydrogen"
 
 

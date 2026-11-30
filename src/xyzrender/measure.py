@@ -80,17 +80,21 @@ def all_dihedrals(graph) -> list[tuple[int, int, int, int, float]]:
     return result
 
 
-def print_measurements(graph, modes: str | list[str] = "all") -> None:
-    """Print bonded measurements as a formatted table to stdout (1-indexed labels).
+def _measure_graph(graph, modes: list[str] | None = None) -> dict:
+    """Calculate the requested canonical sections in their public result order."""
+    result: dict = {}
+    active = set(modes) if modes is not None else {"d", "a", "t"}
+    if "d" in active:
+        result["distances"] = all_bond_lengths(graph)
+    if "a" in active:
+        result["angles"] = all_bond_angles(graph)
+    if "t" in active:
+        result["dihedrals"] = all_dihedrals(graph)
+    return result
 
-    modes may be a single string ("all", "d", "a", "t"/"tor"/"dih") or a list of
-    such strings to select multiple sections, e.g. ["d", "a"].
-    """
-    symbols = {i: graph.nodes[i]["symbol"] for i in graph.nodes()}
 
-    def lbl(i: int) -> str:
-        return f"{symbols[i]}{i + 1}"
-
+def _measurement_modes(modes: str | list[str]) -> list[str]:
+    """Translate legacy print modes to the API's canonical mode vocabulary."""
     if isinstance(modes, str):
         modes = [modes]
 
@@ -106,24 +110,39 @@ def print_measurements(graph, modes: str | list[str] = "all") -> None:
             active.add("a")
         elif token in ("t", "tor", "dih"):
             active.add("t")
+    return [mode for mode in ("d", "a", "t") if mode in active]
 
-    if "d" in active:
-        rows = all_bond_lengths(graph)
-        if rows:
-            print("Bond Distances:")
-            for i, j, d in rows:
-                print(f"  {lbl(i):>5s} - {lbl(j):<5s}  {d:.3f}Å")
 
-    if "a" in active:
-        rows = all_bond_angles(graph)
-        if rows:
-            print("Bond Angles:")
-            for i, j, k, theta in rows:
-                print(f"  {lbl(i):>5s} - {lbl(j)} - {lbl(k):<5s}  {theta:6.2f}°")
+def _print_measurement_results(graph, results: dict) -> None:
+    """Print measured rows with one-based graph labels; perform no calculation."""
+    symbols = {i: graph.nodes[i]["symbol"] for i in graph.nodes()}
 
-    if "t" in active:
-        rows = all_dihedrals(graph)
-        if rows:
-            print("Dihedral Angles:")
-            for i, j, k, m, phi in rows:
-                print(f"  {lbl(i):>5s} - {lbl(j)} - {lbl(k)} - {lbl(m):<5s}  {phi:7.2f}°")
+    def lbl(i: int) -> str:
+        return f"{symbols[i]}{i + 1}"
+
+    rows = results.get("distances", [])
+    if rows:
+        print("Bond Distances:")
+        for i, j, d in rows:
+            print(f"  {lbl(i):>5s} - {lbl(j):<5s}  {d:.3f}Å")
+
+    rows = results.get("angles", [])
+    if rows:
+        print("Bond Angles:")
+        for i, j, k, theta in rows:
+            print(f"  {lbl(i):>5s} - {lbl(j)} - {lbl(k):<5s}  {theta:6.2f}°")
+
+    rows = results.get("dihedrals", [])
+    if rows:
+        print("Dihedral Angles:")
+        for i, j, k, m, phi in rows:
+            print(f"  {lbl(i):>5s} - {lbl(j)} - {lbl(k)} - {lbl(m):<5s}  {phi:7.2f}°")
+
+
+def print_measurements(graph, modes: str | list[str] = "all") -> None:
+    """Print bonded measurements as a formatted table to stdout (1-indexed labels).
+
+    modes may be a single string ("all", "d", "a", "t"/"tor"/"dih") or a list of
+    such strings to select multiple sections, e.g. ["d", "a"].
+    """
+    _print_measurement_results(graph, _measure_graph(graph, _measurement_modes(modes)))

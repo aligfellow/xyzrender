@@ -93,6 +93,21 @@ mol = load("caffeine_cell.xyz", cell=True)      # extXYZ Lattice= header
 mol = load("mol.xyz", quick=True)               # skip BO detection (faster, use with bo=False)
 ```
 
+NCI detection uses the admitted chemical graph. Supplied file bonds and formal
+charges remain authoritative unless rebuilding is requested. NCI detection
+suppresses an explicit `quick=True` shortcut, but periodic format defaults still
+apply; it does not promise an additional bond-order or charge-perception pass
+for those formats. The [architecture guide](architecture.md) describes the
+ownership boundary.
+
+Loaded contacts are reference annotations. Static and fixed-scene GIF output
+retain surviving reference annotations through views and atom selection. Omitting
+a participant or required centroid omits its contact. Stored NCI distances,
+angles and scores describe the reference detection. After a genuine
+conformational edit, request new analysis
+with `detect_nci=` rather than treating those measurements as current geometry.
+The CLI `--nci` option admits this reference intent once for both outputs.
+
 ## Render options
 
 Render-time CLI flags are available as keyword arguments to `render()`:
@@ -257,12 +272,20 @@ mol1 = load("isothio_xtb.xyz", charge=1)
 mol2 = load("isothio_uma.xyz", charge=1)
 render(mol1, overlay=mol2)                         # overlay mol2 onto mol1
 render(mol1, overlay=mol2, overlay_color="green")  # custom overlay color
-render(mol1, overlay=mol2, align_atoms=[1, 2, 3])  # explicit 1-indexed subset
+render(mol1, overlay=mol2, align_atoms=[0, 1, 2])  # explicit 0-indexed overlay subset
 render(mol1, overlay=mol2, align_atoms="M,L")      # metal + coord shell (organometallic)
 render_gif(mol1, overlay=mol2, gif_rot="y")        # spinning overlay GIF
 ```
 
-`align_atoms` accepts a 1-indexed atom list/string or a symbol/category spec (`"M,L"`, `"Fe,P"`, …). Symbol specs are resolved per-graph so atom ordering doesn't need to match between the two structures. Metal-containing specs run metal-fragment overlay so paired metals coincide exactly; non-metal specs use MCS + K-subset Kabsch and pick the lowest-RMSD candidate.
+For overlays, an `align_atoms` numeric list uses **0-indexed positions** in each
+structure's atom list. Selector strings such as `"1-3"` use **1-indexed labels**;
+symbol/category strings (`"M,L"`, `"Fe,P"`, …) resolve separately on each graph.
+By contrast, `load(..., ensemble=True, align_atoms=[1, 2, 3])` takes a
+**1-indexed numeric list**. These existing conventions differ.
+
+Symbol specs allow different atom ordering between structures. Metal-containing
+specs run metal-fragment overlay so paired metals coincide exactly; non-metal
+specs use MCS + K-subset Kabsch and pick the lowest-RMSD candidate.
 
 See [Structural Overlay](examples/overlay.md) and [Conformer Ensemble](examples/ensemble.md) for more.
 
@@ -414,6 +437,9 @@ Viewer output changes geometry and orientation while retaining the loaded
 chemistry settings and declared topology. If the viewer wraps atoms across a
 periodic cell, the returned coordinates become the new physical source; a
 previously attached volume is no longer compatible with that non-rigid change.
+Contact annotations are retained: periodic wrapping need not change the physical
+interaction. Use an explicit `detect_nci=` render request to reanalyse the returned
+geometry when that is intended.
 
 ## Orientation reference
 
@@ -456,6 +482,18 @@ mol_cube = load("caffeine_homo.cube")
 render_gif(mol_cube, gif_rot="y", mo=True, output="homo_rot.gif")
 ```
 
+Fixed rotation, bounce and diffuse motion also accept exactly 3-digit Miller
+indices through `gif_rot` (or the axis in a `gif_bounce` tuple) when the prepared
+scene has a unit cell. Vibration and trajectory motion support Cartesian axes only.
+
+Diffuse animation uses the same prepared reference scene as static rendering
+and rotation: reference views, ensemble composition and cell expansion happen
+before noise and fading. Overlay and surface requests are unsupported in
+diffuse mode. Pore geometry remains a fixed reference snapshot during motion.
+Displayed atoms, including periodic images and derived centroids, move
+independently. This is illustrative motion; contacts and periodic equivalence
+are not recomputed during the scatter.
+
 Static rendering and rotation/bounce GIFs require an attached cube for `mo=True`
 or `dens=True`; a request without one raises `ValueError` in either API.
 They share parameter defaults, explicit overrides (including `flat_mo=True`)
@@ -486,6 +524,10 @@ Each frame retains its own cell and Origin. A cell declared by TS analysis
 supplies a default only where that same source has no per-frame cell.
 Periodic sources share the static bond-display policy in GIF output.
 
+QM inputs retain graphRC's released file interface, including native ORCA
+mode selection and fallback. Initial loading can reread QM data; reusing the
+loaded model avoids further parsing or generation during rendering.
+
 For automatic TS analysis use mode zero and `ts_detect=True`. For manual TS
 bonds, omit `ts_detect` and pass `ts_bonds=` to rendering. Load a normal mode
 separately from an automatically analysed TS preview. The CLI also keeps these
@@ -506,6 +548,11 @@ at loading; later renders trust that admission. The default reference is the
 first XYZ frame or RDKit conformer, and the last QM geometry. Select another
 with `reference_frame=` when loading. Trajectory and ensemble loading are
 separate modes.
+
+Variable-count frame rows do not identify persistent atoms across reordered or
+inserted atoms. Unlike annotations with absent anchors, manual TS/NCI and bond
+colormap pairs require both endpoints in every frame and raise if either is
+absent. A missing edge between present endpoints is created when requested.
 
 Passing a path to `render_gif(..., gif_trj=True)` uses this same loader with
 default loading options. An external `reference_graph` controls orientation

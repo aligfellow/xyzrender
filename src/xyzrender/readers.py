@@ -22,12 +22,6 @@ from xyzgraph import DATA, build_graph
 from xyzrender.parsers import MolData
 from xyzrender.types import CellData, Molecule, SourceFrame, SourceInput, VibrationFrames
 
-if TYPE_CHECKING:
-    import networkx as nx
-
-    from xyzrender.cube import CubeData
-
-
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -497,11 +491,7 @@ def read_vibration_data(
     try:
         from graphrc import load_trajectory, run_vib_analysis
     except ImportError:
-        msg = (
-            "TS detection requires graphrc: pip install 'xyzrender[ts]'"
-            if analyse
-            else "Vibration GIF requires graphrc"
-        )
+        msg = "Vibration loading requires the core graphRC dependency"
         raise ImportError(msg) from None
 
     frame_kwargs = {}
@@ -574,12 +564,21 @@ def load_ts_molecule(
 # ---------------------------------------------------------------------------
 
 
+def _clear_nci_decoration(graph: nx.Graph) -> None:
+    """Remove owned detected-contact edges, registered centroids and metadata."""
+    graph.remove_edges_from([(i, j) for i, j, data in graph.edges(data=True) if data.get("NCI")])
+    graph.remove_nodes_from(graph.graph.get("nci_centroid", ()))
+    for key in ("ncis", "nci_centroid", "nci_centroid_sites"):
+        graph.graph.pop(key, None)
+
+
 def detect_nci(graph: nx.Graph, nci_types: bool | str | list[str] = True) -> nx.Graph:
     """Detect non-covalent interactions and return a decorated graph.
 
     Uses xyzgraph's NCI detection algorithm.  Returns a new graph with
     ``NCI=True`` edges for each detected interaction.  Pi-system interactions
-    use centroid dummy nodes (``symbol="*"``).
+    use centroid dummy nodes (``symbol="*"``). Previously recorded contacts
+    are removed from the supplied graph in place before redetection.
 
     Parameters
     ----------
@@ -588,27 +587,31 @@ def detect_nci(graph: nx.Graph, nci_types: bool | str | list[str] = True) -> nx.
     nci_types:
         ``True`` selects every detected interaction.  Exact xyzgraph type
         names and the ``hb``, ``pi``, and ``ion`` groups may be supplied as
-        a string or list.
+        a string or list. Invalid selectors fail before graph enrichment.
 
     Returns
     -------
     networkx.Graph
         New graph with NCI edges and centroid nodes added.
     """
+    from xyzrender.nci_filter import resolve_nci_types
+
+    return _detect_nci(graph, resolve_nci_types(nci_types))
+
+
+def _detect_nci(graph: nx.Graph, selected_types: frozenset[str] | None) -> nx.Graph:
+    """Detect and decorate using admitted canonical NCI intent."""
     from xyzgraph.nci import build_nci_graph
 
     logger.info("Detecting NCI interactions")
-    from xyzrender.nci_filter import filter_ncis
+    from xyzrender.nci_filter import _filter_nci_types
 
     if "ncis" in graph.graph:
-        graph.remove_edges_from([(i, j) for i, j, data in graph.edges(data=True) if data.get("NCI")])
-        graph.remove_nodes_from(graph.graph.get("nci_centroid", []))
-        for key in ("ncis", "nci_centroid", "nci_centroid_sites"):
-            graph.graph.pop(key, None)
+        _clear_nci_decoration(graph)
 
     from xyzgraph import detect_ncis
 
-    ncis = filter_ncis(detect_ncis(graph), nci_types)
+    ncis = _filter_nci_types(detect_ncis(graph), selected_types)
     graph.graph["ncis"] = ncis
     nci_graph = build_nci_graph(graph, ncis)
     logger.info("Detected %d NCI interactions", len(ncis))
@@ -645,7 +648,7 @@ def _molecule_from_source(
         source = normalized
     graph = build_source(source)
     if source.nci_types is None or source.nci_types:
-        graph = detect_nci(graph, True if source.nci_types is None else sorted(source.nci_types))
+        graph = _detect_nci(graph, source.nci_types)
     mol = Molecule(graph=graph, cube_data=cube_data, cell_data=copy.deepcopy(source.cell_data))
     mol._input = source
     mol._source_frame = SourceFrame.from_graph(
@@ -663,7 +666,7 @@ def _molecule_from_analysis(
     graph: nx.Graph,
     *,
     cell_data: CellData | None = None,
-    nci_detect: bool | str | list[str] = False,
+    nci_types: frozenset[str] | None = frozenset(),
     camera: bool = True,
     camera_rotation: np.ndarray | None = None,
 ) -> Molecule:
@@ -672,8 +675,6 @@ def _molecule_from_analysis(
     An owned same-input cell takes precedence; otherwise the declared graph
     supplies its cell. Graph camera metadata takes precedence over a fallback.
     """
-    from xyzrender.types import CellData
-
     if cell_data is None and "lattice" in graph.graph:
         cell_data = CellData(
             lattice=np.array(graph.graph["lattice"], dtype=float),
@@ -681,8 +682,8 @@ def _molecule_from_analysis(
         )
     if cell_data is not None:
         graph.graph.update(lattice=cell_data.lattice, lattice_origin=cell_data.cell_origin)
-    if nci_detect:
-        graph = detect_nci(graph, nci_detect)
+    if nci_types is None or nci_types:
+        graph = _detect_nci(graph, nci_types)
     mol = Molecule(graph=graph, cell_data=cell_data)
     mol._source()
     rotation = graph.graph.pop("camera_rotation", camera_rotation)
@@ -694,27 +695,48 @@ def _molecule_from_analysis(
 def load_vibration_source(
     path: str | Path,
     *,
-    source: SourceInput | tuple[SourceInput, ...] | None = None,
+    source_metadata: bool = False,
     charge: int = 0,
     multiplicity: int | None = None,
     kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+    bohr: bool | None = None,
+    nci_types: frozenset[str] | None = frozenset(),
     mode: int = 0,
     ts_frame: int = 0,
     n_frames: int | None = None,
     analyse: bool = False,
     camera: bool = True,
 ) -> Molecule:
-    """Admit graphRC generation and its actual physical reference once.
+    """Own source context, generated frames and their actual physical reference.
 
-    A supplied canonical input owns file state, cell and chemistry policy.
-    Raw compatibility callers retain their explicit state defaults. Generated
-    frames share one ordered physical identity; view and motion remain separate.
+    API requests admit file state, cell and chemistry intent here. Raw
+    compatibility callers skip that context and retain their explicit defaults.
+    graphRC's released file adapter still owns native mode selection and its
+    XYZ conversion; this boundary does not promise one physical file parse.
     """
+    if n_frames is not None and (
+        isinstance(n_frames, bool) or not isinstance(n_frames, int) or n_frames <= 0 or n_frames % 4
+    ):
+        raise ValueError("vibration_frames must be a positive multiple of 4")
+
+    context: SourceInput | None = None
     file_sources: tuple[SourceInput, ...] | None = None
-    if isinstance(source, SourceInput) or source is None:
-        context = source
-    else:
-        file_sources = source
+    if source_metadata:
+        if Path(path).suffix.lower() == ".xyz":
+            file_sources = tuple(
+                replace(source, nci_types=nci_types)
+                for source in _read_frame_sources(
+                    path, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
+                )
+            )
+        else:
+            context, _ = read_source(
+                path, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick, bohr=bohr
+            )
+            context = replace(context, nci_types=nci_types)
+    if file_sources is not None:
         if not 0 <= ts_frame < len(file_sources):
             raise ValueError(f"vibration reference frame {ts_frame} out of range for {len(file_sources)} frames")
         context = file_sources[ts_frame]
@@ -786,7 +808,7 @@ def load_vibration_source(
         mol = _molecule_from_analysis(
             graph,
             cell_data=copy.deepcopy(selected.cell_data),
-            nci_detect=True if selected.nci_types is None else sorted(selected.nci_types),
+            nci_types=selected.nci_types,
             camera=camera,
             camera_rotation=None if selected.data.camera is None else selected.data.camera.rotation,
         )
