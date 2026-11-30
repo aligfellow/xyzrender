@@ -15,7 +15,8 @@ All GIF output defaults to `{input_basename}.gif`. Override with `-go`.
 > ```
 
 GIF framing measures completed frame geometry and appearance using the same
-footprint as static rendering, including atom radii, vector endpoints and label
+footprint as static rendering, including atom radii, stroke/bond outlines,
+vector endpoints and label
 allowances, visible cells and applicable surfaces. The mode's fixed camera
 center remains separate from its physical motion pivot; rotating bounds retain
 the full axis orbit.

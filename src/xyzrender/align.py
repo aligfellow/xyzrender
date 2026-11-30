@@ -501,9 +501,9 @@ def _align_metal_fragments(
 
 STATIC_VIEW = ViewPolicy(ts_priority=True, min_nodes=2)
 ROTATION_VIEW = ViewPolicy(real_atoms=False)
-SURFACE_VIEW = ViewPolicy(respect_oriented=True)
+SURFACE_VIEW = ViewPolicy()
 OVERLAY_VIEW = ViewPolicy(min_nodes=2)
-REFERENCE_VIEW = ViewPolicy(respect_oriented=True, min_nodes=2)
+REFERENCE_VIEW = ViewPolicy(min_nodes=2)
 
 
 def resolve_frame_rotation(
@@ -514,7 +514,7 @@ def resolve_frame_rotation(
     known_rotation: np.ndarray | None = None,
     auto_orient: bool = True,
 ) -> np.ndarray | None:
-    """Choose explicit reference, known view or first-frame PCA once.
+    """Choose an explicit reference, requested PCA or retained view once.
 
     Reference display centroids do not participate in the physical atom join.
     Mode callers retain their own explicit frame-centering policy.
@@ -531,9 +531,7 @@ def resolve_frame_rotation(
         return kabsch_rotation(
             np.array([point for _, point in reference_atoms]), np.array([data["position"] for data in real])
         )
-    if known_rotation is not None:
-        return known_rotation
-    return pca_matrix(first_positions) if auto_orient else None
+    return pca_matrix(first_positions) if auto_orient else known_rotation
 
 
 def prepare_view(
@@ -548,11 +546,12 @@ def prepare_view(
     The caller owns the model and mutable config. On return geometry, cell,
     vector origins/directions, pore centroids and source registration agree.
     Projection and frame workers consume this view without auto-orientation.
-    Explicit file/reference/viewer poses reach this stage with auto-view off.
+    The caller has resolved whether a known view should be retained. A true
+    automatic-view request is consumed here without a mode-specific veto.
     """
     requested = cfg.auto_orient
     cfg.auto_orient = False
-    if not requested or (policy.respect_oriented and mol.oriented) or len(mol.graph) < policy.min_nodes:
+    if not requested or len(mol.graph) < policy.min_nodes:
         return None
 
     nodes = list(mol.graph)

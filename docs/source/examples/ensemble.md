@@ -4,6 +4,10 @@ Visualise multiple conformers from a multi-frame XYZ trajectory overlaid on a si
 
 Loaded ensemble graphs retain perceived bond orders; static renders and rotation GIFs draw them as single bonds.
 
+Fresh preset definitions show hydrogens in ensembles by default. Use `--no-hy`
+(Python: `no_hy=True`) for the usual C-H hiding policy. A supplied `RenderConfig`
+keeps its chosen hydrogen visibility unless explicitly overridden.
+
 | Default (spectral) | CPK per-element | Viridis + opacity |
 |--------------------|-----------------|-------------------|
 | ![Default ensemble](../../../examples/images/triphenylbenzol_ensemble.svg) | ![CPK ensemble](../../../examples/images/triphenylbenzol_ensemble_cpk.svg) | ![Custom ensemble](../../../examples/images/triphenylbenzol_ensemble_custom.svg) |

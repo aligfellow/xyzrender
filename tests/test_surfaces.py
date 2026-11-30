@@ -288,10 +288,15 @@ def test_build_nci_contours_auto_classifies_high_field_surface():
 
 
 def test_compute_dens_surface_sets_contours(caffeine_mol, caffeine_dens_cube):
-    cfg = RenderConfig(auto_orient=False)
-    compute_dens_surface(caffeine_mol, caffeine_dens_cube, cfg, DensParams())
+    mol = caffeine_mol.copy()
+    mol._apply_camera(np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+    before = np.array([data["position"] for _, data in mol.graph.nodes(data=True)])
+    cfg = RenderConfig(auto_orient=True)
+    compute_dens_surface(mol, caffeine_dens_cube, cfg, DensParams())
     assert cfg.dens_contours is not None
     assert len(cfg.dens_contours.lobes) > 0
+    np.testing.assert_array_equal([data["position"] for _, data in mol.graph.nodes(data=True)], before)
+    assert not cfg.auto_orient
 
 
 def test_dens_layers_svg_returns_paths(caffeine_mol, caffeine_dens_cube):
