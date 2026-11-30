@@ -6,15 +6,25 @@ All user-facing atom indices are 1-indexed. Internally everything converts to 0-
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+from xyzgraph.stereo import annotate_stereo
 
 from xyzrender.measure import _pos
+from xyzrender.selectors import original_index_map
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    import networkx as nx
+
+    from xyzrender.types import RenderConfig, VectorArrow
 
 logger = logging.getLogger(__name__)
-_ORIGINAL_INDEX_ATTR = "_xyzrender_original_index"
 
 
 def _fmt(val: float, spec: str) -> str:
@@ -71,21 +81,120 @@ class CentroidLabel:
 
 Annotation = AtomValueLabel | BondLabel | AngleLabel | DihedralLabel | CentroidLabel
 
+STEREO_CLASSES = frozenset({"point", "ez", "axis", "plane", "helix"})
+_CLASS_KEY = {"point": "point", "ez": "ez", "axis": "axial", "plane": "planar", "helix": "helical"}
+
+
+def build_stereo_annotations(
+    graph,
+    *,
+    rs_style: str = "label",
+    classes: set[str] | None = None,
+) -> list[Annotation]:
+    """Generate stereochemistry labels from a molecular graph.
+
+    Parameters
+    ----------
+    classes:
+        Subset of :data:`STEREO_CLASSES` to include. ``None`` means all.
+    """
+    if rs_style not in {"label", "atom"}:
+        raise ValueError("rs_style must be 'label' or 'atom'")
+    if classes is not None:
+        unknown = classes - STEREO_CLASSES
+        if unknown:
+            raise ValueError(
+                f"Unknown stereo classes: {', '.join(sorted(unknown))}. Valid: {', '.join(sorted(STEREO_CLASSES))}"
+            )
+    keys = {_CLASS_KEY[c] for c in classes} if classes is not None else None
+    summary = annotate_stereo(graph)
+    annotations: list[Annotation] = []
+    if keys is None or "point" in keys:
+        for entry in summary["point"]:
+            if entry["label"] in {"R", "S"}:
+                annotations.append(AtomValueLabel(entry["atom"], entry["label"], on_atom=(rs_style == "atom")))
+    if keys is None or "ez" in keys:
+        for entry in summary["ez"]:
+            i, j = entry["bond"]
+            annotations.append(BondLabel(i, j, entry["label"]))
+    for key in ("axial", "helical"):
+        if keys is None or key in keys:
+            for entry in summary[key]:
+                i, j = entry["atoms"]
+                annotations.append(BondLabel(i, j, entry["label"]))
+    if keys is None or "planar" in keys:
+        for entry in summary["planar"]:
+            annotations.append(CentroidLabel(tuple(entry["ring"]), entry["label"]))
+    return annotations
+
+
+def bind_annotations(
+    cfg: RenderConfig,
+    graph: nx.Graph,
+    *,
+    labels: Sequence[str | Sequence[str]] | None = None,
+    label_file: str | None = None,
+    stereo: bool | Sequence[str] = False,
+    stereo_style: str = "atom",
+) -> None:
+    """Bind raw requests once to an owned reference graph and config.
+
+    String specs keep the API's whitespace grammar; token sequences retain
+    literal custom text from a command line. Existing concrete annotations
+    remain when no raw annotation request replaces them.
+    """
+    if labels or label_file:
+        cfg.annotations = parse_annotations(
+            [spec.split() if isinstance(spec, str) else list(spec) for spec in labels] if labels else None,
+            label_file,
+            graph,
+        )
+    if stereo:
+        classes = None if stereo is True else set(stereo)
+        cfg.annotations = [
+            *cfg.annotations,
+            *build_stereo_annotations(graph, rs_style=stereo_style, classes=classes),
+        ]
+
+
+def remap_annotations(annotations: Sequence[Annotation], node_map: Mapping[int, int]) -> list[Annotation]:
+    """Relabel kept annotation anchors; discard any with a removed anchor."""
+    result: list[Annotation] = []
+    for annotation in annotations:
+        if isinstance(annotation, AtomValueLabel):
+            if annotation.index in node_map:
+                result.append(replace(annotation, index=node_map[annotation.index]))
+        elif isinstance(annotation, BondLabel):
+            if annotation.i in node_map and annotation.j in node_map:
+                result.append(replace(annotation, i=node_map[annotation.i], j=node_map[annotation.j]))
+        elif isinstance(annotation, AngleLabel):
+            if annotation.i in node_map and annotation.j in node_map and annotation.k in node_map:
+                result.append(
+                    replace(annotation, i=node_map[annotation.i], j=node_map[annotation.j], k=node_map[annotation.k])
+                )
+        elif isinstance(annotation, DihedralLabel):
+            if all(node in node_map for node in (annotation.i, annotation.j, annotation.k, annotation.m)):
+                result.append(
+                    replace(
+                        annotation,
+                        i=node_map[annotation.i],
+                        j=node_map[annotation.j],
+                        k=node_map[annotation.k],
+                        m=node_map[annotation.m],
+                    )
+                )
+        elif isinstance(annotation, CentroidLabel) and all(node in node_map for node in annotation.atoms):
+            result.append(replace(annotation, atoms=tuple(node_map[node] for node in annotation.atoms)))
+    return result
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
 
-def _original_index_map(graph) -> dict[int, int] | None:
-    if not any(_ORIGINAL_INDEX_ATTR in data for _, data in graph.nodes(data=True)):
-        return None
-    return {int(data.get(_ORIGINAL_INDEX_ATTR, nid)): nid for nid, data in graph.nodes(data=True)}
-
-
-def _check_atom(idx_1based: int, graph) -> int:
+def _check_atom(idx_1based: int, graph, mapping: Mapping[int, int] | None) -> int:
     """Resolve a 1-indexed user atom index to the current graph node ID."""
-    mapping = _original_index_map(graph)
     if mapping is not None:
         original = idx_1based - 1
         if original not in mapping:
@@ -141,7 +250,7 @@ def prepare_bond_cmap_graph(graph, values: dict[tuple[int, int], float] | None):
     return graph
 
 
-def _parse_spec(tokens: list[str], graph) -> list[Annotation]:
+def _parse_spec(tokens: list[str], graph, mapping: Mapping[int, int] | None) -> list[Annotation]:
     """Parse one annotation spec (one -l invocation or one file line).
 
     All indices in ``tokens`` are 1-indexed. Returns a list of Annotation objects
@@ -161,7 +270,7 @@ def _parse_spec(tokens: list[str], graph) -> list[Annotation]:
     except ValueError as err:
         raise ValueError(f"Expected integer atom indices before command/label, got: {' '.join(tokens[:-1])!r}") from err
 
-    atoms = [_check_atom(raw_i, graph) for raw_i in raw_indices]
+    atoms = [_check_atom(raw_i, graph, mapping) for raw_i in raw_indices]
 
     if n == 2:
         i0 = atoms[0]
@@ -273,10 +382,11 @@ def parse_annotations(
                     continue
                 all_specs.append(tokens)
 
+    mapping = original_index_map(graph)
     result: list[Annotation] = []
     for tokens in all_specs:
         try:
-            result.extend(_parse_spec(tokens, graph))
+            result.extend(_parse_spec(tokens, graph, mapping))
         except ValueError as e:
             raise ValueError(f"annotation '{' '.join(tokens)}': {e}") from e
 
@@ -298,6 +408,7 @@ def load_cmap(file_path: str, graph) -> dict[int, float]:
     if not path.exists():
         raise FileNotFoundError(f"Colormap file not found: {file_path}")
 
+    mapping = original_index_map(graph)
     result: dict[int, float] = {}
 
     with path.open() as f:
@@ -324,7 +435,7 @@ def load_cmap(file_path: str, graph) -> dict[int, float]:
                 raise ValueError(f"cmap line {lineno}: cannot parse value {tokens[1]!r} as float") from None
 
             try:
-                idx = _check_atom(raw_idx, graph)
+                idx = _check_atom(raw_idx, graph, mapping)
             except ValueError as exc:
                 raise ValueError(f"cmap line {lineno}: atom index {raw_idx} not found in molecule") from exc
 
@@ -349,6 +460,7 @@ def read_bond_cmap(file_path: str, graph) -> dict[tuple[int, int], float]:
     if not path.exists():
         raise FileNotFoundError(f"Bond colormap file not found: {file_path}")
 
+    mapping = original_index_map(graph)
     result: dict[tuple[int, int], float] = {}
 
     with path.open() as f:
@@ -382,7 +494,7 @@ def read_bond_cmap(file_path: str, graph) -> dict[tuple[int, int], float]:
                 raise ValueError(f"bond cmap line {lineno}: atom indices must differ (got {raw_i} {raw_j})")
 
             try:
-                i, j = _check_atom(raw_i, graph), _check_atom(raw_j, graph)
+                i, j = _check_atom(raw_i, graph, mapping), _check_atom(raw_j, graph, mapping)
             except ValueError as exc:
                 raise ValueError(f"bond cmap line {lineno}: {exc}") from exc
 
@@ -410,12 +522,23 @@ def load_bond_cmap(file_path: str, graph) -> dict[tuple[int, int], float]:
 # ---------------------------------------------------------------------------
 
 
+def remap_vector_hosts(vectors: Sequence[VectorArrow], node_map: Mapping[int, int]) -> list[VectorArrow]:
+    """Map optional atom hints without moving fixed arrow points or directions."""
+    return [
+        replace(arrow, host_atom=node_map.get(arrow.host_atom) if arrow.host_atom is not None else None)
+        for arrow in vectors
+    ]
+
+
 def load_vectors(
     path: str | Path | dict | list,
     graph,
     default_color: str = "firebrick",
-) -> list:
-    """Load vector arrows from a JSON file and resolve their origins.
+) -> list[VectorArrow]:
+    """Own typed arrows or load JSON arrows and resolve their snapshot origins.
+
+    Typed arrow lists retain literal geometry and colors in owned copies.
+    JSON arrays may be supplied directly, in a dictionary or in a file.
 
     Each entry in the JSON array may have:
 
@@ -475,6 +598,8 @@ def load_vectors(
 
     _log = logging.getLogger(__name__)
 
+    if isinstance(path, list) and all(isinstance(arrow, VectorArrow) for arrow in path):
+        return deepcopy(path)
     if isinstance(path, (dict, list)):
         raw = path
     else:
@@ -497,6 +622,7 @@ def load_vectors(
         msg = f"Vector file {path!r}: expected a JSON array or an object with a 'vectors' key at the top level"
         raise ValueError(msg)
 
+    mapping = original_index_map(graph)
     node_ids = list(graph.nodes())
     real_ids = [i for i in node_ids if graph.nodes[i].get("symbol", graph.nodes[i].get("element", "")) != "*"]
     if not real_ids:
@@ -532,7 +658,7 @@ def load_vectors(
             origin = centroid.copy()
         elif isinstance(origin_raw, int):
             try:
-                atom_idx = _check_atom(origin_raw, graph)
+                atom_idx = _check_atom(origin_raw, graph, mapping)
             except ValueError as exc:
                 msg = (
                     f"Vector file {path!r}: entry {idx} 'origin' atom index {origin_raw} "

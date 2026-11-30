@@ -238,6 +238,3 @@ def test_viewer_wrapping_rebases_source_without_losing_known_view(tmp_path, monk
         assert mol.ensemble._sources[ref].data.atoms == list(frame.atoms)
         assert mol.ensemble._sources[other] is before.ensemble._sources[other]
         assert mol.ensemble._nci_types == before.ensemble._nci_types
-        np.testing.assert_allclose(
-            mol.ensemble._poses[other].rotation, rotation @ before.ensemble._poses[other].rotation
-        )

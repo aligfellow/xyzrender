@@ -73,9 +73,14 @@ def test_interlock_skip_when_clip_tiny():
 
 
 def test_render_vdw_preset_emits_polygons():
-    """Space-filling benzene → all six carbons render as polygons."""
-    svg = str(render(load("examples/structures/benzene.xyz"), config="vdw"))
-    assert svg.count("<polygon") >= 6
+    """Space-filling polygons request their own fills without unused circle materials."""
+    from xml.etree import ElementTree as ET
+
+    root = ET.fromstring(str(render(load("examples/structures/benzene.xyz"), config="vdw")))
+    assert len(root.findall("{*}polygon")) >= 6
+    fills = {element.attrib["fill"][5:-1] for element in root.iter() if element.get("fill", "").startswith("url(#")}
+    gradients = {element.attrib["id"] for element in root.findall(".//{*}radialGradient")}
+    assert fills == gradients
 
 
 @pytest.mark.parametrize("overlay", [False, True])
@@ -139,11 +144,33 @@ def test_cartoon_thin_convex_bands_remain_nested():
             previous = inner
 
 
-def test_render_overlay_with_interlock_emits_polygons():
-    """--vdw overlay with vdw_interlocking=True draws interlocked spheres."""
-    cfg = build_render_config({"vdw_indices": [], "vdw_opacity": 1.0, "vdw_interlocking": True}, {})
-    svg = str(render(load("examples/structures/benzene.xyz"), config=cfg))
-    assert "<polygon" in svg
+@pytest.mark.parametrize(("xs", "polygon_count"), [((-5, 0, 5), 0), ((-1, 0, 6), 2), ((-1, 0, 1), 3)])
+def test_render_overlay_with_interlock_emits_polygons(xs, polygon_count):
+    """Mapped VdW colours survive both shape paths without unused definitions."""
+    from xml.etree import ElementTree as ET
+
+    import networkx as nx
+
+    from xyzrender.types import Molecule
+
+    graph = nx.Graph()
+    for node, x in enumerate(xs):
+        graph.add_node(node, symbol="C", position=(x, 0.0, 0.0))
+    cfg = build_render_config(
+        {"vdw_indices": [], "vdw_opacity": 1.0, "vdw_interlocking": True, "fog": False, "gradient": False}, {}
+    )
+    root = ET.fromstring(str(render(Molecule(graph), config=cfg, cmap={1: 0, 2: 0.5, 3: 1}, orient=False)))
+    overlay = root.find("{*}g[@opacity='1.0']")
+    assert overlay is not None
+    shapes = [element for element in overlay if element.tag.rsplit("}", 1)[-1] in {"circle", "polygon"}]
+    assert len(shapes) == 3
+    assert sum(element.tag.endswith("}polygon") for element in shapes) == polygon_count
+    fills = [element.attrib["fill"][5:-1] for element in shapes]
+    gradients = {element.attrib["id"]: element for element in root.findall(".//{*}radialGradient")}
+    assert set(fills) == gradients.keys()
+    primary_colours = {element.attrib["fill"] for element in root.findall("{*}circle")}
+    assert len(primary_colours) == 3
+    assert {gradients[gid][0].attrib["stop-color"] for gid in fills} == primary_colours
 
 
 def test_render_default_emits_no_polygons():

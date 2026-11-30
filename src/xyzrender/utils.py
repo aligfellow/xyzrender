@@ -37,6 +37,22 @@ def parse_atom_indices(spec: str | list[int], *, one_indexed: bool = False) -> l
     return indices
 
 
+def project_point(point, scale, cx, cy, cw, ch):
+    """3D position → 2D pixel coordinates (y-flipped for SVG)."""
+    return cw / 2 + scale * (point[0] - cx), ch / 2 - scale * (point[1] - cy)
+
+
+def ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h):
+    """Which perpendicular side (+1/-1) of the bond faces the aromatic ring center."""
+    for ring in aromatic_rings:
+        if ai in ring and aj in ring:
+            centroid = pos[list(ring)].mean(axis=0)
+            rcx, rcy = project_point(centroid, scale, cx, cy, canvas_w, canvas_h)
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+            return 1 if px * (rcx - mx) + py * (rcy - my) > 0 else -1
+    return 1
+
+
 @dataclass(frozen=True, eq=False)
 class RigidTransform:
     """A known rotation and explicit source/target centers; no pose inference."""
@@ -111,12 +127,16 @@ class RigidTransform:
         positions: np.ndarray | None = None,
     ) -> None:
         """Transform owned atom coordinates and their cell through the same pose."""
+        self.apply_positions(graph, positions=positions)
+        self.apply_lattice(graph, cell)
+
+    def apply_positions(self, graph: nx.Graph, *, positions: np.ndarray | None = None) -> None:
+        """Transform owned atom positions without introducing cell metadata."""
         nodes = list(graph.nodes())
         if positions is None:
             positions = np.array([graph.nodes[n]["position"] for n in nodes])
         for node, position in zip(nodes, self.points(positions), strict=True):
             graph.nodes[node]["position"] = tuple(position.tolist())
-        self.apply_lattice(graph, cell)
 
 
 def axis_angle_matrix(axis: np.ndarray, angle_deg: float) -> np.ndarray:
@@ -197,7 +217,7 @@ def pca_transform(
     *,
     fit_mask: np.ndarray | None = None,
 ) -> RigidTransform:
-    """Fit the PCA pose without first transforming or mutating atom coordinates."""
+    """Fit the PCA pose; priority pairs address full input rows, even with a fit mask."""
     fit = pos[fit_mask] if fit_mask is not None else pos
     centroid = fit.mean(axis=0)
     c_fit = fit - centroid
@@ -205,7 +225,7 @@ def pca_transform(
     if len(c_fit) < 3 or np.allclose(c_fit, 0, atol=1e-12):
         return RigidTransform(_pca_axes(c_fit), centroid, np.zeros(3))
     if priority_pairs:
-        extra = np.array([c_fit[i] for pair in priority_pairs for i in pair]) * priority_weight
+        extra = np.array([pos[i] - centroid for pair in priority_pairs for i in pair]) * priority_weight
         c_weighted = np.vstack([c_fit, extra])
     else:
         c_weighted = c_fit

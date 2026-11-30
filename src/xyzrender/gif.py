@@ -4,19 +4,41 @@ from __future__ import annotations
 
 import copy
 import logging
+import pickle
 import sys
-from dataclasses import dataclass
+from dataclasses import replace
 from functools import partial
 from html import escape
 from io import BytesIO
 from itertools import product
-from typing import TYPE_CHECKING
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
+from xyzrender.align import (
+    ROTATION_VIEW,
+    apply_companion_pose,
+    canonical_frame_config,
+    prepare_view,
+    resolve_frame_rotation,
+)
+from xyzrender.annotations import bind_annotations, remap_annotations, remap_vector_hosts
+from xyzrender.cmap import validate_cmap_selection
+from xyzrender.config import bind_appearance, capture_hydrogen_visibility
 from xyzrender.export import svg_to_png_bytes
-from xyzrender.renderer import render_svg
-from xyzrender.utils import RigidTransform, kabsch_rotation, pca_matrix
+from xyzrender.renderer import (
+    DrawingScene,
+    _paint_svg,
+    animation_viewport,
+    apply_frame_pose,
+    drawing_scene,
+    scene_bounds,
+)
+from xyzrender.surfaces import BoundSurface, bind_surface, recompute_surface, surface_rotation_bounds
+from xyzrender.types import BOND_APPEARANCE, BondAppearance, Molecule, PreparedScene
+from xyzrender.utils import RigidTransform
 from xyzrender.utils import axis_angle_matrix as _axis_angle_matrix
 
 logger = logging.getLogger(__name__)
@@ -126,25 +148,14 @@ def _transform_frames(
     return transformed
 
 
-def _orient_graph(graph, vt: np.ndarray, cell_data=None, center: np.ndarray | None = None) -> None:
-    """Apply PCA rotation to graph node positions in-place.
-
-    When *cell_data* is given, the lattice and cell origin on it are also
-    rotated so the canonical (cfg-stored) lattice stays in sync with
-    ``graph.graph['lattice']`` — same invariant as :meth:`Molecule.orient`.
-    """
-    nodes = list(graph.nodes())
-    pos = np.array([graph.nodes[n]["position"] for n in nodes])
-    centroid = pos.mean(axis=0) if center is None else center
-    RigidTransform(vt, centroid, np.zeros(3)).apply(graph, cell_data, positions=pos)
-
-
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import networkx as nx
     from xyzgraph.nci import NCIAnalyzer
 
     from xyzrender.cube import CubeData
-    from xyzrender.types import CellData, DensParams, MOParams, RenderConfig
+    from xyzrender.types import CellData, DensParams, MOParams, RenderConfig, VibrationFrames
 
 
 def _copy_ts_nci_attrs(target: "nx.Graph", reference: "nx.Graph") -> None:
@@ -266,10 +277,8 @@ def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes
         output_height=header_height,
     )
     overlay = Image.open(BytesIO(overlay_data)).convert("RGBA")
-    header = Image.new("RGBA", (image.width, header_height), config.background or (0, 0, 0, 0))
-    header.alpha_composite(overlay)
-    labelled = Image.new("RGBA", (image.width, image.height + header_height))
-    labelled.paste(header, (0, 0))
+    labelled = Image.new("RGBA", (image.width, image.height + header_height), config.background or (0, 0, 0, 0))
+    labelled.alpha_composite(overlay)
     labelled.paste(image, (0, header_height))
     output = BytesIO()
     labelled.save(output, format="PNG")
@@ -295,6 +304,10 @@ def render_vibration_gif(
     reference_graph: nx.Graph | None = None,
     detect_nci: bool | str | list[str] = False,
     auto_detect_ts: bool | None = None,
+    labels: Sequence[str | Sequence[str]] | None = None,
+    label_file: str | None = None,
+    stereo: bool | list[str] = False,
+    stereo_style: str = "atom",
 ) -> None:
     """Render a normal or transition-state vibrational mode as an animated GIF.
 
@@ -314,57 +327,93 @@ def render_vibration_gif(
     between ±``bounce_degrees`` over the full frame range instead of a
     linear 360° sweep.
     """
-    is_normal_mode = gif_vib is not None
-    mode = gif_vib if gif_vib is not None else 0
-    if detect_nci:
-        from xyzrender.nci_filter import resolve_nci_types
+    from xyzrender.readers import load_vibration_source
 
-        resolve_nci_types(detect_nci)
-
-    vib_kwargs = {}
-    if vib_frames is not None:
-        vib_kwargs["n_frames"] = vib_frames
+    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
     if auto_detect_ts is None:
         auto_detect_ts = not config.ts_bonds
+    mol = load_vibration_source(
+        path,
+        charge=charge,
+        multiplicity=multiplicity,
+        mode=gif_vib if gif_vib is not None else 0,
+        ts_frame=ts_frame,
+        n_frames=vib_frames,
+        analyse=auto_detect_ts,
+    )
+    _render_vibration_gif(
+        mol,
+        config,
+        output,
+        gif_vib=gif_vib,
+        vib_scale=vib_scale,
+        vib_label=vib_label,
+        fps=fps,
+        axis=axis,
+        n_frames=n_frames,
+        bounce_degrees=bounce_degrees,
+        reference_graph=reference_graph,
+        detect_nci=detect_nci,
+        labels=labels,
+        label_file=label_file,
+        stereo=stereo,
+        stereo_style=stereo_style,
+    )
 
-    if not auto_detect_ts:
-        try:
-            from graphrc import load_trajectory
-        except ImportError:
-            msg = "Vibration GIF requires graphrc"
-            raise ImportError(msg) from None
 
-        trajectory = load_trajectory(path, mode=mode, save_to_disk=False, print_output=False, **vib_kwargs)
-        frames = trajectory["frames"]
-        frequencies = trajectory.get("frequencies")
+def _render_vibration_gif(
+    mol: Molecule,
+    config: RenderConfig,
+    output: str,
+    *,
+    gif_vib: int | None = None,
+    vib_scale: float = 1.0,
+    vib_label: bool = False,
+    fps: int = 10,
+    axis: str | None = None,
+    n_frames: int | None = None,
+    bounce_degrees: float | None = None,
+    reference_graph: nx.Graph | None = None,
+    detect_nci: bool | str | list[str] = False,
+    labels: Sequence[str | Sequence[str]] | None = None,
+    label_file: str | None = None,
+    stereo: bool | list[str] = False,
+    stereo_style: str = "atom",
+) -> None:
+    """Consume admitted generated sources; source and view policy are separate.
 
-        from xyzgraph import build_graph
+    The caller supplies an owned actual reference. Its chemistry is retained;
+    the immutable generated sources own animation coordinates and cells.
+    """
+    vibration = cast("VibrationFrames", mol._vibration)
+    is_normal_mode = gif_vib is not None
+    mode = vibration.mode
+    reference_source = vibration.sources[vibration.reference_idx]
+    frames = [
+        {
+            "symbols": [symbol for symbol, _ in source.data.atoms],
+            "positions": [point for _, point in source.data.atoms],
+            "_source": source,
+        }
+        for source in vibration.sources
+    ]
+    frequencies = vibration.frequencies
+    reference_pose = mol._source().pose
+    known_view = mol.oriented
+    config = canonical_frame_config(config, reference_pose)
+    mol._apply_pose(reference_pose.inverse())
+    ts_graph = mol.graph
 
-        ts_data = frames[ts_frame]
-        atoms = list(zip(ts_data["symbols"], [tuple(p) for p in ts_data["positions"]], strict=True))
-        ts_graph = build_graph(atoms, charge=charge, multiplicity=multiplicity)
-    else:
-        try:
-            from graphrc import run_vib_analysis
-        except ImportError:
-            msg = "Vibration GIF requires graphrc"
-            raise ImportError(msg) from None
+    # Contacts are typed reference data; displayed edges/centroids are rebuilt
+    # from frame coordinates, independently of fixed chemical topology.
+    admitted_ncis = ts_graph.graph.get("ncis")
+    ts_graph.remove_edges_from([(u, v) for u, v, edge in ts_graph.edges(data=True) if edge.get("NCI")])
+    ts_graph.remove_nodes_from(ts_graph.graph.get("nci_centroid", ()))
+    for key in ("ncis", "nci_centroid", "nci_centroid_sites"):
+        ts_graph.graph.pop(key, None)
 
-        results = run_vib_analysis(
-            input_file=path,
-            mode=mode,
-            ts_frame=ts_frame,
-            enable_graph=True,
-            charge=charge,
-            multiplicity=multiplicity,
-            print_output=False,
-            **vib_kwargs,
-        )
-        ts_graph = results["graph"]["ts_graph"]
-        trajectory = results["trajectory"]
-        frames = trajectory["frames"]
-        frequencies = trajectory.get("frequencies")
-
+    bind_annotations(config, ts_graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style)
+    capture_hydrogen_visibility(ts_graph, config)
     fixed_frame_center = np.asarray(frames[0]["positions"], dtype=float).mean(axis=0) if is_normal_mode else None
 
     normalization_scale = _normal_mode_normalization_scale(frames) if is_normal_mode else 1.0
@@ -395,35 +444,38 @@ def render_vibration_gif(
             raise ValueError(msg)
         frame_label = _format_vibrational_frequency(selected_frequency)
 
-    if not auto_detect_ts:
-        _validate_manual_ts_bonds(ts_graph, config.ts_bonds)
+    _validate_manual_ts_bonds(ts_graph, config.ts_bonds)
 
-    # NCI: detect once on TS geometry, apply to all frames
+    from xyzrender.nci_filter import resolve_nci_types
+
+    if not detect_nci and (reference_source.nci_types is None or reference_source.nci_types):
+        detect_nci = True if reference_source.nci_types is None else sorted(reference_source.nci_types)
+    selected_nci_types = resolve_nci_types(detect_nci)
     fixed_ncis = None
-    if detect_nci:
+    if admitted_ncis is not None and selected_nci_types == reference_source.nci_types:
+        fixed_ncis = admitted_ncis
+    elif detect_nci:
         from xyzgraph import detect_ncis
 
-        from xyzrender.nci_filter import filter_ncis
+        ncis = detect_ncis(ts_graph)
+        fixed_ncis = ncis if selected_nci_types is None else [nci for nci in ncis if nci.type in selected_nci_types]
 
-        fixed_ncis = filter_ncis(detect_ncis(ts_graph), detect_nci)
-
-    # Choose one orientation before the frame workers run. An explicit
-    # reference takes precedence over PCA. Normal modes use the equilibrium
-    # center for every transform so centering cannot alter displacements.
-    orientation = None
-    if reference_graph is not None:
-        orientation = _compute_rotation(ts_graph, reference_graph)
-    elif config.auto_orient:
-        orientation = pca_matrix(np.array(frames[0]["positions"]))
-
+    # Reference atoms stay unscaled; normal/TS centering remains explicit.
+    orientation = resolve_frame_rotation(
+        [(data["symbol"], tuple(data["position"])) for _, data in ts_graph.nodes(data=True) if data["symbol"] != "*"],
+        np.array(frames[0]["positions"]),
+        reference_graph=reference_graph,
+        known_rotation=reference_pose.rotation if known_view else None,
+        auto_orient=config.auto_orient,
+    )
     if orientation is not None:
-        if is_normal_mode or reference_graph is None:
-            frames = _transform_frames(frames, orientation, recenter=True, center=fixed_frame_center)
-            _orient_graph(ts_graph, orientation, center=fixed_frame_center)
-        else:
-            frames = _transform_frames(frames, orientation, recenter=False)
-        config = copy.copy(config)
-        config.auto_orient = False
+        frames = _transform_frames(
+            frames,
+            orientation,
+            recenter=is_normal_mode or (reference_graph is None and not known_view),
+            center=fixed_frame_center,
+        )
+    config.auto_orient = False
 
     rotation_center = np.asarray(frames[0]["positions"], dtype=float).mean(axis=0) if is_normal_mode else None
 
@@ -431,11 +483,11 @@ def render_vibration_gif(
         if n_frames is not None:
             logger.warning("n_frames is ignored without axis")
         # Fixed viewport across all frames so every PNG has identical dimensions
-        config = _fixed_viewport(frames, config, reference_frame=frames[0] if is_normal_mode else None)
+        center = _frame_center(frames, config, reference_frame=frames[0] if is_normal_mode else None)
 
         # graphRC's frames are already a full oscillation cycle — just loop
         logger.info("Rendering vibration GIF (%d frames)", len(frames))
-        pngs = _render_frames(ts_graph, frames, config, fixed_ncis=fixed_ncis, frame_label=frame_label)
+        pngs = _render_frames(ts_graph, frames, config, center=center, fixed_ncis=fixed_ncis, frame_label=frame_label)
         _stitch_gif(pngs, output, fps)
         logger.info("Wrote %s", output)
         return
@@ -452,7 +504,7 @@ def render_vibration_gif(
     axis_vec, axis_sign = _rotation_axis(axis)
 
     # Fixed viewport across all frames so every PNG has identical dimensions
-    rot_cfg = _fixed_viewport(
+    center = _frame_center(
         frames,
         config,
         rotation_axis=axis_vec,
@@ -474,7 +526,8 @@ def render_vibration_gif(
     pngs = _render_frames(
         ts_graph,
         all_frames,
-        rot_cfg,
+        config,
+        center=center,
         fixed_ncis=fixed_ncis,
         rotation_axis=axis_vec,
         rotation_center=rotation_center,
@@ -524,10 +577,9 @@ def render_rotation_gif(
     If *dens_params* and *dens_cube* are provided, density contours are
     recomputed for each frame to match the rotation.
     """
-    nodes = list(graph.nodes())
-
-    # API callers resolve against retained source identity. Legacy graph-only
-    # callers register each distinct volume once, before any display motion.
+    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
+    # Graph-only callers register external volumes at this input edge. API
+    # consumers call the prepared implementation with retained source poses.
     mo_pose = _surface_pose if _surface_pose is not None else _initial_surface_pose(mo_cube, graph)
     dens_pose = (
         _surface_pose
@@ -536,141 +588,71 @@ def render_rotation_gif(
         if dens_cube is mo_cube
         else _initial_surface_pose(dens_cube, graph)
     )
-
-    # PCA: apply once to initial positions so GIF matches static SVG orientation
-    if config.auto_orient:
-        _pca_pos = np.array([graph.nodes[n]["position"] for n in nodes])
-        _pca_centroid = _pca_pos.mean(axis=0)
-        _pca_vt = pca_matrix(_pca_pos)
-        pca_pose = RigidTransform(_pca_vt, _pca_centroid, np.zeros(3))
-        pca_pose.apply(graph, config.cell_data, positions=_pca_pos)
-        mo_pose = mo_pose.then(pca_pose) if mo_pose is not None else None
-        dens_pose = dens_pose.then(pca_pose) if dens_pose is not None else None
-        if config.vectors:
-            config = _transform_vectors_in_cfg(
-                config,
-                RigidTransform(_pca_vt, _pca_centroid, np.zeros(3)),
-                np.array([va.origin for va in config.vectors]),
-                np.array([va.vector for va in config.vectors]),
-            )
-        # Match the static MO tilt, applying it to attached geometry too.
-        if mo_params is not None:
-            rx = _axis_angle_matrix(np.array([1.0, 0.0, 0.0]), -30.0)
-            tilt = RigidTransform(rx, np.zeros(3), np.zeros(3))
-            tilt.apply(graph, config.cell_data)
-            mo_pose = mo_pose.then(tilt) if mo_pose is not None else None
-            dens_pose = dens_pose.then(tilt) if dens_pose is not None else None
-            if config.vectors:
-                config = _transform_vectors_in_cfg(
-                    config,
-                    tilt,
-                    np.array([va.origin for va in config.vectors]),
-                    np.array([va.vector for va in config.vectors]),
-                )
-
-    # Set up the cell origin (0,0,0) so it rotates it around
-    # the molecular centre of mass, not around the origin.
-    # _orient_graph already does this for the PCA path; this covers --no-orient.
-    if "lattice" in graph.graph and "lattice_origin" not in graph.graph:
-        graph.graph["lattice_origin"] = np.zeros(3)
-
-    original_pos_array = np.array([graph.nodes[n]["position"] for n in nodes], dtype=float)
-    original_lattice = np.array(graph.graph["lattice"], dtype=float) if "lattice" in graph.graph else None
-    original_lattice_origin = (
-        np.array(graph.graph["lattice_origin"], dtype=float) if "lattice_origin" in graph.graph else None
+    owned = copy.copy(config)
+    model = Molecule(graph=graph, cell_data=config.cell_data)
+    view = prepare_view(model, owned, ROTATION_VIEW, tilt_degrees=-30.0 if mo_params is not None else None)
+    model.graph = copy.deepcopy(model.graph)
+    capture_hydrogen_visibility(model.graph, owned)
+    legend = bind_appearance(model.graph, owned)
+    if view is not None:
+        mo_pose = mo_pose.then(view) if mo_pose is not None else None
+        dens_pose = dens_pose.then(view) if dens_pose is not None else None
+    surfaces = tuple(
+        bind_surface(model, cube, owned, params, pose=pose)
+        for params, cube, pose in ((mo_params, mo_cube, mo_pose), (dens_params, dens_cube, dens_pose))
+        if params is not None and cube is not None
+    )
+    _render_rotation_gif(
+        PreparedScene(model, owned, legend),
+        output,
+        n_frames=n_frames,
+        fps=fps,
+        axis=axis,
+        bounce_degrees=bounce_degrees,
+        surfaces=surfaces,
     )
 
-    # Pass lattice to _rotation_axis for crystallographic hkl axis strings
-    _lattice = config.cell_data.lattice if config.cell_data is not None else None
-    axis_vec, axis_sign = _rotation_axis(axis, lattice=_lattice)
-    frame = {"positions": original_pos_array.tolist(), "symbols": [graph.nodes[n]["symbol"] for n in nodes]}
-    rot_cfg = _fixed_viewport([frame], config, rotation_axis=axis_vec)
 
-    # Bound every active surface about the actual frame pivot, including
-    # when filtering moved that pivot away from the full source centroid.
-    from xyzrender.contours import compute_grid_positions
-
-    for cube, params, surface_pose, signed in (
-        (mo_cube, mo_params, mo_pose, True),
-        (dens_cube, dens_params, dens_pose, False),
-    ):
-        if cube is None or params is None:
-            continue
-        assert surface_pose is not None
-        values = np.abs(cube.grid_data) if signed else cube.grid_data
-        source_points = compute_grid_positions(cube)[np.flatnonzero(values >= params.isovalue)]
-        if not source_points.size:
-            continue
-        source_pivot = surface_pose.inverse().points(original_pos_array.mean(axis=0))
-        radius = float(np.linalg.norm(source_points - source_pivot, axis=1).max())
-        needed = radius * 1.05  # Existing 5% padding for blur/smoothing.
-        assert rot_cfg.fixed_span is not None
-        rot_cfg.fixed_span = max(rot_cfg.fixed_span, 2 * needed)
+def _render_rotation_gif(
+    scene: PreparedScene,
+    output: str,
+    *,
+    surfaces: tuple[BoundSurface, ...] = (),
+    n_frames: int = 60,
+    fps: int = 10,
+    axis: str = "y",
+    bounce_degrees: float | None = None,
+) -> None:
+    """Prepare each rotated scene once, then fit and paint the shared viewport."""
+    graph, config = scene.model.graph, scene.config
+    positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+    pivot = positions.mean(axis=0)
+    lattice = config.cell_data.lattice if config.cell_data is not None else None
+    axis_vec, axis_sign = _rotation_axis(axis, lattice=lattice)
+    frame = {"positions": positions, "symbols": [data["symbol"] for _, data in graph.nodes(data=True)]}
+    center = _frame_center([frame], config, rotation_axis=axis_vec)
 
     if bounce_degrees is not None:
         phase = (np.arange(n_frames, dtype=float) / float(n_frames)) * 2.0 * np.pi
         angles = axis_sign * bounce_degrees * np.sin(phase)
-        logger.info(
-            "Rendering bounce GIF (%d frames, axis=%s, amplitude=%.2f°)",
-            n_frames,
-            axis,
-            bounce_degrees,
-        )
+        logger.info("Rendering bounce GIF (%d frames, axis=%s, amplitude=%.2f°)", n_frames, axis, bounce_degrees)
     else:
-        step = 360.0 / n_frames
-        angles = axis_sign * step * np.arange(n_frames, dtype=float)
+        angles = axis_sign * (360.0 / n_frames) * np.arange(n_frames, dtype=float)
         logger.info("Rendering rotation GIF (%d frames, axis=%s)", n_frames, axis)
-    # Save pre-rotation vector data so each frame applies a fresh rotation (no drift).
-    _gif_vec_origins = np.array([va.origin for va in rot_cfg.vectors]) if rot_cfg.vectors else np.full((0, 3), np.nan)
-    _gif_vec_dirs = np.array([va.vector for va in rot_cfg.vectors]) if rot_cfg.vectors else np.full((0, 3), np.nan)
-
-    # Pre-populate surface caches with cube-invariant data (lobes, grid positions,
-    # bounding radius) so workers only compose the known per-frame pose.
-    import copy as _copy
-
-    _mo_cache: dict = {}
-    _dens_cache: dict = {}
-    if mo_params is not None and mo_cube is not None:
-        from xyzrender.mo import recompute_mo
-
-        recompute_mo(graph, _copy.copy(rot_cfg), mo_params, mo_cube, rot_cfg.surface_opacity, _mo_cache, _pose=mo_pose)
-    if dens_params is not None and dens_cube is not None:
-        from xyzrender.dens import recompute_dens
-
-        recompute_dens(
-            graph, _copy.copy(rot_cfg), dens_params, dens_cube, rot_cfg.surface_opacity, _dens_cache, _pose=dens_pose
-        )
-
-    ctx = RotationFrameContext(
-        axis_vec=axis_vec,
-        angles=angles,
-        rot_cfg=rot_cfg,
-        vec_origins=_gif_vec_origins,
-        vec_dirs=_gif_vec_dirs,
-        mo_params=mo_params,
-        mo_cube=mo_cube,
-        dens_params=dens_params,
-        dens_cube=dens_cube,
-        mo_cache=_mo_cache,
-        dens_cache=_dens_cache,
-        mo_pose=mo_pose,
-        dens_pose=dens_pose,
-    )
+    # Cube-invariant work remains shared; each worker computes its contours once.
+    surface_caches = tuple({} for _ in surfaces)
+    for surface, cache in zip(surfaces, surface_caches, strict=True):
+        recompute_surface(surface, graph, copy.copy(config), cache)
+    extra_bounds = surface_rotation_bounds(surfaces, pivot, surface_caches)
     worker = partial(
         _render_rot_frame,
-        graph=graph,
-        config=config,
-        nodes=nodes,
-        original_pos_array=original_pos_array,
-        original_lattice=original_lattice,
-        original_lattice_origin=original_lattice_origin,
-        ctx=ctx,
+        scene=drawing_scene(graph, config, scene.legend),
+        rotation_axis=axis_vec,
+        surfaces=surfaces,
+        surface_caches=surface_caches,
     )
-    pngs = _parallel_render(worker, range(n_frames), n_frames)
-
-    for i, n in enumerate(nodes):
-        graph.nodes[n]["position"] = tuple(original_pos_array[i].tolist())
-
+    items = ((idx, float(angle)) for idx, angle in enumerate(angles))
+    pngs = _parallel_render(worker, items, n_frames, center=center, extra_bounds=extra_bounds)
     _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
@@ -690,6 +672,7 @@ def render_trajectory_gif(
     axis: str | None = None,
     kekule: bool = False,
     trj_bonds: bool = False,
+    _source_pose: RigidTransform | None = None,
 ) -> None:
     """Render optimization/trajectory path as an animated GIF.
 
@@ -716,6 +699,7 @@ def render_trajectory_gif(
     from xyzrender.readers import build_source
     from xyzrender.types import SourceInput
 
+    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
     if not 0 <= reference_frame < len(frames):
         msg = f"Trajectory reference frame {reference_frame} is out of range for {len(frames)} frames"
         raise ValueError(msg)
@@ -741,6 +725,7 @@ def render_trajectory_gif(
         graph = build_source(frame["_source"])
         if annotations is not None:
             _copy_ts_nci_attrs(graph, annotations)
+        capture_hydrogen_visibility(graph, config)
         if trj_bonds:
             frame["graph"] = graph
     assert graph is not None  # reference-frame admission guarantees a physical source
@@ -763,31 +748,22 @@ def render_trajectory_gif(
 
         nci_analyzer = NCIAnalyzer(graph)
 
-    # Apply viewer rotation if reference orientation was given
-    if reference_graph is not None:
-        logger.debug("Applying Kabsch rotation from viewer orientation")
-        source = frames[reference_frame]
-        real_nodes = [d for _, d in reference_graph.nodes(data=True) if d["symbol"] != "*"]
-        if len(real_nodes) != len(source["symbols"]):
-            msg = (
-                "Trajectory reference orientation requires the reference graph and source frame "
-                "to have the same atom count"
-            )
-            raise ValueError(msg)
-        if [d["symbol"] for d in real_nodes] != source["symbols"]:
-            raise ValueError("Trajectory reference graph and source frame must use the same atom order")
-        target_positions = np.array([d["position"] for d in real_nodes])
-        rot = kabsch_rotation(np.array(source["positions"]), target_positions)
-        frames = _transform_frames(frames, rot, recenter=False)
-        config = copy.copy(config)
-        config.auto_orient = False
+    reference_pose = _source_pose or RigidTransform(np.eye(3), np.zeros(3), np.zeros(3))
+    config = canonical_frame_config(config, reference_pose)
 
-    # PCA: compute once from first frame, apply consistently to all
-    if config.auto_orient:
-        vt = pca_matrix(np.array(frames[0]["positions"]))
-        frames = _transform_frames(frames, vt, recenter=True)
-        config = copy.copy(config)
-        config.auto_orient = False
+    # The shared resolver chooses the view; trajectory owns its center policy.
+    source = frames[reference_frame]
+    orientation = resolve_frame_rotation(
+        list(zip(source["symbols"], [tuple(point) for point in source["positions"]], strict=True)),
+        np.array(frames[0]["positions"]),
+        reference_graph=reference_graph,
+        known_rotation=reference_pose.rotation if _source_pose is not None else None,
+        auto_orient=config.auto_orient,
+    )
+    recenter = reference_graph is None and _source_pose is None
+    if orientation is not None:
+        frames = _transform_frames(frames, orientation, recenter=recenter)
+    config.auto_orient = False
 
     axis_vec = None
     axis_sign = 1.0
@@ -795,13 +771,14 @@ def render_trajectory_gif(
         axis_vec, axis_sign = _rotation_axis(axis)
 
     # Fixed viewport across all frames so every PNG has identical dimensions
-    config = _fixed_viewport(frames, config, rotation_axis=axis_vec)
+    center = _frame_center(frames, config, rotation_axis=axis_vec)
 
     logger.info("Rendering trajectory GIF (%d frames%s)", len(frames), f", axis={axis}" if axis else "")
     pngs = _render_frames(
         graph,
         frames,
         config,
+        center=center,
         nci_analyzer=nci_analyzer,
         detect_nci_per_frame=bool(detect_nci and trj_bonds),
         nci_types=detect_nci,
@@ -834,18 +811,54 @@ def render_diffuse_gif(
     *rotation_degrees* controls how far the molecule rotates during the
     animation (default 180°). Only used when *rotation_axis* is set.
     """
-    import copy
+    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
+    owned = copy.copy(config)
+    model = Molecule(graph=graph, cell_data=config.cell_data)
+    prepare_view(model, owned, ROTATION_VIEW)
+    model.graph = copy.deepcopy(model.graph)
+    owned.vectors = remap_vector_hosts(owned.vectors, {node: node for node in model.graph})
+    capture_hydrogen_visibility(model.graph, owned)
+    legend = bind_appearance(model.graph, owned)
+    _render_diffuse_gif(
+        PreparedScene(model, owned, legend),
+        output,
+        n_frames=n_frames,
+        noise=noise,
+        bonds=bonds,
+        reverse=reverse,
+        fps=fps,
+        rotation_axis=rotation_axis,
+        rotation_degrees=rotation_degrees,
+        anchor=anchor,
+    )
 
-    if config.auto_orient:
-        vt = pca_matrix(np.array([graph.nodes[n]["position"] for n in graph.nodes()]))
-        _orient_graph(graph, vt, config.cell_data)
-        config = copy.copy(config)
-        config.auto_orient = False
+
+def _render_diffuse_gif(
+    scene: PreparedScene,
+    output: str,
+    *,
+    n_frames: int = 60,
+    noise: float = 0.3,
+    bonds: str = "fade",
+    reverse: bool = True,
+    fps: int = 10,
+    rotation_axis: str | None = None,
+    rotation_degrees: float = 360.0,
+    anchor: set[int] | None = None,
+) -> None:
+    """Animate fixed prepared appearance, preserving source bond fading."""
+    import networkx as nx
 
     from xyzrender.diffuse import diffuse_frames
 
-    frames = diffuse_frames(
+    drawing = drawing_scene(scene.model.graph, scene.config, scene.legend)
+    graph, config = drawing.graph, drawing.config
+    fade_graph = nx.subgraph_view(
         graph,
+        filter_edge=lambda first, second: not graph.edges[first, second][BOND_APPEARANCE].display_only,
+    )
+    frames = diffuse_frames(
+        fade_graph,
         n_frames=n_frames,
         noise=noise,
         bonds=bonds,
@@ -858,12 +871,20 @@ def render_diffuse_gif(
     if rotation_axis:
         axis_vec, axis_sign = _rotation_axis(rotation_axis)
 
-    config = _fixed_viewport(frames, config, rotation_axis=axis_vec)
+    center = _frame_center(frames, config, rotation_axis=axis_vec)
 
     logger.info("Rendering diffuse GIF (%d frames%s)", len(frames), f", axis={rotation_axis}" if rotation_axis else "")
-    pngs = _render_frames(
-        graph, frames, config, rotation_axis=axis_vec, rotation_sign=axis_sign, rotation_degrees=rotation_degrees
+    angles = rotation_degrees / len(frames) * np.arange(len(frames)) if axis_vec is not None else None
+    worker = partial(
+        _render_diffuse_frame,
+        scene=drawing,
+        base_bonds={(first, second): edge[BOND_APPEARANCE] for first, second, edge in graph.edges(data=True)},
+        rotation_axis=axis_vec,
     )
+    items = (
+        (idx, frame, None if angles is None else axis_sign * float(angles[idx])) for idx, frame in enumerate(frames)
+    )
+    pngs = _parallel_render(worker, items, len(frames), center=center)
     _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
@@ -877,258 +898,214 @@ def _frame_cell(frame: dict, config: RenderConfig) -> CellData | None:
     return cell
 
 
-def _fixed_viewport(
+def _frame_config(graph: nx.Graph, frame: dict, config: RenderConfig) -> RenderConfig:
+    """Own one frame's cell and fixed companions in its recorded initial view."""
+    result = copy.copy(config)
+    cell = _frame_cell(frame, config)
+    if cell is not None:
+        graph.graph.update(lattice=cell.lattice, lattice_origin=cell.cell_origin)
+    else:
+        graph.graph.pop("lattice", None)
+        graph.graph.pop("lattice_origin", None)
+    result.cell_data = cell
+    if result.vectors:
+        result.vectors = remap_vector_hosts(result.vectors, {node: node for node in graph})
+    if (pose := frame.get("_pose")) is not None:
+        apply_companion_pose(result, pose)
+    return result
+
+
+def _frame_center(
     frames: list[dict],
     config: RenderConfig,
     rotation_axis: np.ndarray | None = None,
     reference_frame: dict | None = None,
-) -> RenderConfig:
-    """Create a config with fixed viewport so every frame has identical canvas size.
+) -> tuple[float, float]:
+    """Retain mode centering independently of the prepared scene footprint.
 
-    When *rotation_axis* is given, bound atoms and visible cell corners in
-    screen X and Y for any axis direction. A reference frame supplies the
-    shared pivot; otherwise each frame uses its own atom centroid, matching
-    the frame worker. Without rotation, use the tighter XY bounding box.
-
+    Rotation uses the mean physical/reference positions. Unrotated frames use
+    their physical/cell box midpoint, unless a normal-mode reference owns it.
     """
-    from xyzgraph import DATA
-
-    all_symbols = {s for f in frames for s in f["symbols"]}
-    max_vdw = max(DATA.vdw.get(s, 1.5) for s in all_symbols)
-    if config.vdw_indices is not None:
-        atom_pad = max_vdw * config.vdw_scale
+    if reference_frame is None:
+        positions = [np.asarray(frame["positions"], dtype=float) for frame in frames]
+        if rotation_axis is None and config.show_cell:
+            for frame in frames:
+                if (cell := _frame_cell(frame, config)) is not None:
+                    positions.append(cell.cell_origin + np.array(list(product((0, 1), repeat=3))) @ cell.lattice)
+        points = np.vstack(positions)
     else:
-        atom_pad = max_vdw * config.atom_scale * 0.075
-
-    atom_positions = [np.asarray(frame["positions"], dtype=float) for frame in frames]
-    bounds = []
-    pivots = []
-    for frame, positions in zip(frames, atom_positions, strict=True):
-        if config.show_cell and (cell := _frame_cell(frame, config)) is not None:
-            corners = cell.cell_origin + np.array(list(product((0, 1), repeat=3))) @ cell.lattice
-            bound = np.vstack((positions, corners))
-        else:
-            bound = positions
-        bounds.append(bound)
-        pivots.append(np.broadcast_to(positions.mean(axis=0), bound.shape))
-    all_pos = np.vstack(bounds)
-    reference_pos = (
-        np.vstack(atom_positions) if reference_frame is None else np.asarray(reference_frame["positions"], dtype=float)
-    )
-
+        points = np.asarray(reference_frame["positions"], dtype=float)
     if rotation_axis is not None:
-        centroid = reference_pos.mean(axis=0)
-        axis = np.asarray(rotation_axis, dtype=float)
-        axis = axis / np.linalg.norm(axis)
-        if reference_frame is None:
-            orbit_pivots = np.vstack(pivots)
-        else:
-            orbit_pivots = np.broadcast_to(centroid, all_pos.shape)
-        rel = all_pos - orbit_pivots
-        along = rel @ axis
-        perpendicular = np.linalg.norm(rel - np.outer(along, axis), axis=1)
-        orbit_centers = orbit_pivots[:, :2] - centroid[:2] + np.outer(along, axis[:2])
-        # Projection of a circle perpendicular to the axis onto each screen
-        # coordinate has radius r * sqrt(1 - axis_component**2).
-        orbit_radii = np.outer(perpendicular, np.sqrt(np.maximum(0.0, 1.0 - axis[:2] ** 2)))
-        half_span = float((np.abs(orbit_centers) + orbit_radii).max()) + atom_pad
-        fixed_span = 2 * max(half_span, 1e-6)
-        center_xy = (float(centroid[0]), float(centroid[1]))
+        center = points.mean(axis=0)[:2]
     else:
-        xy = all_pos[:, :2]
-        reference_xy = xy if reference_frame is None else reference_pos[:, :2]
-        reference_lo = reference_xy.min(axis=0)
-        reference_hi = reference_xy.max(axis=0)
-        center_xy = (
-            float((reference_lo[0] + reference_hi[0]) / 2),
-            float((reference_lo[1] + reference_hi[1]) / 2),
-        )
-        fixed_span = float(max(2 * (np.abs(xy - np.asarray(center_xy)).max() + atom_pad), 1e-6))
-
-    cfg = copy.copy(config)
-    cfg.fixed_span = fixed_span
-    cfg.fixed_center = center_xy
-    cfg.auto_orient = False
-    # Deep-copy cell_data so GIF frame updates to lattice/cell_origin don't
-    # mutate the caller's config object.
-    if cfg.cell_data is not None:
-        cfg.cell_data = copy.deepcopy(cfg.cell_data)
-    logger.debug("Fixed viewport: span=%.2f, center=(%.2f, %.2f)", fixed_span, *center_xy)
-    return cfg
-
-
-def _transform_vectors_in_cfg(
-    cfg: "RenderConfig",
-    pose: RigidTransform,
-    src_origins: np.ndarray,
-    src_dirs: np.ndarray,
-) -> "RenderConfig":
-    """Return a shallow copy of *cfg* with vector arrows in the given pose.
-
-    Uses *src_origins* / *src_dirs* as the reference un-rotated coordinates so
-    the function can be called from a loop without accumulating floating-point
-    error across frames.
-    """
-    import copy
-
-    new_cfg = copy.copy(cfg)
-    new_origins = pose.points(src_origins)
-    new_dirs = pose.directions(src_dirs)
-    new_vecs = []
-    for va, o, d in zip(cfg.vectors, new_origins, new_dirs, strict=True):
-        nv = copy.copy(va)
-        nv.origin = o
-        nv.vector = d
-        new_vecs.append(nv)
-    new_cfg.vectors = new_vecs
-    return new_cfg
-
-
-def _compute_rotation(original_graph: nx.Graph, rotated_graph: nx.Graph) -> np.ndarray:
-    """Compute 3x3 rotation matrix from original to rotated graph positions."""
-    n = original_graph.number_of_nodes()
-    if rotated_graph.number_of_nodes() != n:
-        msg = (
-            "Trajectory reference orientation requires the reference graph and source frame to have the same atom count"
-        )
-        raise ValueError(msg)
-    original_symbols = [original_graph.nodes[i].get("symbol") for i in range(n)]
-    rotated_symbols = [rotated_graph.nodes[i].get("symbol") for i in range(n)]
-    if all(symbol is not None for symbol in original_symbols + rotated_symbols) and original_symbols != rotated_symbols:
-        raise ValueError("Trajectory reference graph and source frame must use the same atom order")
-    orig = np.array([original_graph.nodes[i]["position"] for i in range(n)])
-    rot = np.array([rotated_graph.nodes[i]["position"] for i in range(n)])
-    return kabsch_rotation(orig, rot)
-
-
-@dataclass
-class RotationFrameContext:
-    """Bundled parameters for rotation GIF frame rendering."""
-
-    axis_vec: np.ndarray
-    angles: np.ndarray
-    rot_cfg: "RenderConfig"
-    vec_origins: np.ndarray
-    vec_dirs: np.ndarray
-    mo_params: "MOParams | None"
-    mo_cube: "CubeData | None"
-    dens_params: "DensParams | None"
-    dens_cube: "CubeData | None"
-    mo_cache: dict
-    dens_cache: dict
-    mo_pose: RigidTransform | None = None
-    dens_pose: RigidTransform | None = None
+        xy = points[:, :2]
+        center = (xy.min(axis=0) + xy.max(axis=0)) / 2
+    return float(center[0]), float(center[1])
 
 
 def _render_rot_frame(
-    frame_idx: int,
-    graph: "nx.Graph",
-    config: "RenderConfig",
-    nodes: list,
-    original_pos_array: np.ndarray,
-    original_lattice: np.ndarray | None,
-    original_lattice_origin: np.ndarray | None,
-    ctx: RotationFrameContext,
-) -> tuple[int, bytes]:
-    """Render one rotation frame using the prepared source poses and known motion."""
-    import copy
-
-    if original_lattice is not None:
-        graph.graph["lattice"] = original_lattice.copy()
-    if original_lattice_origin is not None:
-        graph.graph["lattice_origin"] = original_lattice_origin.copy()
-
-    total_angle = float(ctx.angles[frame_idx])
-    rot_mat = _axis_angle_matrix(ctx.axis_vec, total_angle)
-
-    centroid = original_pos_array.mean(axis=0)
-    pose = RigidTransform(rot_mat, centroid, centroid)
-    frame_cfg = copy.copy(ctx.rot_cfg)
-    if ctx.rot_cfg.cell_data is not None:
-        frame_cfg.cell_data = copy.deepcopy(ctx.rot_cfg.cell_data)
-    pose.apply(graph, frame_cfg.cell_data, positions=original_pos_array)
-    if ctx.rot_cfg.vectors:
-        frame_cfg.vectors = _transform_vectors_in_cfg(
-            ctx.rot_cfg,
-            pose,
-            ctx.vec_origins,
-            ctx.vec_dirs,
-        ).vectors
-
-    # Rotate pore centroids with the molecule.
-    if frame_cfg.pore_centroids:
-        _pc = np.array(frame_cfg.pore_centroids)
-        _pc_rot = pose.points(_pc)
-        frame_cfg.pore_centroids = [(float(c[0]), float(c[1]), float(c[2])) for c in _pc_rot]
-
-    if ctx.mo_params is not None and ctx.mo_cube is not None:
-        from xyzrender.mo import recompute_mo
-
-        assert ctx.mo_pose is not None
-        recompute_mo(
-            graph,
-            frame_cfg,
-            ctx.mo_params,
-            ctx.mo_cube,
-            frame_cfg.surface_opacity,
-            ctx.mo_cache,
-            _pose=ctx.mo_pose.then(pose),
-        )
-
-    if ctx.dens_params is not None and ctx.dens_cube is not None:
-        from xyzrender.dens import recompute_dens
-
-        assert ctx.dens_pose is not None
-        recompute_dens(
-            graph,
-            frame_cfg,
-            ctx.dens_params,
-            ctx.dens_cube,
-            frame_cfg.surface_opacity,
-            ctx.dens_cache,
-            _pose=ctx.dens_pose.then(pose),
-        )
-
-    svg = render_svg(graph, frame_cfg, _log=False, _unique_ids=False)
-    # Fit viewBox aspect so wide SVGs (e.g. molecule + colorbar) are not cropped.
-    return frame_idx, svg_to_png_bytes(svg, size=config.canvas_size, fit_viewbox=True)
+    idx_angle: tuple[int, float],
+    *,
+    scene: DrawingScene,
+    rotation_axis: np.ndarray,
+    surfaces: tuple[BoundSurface, ...],
+    surface_caches: tuple[dict, ...],
+    spool_dir: str,
+) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
+    """Prepare one owned rotation task; parent inputs are never restored/reset."""
+    idx, angle = idx_angle
+    pivot = np.array([data["position"] for _, data in scene.graph.nodes(data=True)], dtype=float).mean(axis=0)
+    frame_cfg = copy.copy(scene.config)
+    frame_cfg.cell_data = copy.deepcopy(scene.config.cell_data)
+    scene = DrawingScene(scene.graph, frame_cfg, scene.legend)
+    return _project_frame(
+        idx,
+        scene,
+        spool_dir=spool_dir,
+        rotation_axis=rotation_axis,
+        angle=angle,
+        rotation_center=pivot,
+        surfaces=surfaces,
+        surface_caches=surface_caches,
+    )
 
 
-def _parallel_render(worker, items, total: int) -> list[bytes]:
-    """Run *worker* over *items* in parallel; return ordered PNG list.
+def _collect_jobs(pool, worker, items, total: int):
+    """Collect small indexed results, preserving process or stdin isolation."""
+    from concurrent.futures import as_completed
 
-    Workers must return ``(idx, png_bytes)`` so results can be placed in order.
-    Callers are responsible for including the ordering index in each item.
+    results: list = [None] * total
+    if pool is None:
+        for completed, item in enumerate(items, 1):
+            owned_worker, owned_item = copy.deepcopy((worker, item))
+            idx, value = owned_worker(owned_item)
+            results[idx] = value
+            _progress(completed, total)
+    else:
+        futures = [pool.submit(worker, item) for item in items]
+        for completed, future in enumerate(as_completed(futures), 1):
+            idx, value = future.result()
+            results[idx] = value
+            _progress(completed, total)
+    return results
+
+
+def _parallel_render(
+    worker,
+    items,
+    total: int,
+    *,
+    center: tuple[float, float],
+    extra_bounds: tuple[np.ndarray, np.ndarray] | None = None,
+    frame_label: str | None = None,
+) -> list[bytes]:
+    """Spool prepared scenes, fit their footprints, then paint with one pool.
+
+    Preparation returns only bounds; graph/contour payloads stay in temporary
+    files until their paint task consumes them. Both phases propagate worker
+    failures and complete before the call-owned spool directory is removed.
     """
     import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-    from pathlib import Path
+    from concurrent.futures import ProcessPoolExecutor
 
-    pngs = [b""] * total
     main_path = getattr(sys.modules["__main__"], "__file__", None)
-    if multiprocessing.get_start_method() in ("spawn", "forkserver") and main_path and not Path(main_path).is_file():
-        # Spawn cannot import <stdin>; copy inputs to retain process isolation.
-        for i, item in enumerate(items, 1):
-            frame_worker, frame_item = copy.deepcopy((worker, item))
-            idx, png_data = frame_worker(frame_item)
-            pngs[idx] = png_data
-            _progress(i, total)
-        return pngs
+    inline = (
+        multiprocessing.get_start_method() in ("spawn", "forkserver") and main_path and not Path(main_path).is_file()
+    )
+    with TemporaryDirectory(prefix="xyzrender-frames-") as spool_dir:
+        pool = None if inline else ProcessPoolExecutor(max_workers=min(total, multiprocessing.cpu_count()) or 1)
+        try:
+            bounds = _collect_jobs(pool, partial(worker, spool_dir=spool_dir), items, total)
+            span, center_xy = animation_viewport(bounds, center, extra_bounds=extra_bounds)
+            painter = partial(_paint_frame, spool_dir=spool_dir, span=span, center=center_xy, frame_label=frame_label)
+            return _collect_jobs(pool, painter, range(total), total)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
-    pool = ProcessPoolExecutor(max_workers=min(total, multiprocessing.cpu_count()) or 1)
-    try:
-        futures = [pool.submit(worker, item) for item in items]
-        for i, future in enumerate(as_completed(futures), 1):
-            idx, png_data = future.result()
-            pngs[idx] = png_data
-            _progress(i, total)
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
-    return pngs
+
+def _paint_frame(
+    idx: int,
+    *,
+    spool_dir: str,
+    span: float,
+    center: tuple[float, float],
+    frame_label: str | None,
+) -> tuple[int, bytes]:
+    """Paint the prepared scene with the fitted camera; no scientific work."""
+    with (Path(spool_dir) / f"{idx}.pickle").open("rb") as source:
+        scene = pickle.load(source)
+    scene.config.fixed_span = span
+    scene.config.fixed_center = center
+    scene.config.auto_orient = False
+    svg = _paint_svg(scene, _log=False, _unique_ids=False)
+    png = svg_to_png_bytes(svg, size=scene.config.canvas_size, fit_viewbox=True)
+    if frame_label is not None:
+        png = _add_png_label(png, frame_label, scene.config)
+    return idx, png
+
+
+def _project_frame(
+    idx: int,
+    scene: DrawingScene,
+    *,
+    spool_dir: str,
+    rotation_axis: np.ndarray | None,
+    angle: float | None,
+    rotation_center: np.ndarray,
+    surfaces: tuple[BoundSurface, ...] = (),
+    surface_caches: tuple[dict, ...] = (),
+) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
+    """Move, finish surfaces and measure one scene, then store that exact scene."""
+    pose = None
+    if rotation_axis is not None and angle is not None:
+        pose = RigidTransform(_axis_angle_matrix(rotation_axis, angle), rotation_center, rotation_center)
+        apply_frame_pose(scene, pose)
+    for surface, cache in zip(surfaces, surface_caches, strict=True):
+        moved = surface if pose is None else replace(surface, pose=surface.pose.then(pose))
+        recompute_surface(moved, scene.graph, scene.config, cache)
+    bounds = scene_bounds(scene, rotation_axis=rotation_axis, rotation_center=rotation_center)
+    with (Path(spool_dir) / f"{idx}.pickle").open("wb") as target:
+        pickle.dump(scene, target, protocol=pickle.HIGHEST_PROTOCOL)
+    return idx, bounds
+
+
+def _render_diffuse_frame(
+    idx_frame_angle: tuple[int, dict, float | None],
+    *,
+    scene: DrawingScene,
+    base_bonds: dict[tuple[int, int], BondAppearance],
+    rotation_axis: np.ndarray | None,
+    spool_dir: str,
+) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
+    """Move fixed appearance, changing only declared diffuse bond opacity."""
+    idx, frame, angle = idx_frame_angle
+    graph, config = scene.graph, scene.config
+    positions = np.asarray(frame["positions"], dtype=float)
+    for node, position in zip(graph, positions, strict=True):
+        graph.nodes[node]["position"] = tuple(position)
+    frame_config = copy.copy(config)
+    frame_config.cell_data = copy.deepcopy(config.cell_data)
+    opacities = frame["bond_opacities"]
+    for pair, bond in base_bonds.items():
+        opacity = opacities.get(pair)
+        graph.edges[pair][BOND_APPEARANCE] = (
+            bond if opacity is None else replace(bond, opacity=min(bond.opacity, opacity))
+        )
+    if "hull_opacity_factor" in frame and config.show_convex_hull:
+        frame_config.hull_opacity = config.hull_opacity * frame["hull_opacity_factor"]
+    return _project_frame(
+        idx,
+        DrawingScene(graph, frame_config, scene.legend),
+        rotation_axis=rotation_axis,
+        spool_dir=spool_dir,
+        angle=angle,
+        rotation_center=positions.mean(axis=0),
+    )
 
 
 def _render_traj_frame(
-    idx_frame: tuple[int, dict],
+    idx_frame_angle: tuple[int, dict, float | None],
     graph: "nx.Graph",
     config: "RenderConfig",
     nci_analyzer: "NCIAnalyzer | None",
@@ -1136,40 +1113,21 @@ def _render_traj_frame(
     detect_nci_per_frame: bool,
     nci_types: bool | str | list[str] | None,
     rotation_axis: np.ndarray | None,
-    rotation_sign: float,
-    angles: np.ndarray | None,
-    rf_vec_origins: np.ndarray,
-    rf_vec_dirs: np.ndarray,
-    frame_label: str | None,
+    spool_dir: str,
     rotation_center: np.ndarray | None = None,
-) -> tuple[int, bytes]:
-    """Worker: render one trajectory/vibration frame to PNG."""
+) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
+    """Prepare and store one trajectory/vibration scene with its footprint."""
     if nci_analyzer is not None or fixed_ncis is not None or detect_nci_per_frame:
         from xyzgraph.nci import build_nci_graph
 
-    idx, frame = idx_frame
+    idx, frame, angle = idx_frame_angle
     # Use per-frame graph when available (trj_bonds mode), otherwise shared graph.
     graph = frame.get("graph", graph)
     positions = frame["positions"]
     for i, (x, y, z) in enumerate(positions):
         graph.nodes[i]["position"] = (float(x), float(y), float(z))
 
-    frame_config = copy.copy(config)
-    cell = _frame_cell(frame, config)
-    if cell is not None:
-        graph.graph["lattice"] = cell.lattice
-        graph.graph["lattice_origin"] = cell.cell_origin
-    else:
-        graph.graph.pop("lattice", None)
-        graph.graph.pop("lattice_origin", None)
-    frame_config.cell_data = cell
-
-    # Apply per-frame bond opacities (from diffuse GIF: fades stretched bonds)
-    bond_opacities = frame.get("bond_opacities")
-    if bond_opacities:
-        for (i, j), op in bond_opacities.items():
-            if graph.has_edge(i, j):
-                graph[i][j]["diffuse_opacity"] = op
+    frame_config = _frame_config(graph, frame, config)
 
     if detect_nci_per_frame:
         from xyzgraph.nci import NCIAnalyzer
@@ -1192,25 +1150,19 @@ def _render_traj_frame(
     else:
         render_graph = graph
 
-    hull_factor = frame.get("hull_opacity_factor")
-    if hull_factor is not None and config.show_convex_hull:
-        frame_config.hull_opacity = config.hull_opacity * hull_factor
-    if rotation_axis is not None and angles is not None:
-        # Added NCI centroid nodes must not change the physical rotation pivot.
-        _rg_centroid = np.asarray(positions, dtype=float).mean(axis=0) if rotation_center is None else rotation_center
-        angle_deg = rotation_sign * float(angles[idx])
-        rot_mat = _axis_angle_matrix(rotation_axis, angle_deg)
-        rotation = RigidTransform(rot_mat, _rg_centroid, _rg_centroid)
-        rotation.apply(render_graph, frame_config.cell_data)
-        if config.vectors:
-            frame_config = _transform_vectors_in_cfg(frame_config, rotation, rf_vec_origins, rf_vec_dirs)
-
-    svg = render_svg(render_graph, frame_config, _log=False)
-    # Fit viewBox aspect so wide SVGs (e.g. molecule + colorbar) are not cropped.
-    png = svg_to_png_bytes(svg, size=config.canvas_size, fit_viewbox=True)
-    if frame_label is not None:
-        png = _add_png_label(png, frame_label, frame_config)
-    return idx, png
+    frame_config.annotations = remap_annotations(frame_config.annotations, {node: node for node in render_graph})
+    legend = bind_appearance(render_graph, frame_config)
+    scene = drawing_scene(render_graph, frame_config, legend)
+    # Generated NCI centroids do not change the physical frame pivot.
+    center = np.asarray(positions, dtype=float).mean(axis=0) if rotation_center is None else rotation_center
+    return _project_frame(
+        idx,
+        scene,
+        rotation_axis=rotation_axis,
+        spool_dir=spool_dir,
+        angle=angle,
+        rotation_center=center,
+    )
 
 
 def _render_frames(
@@ -1218,6 +1170,7 @@ def _render_frames(
     frames: list[dict],
     config: RenderConfig,
     *,
+    center: tuple[float, float],
     nci_analyzer: NCIAnalyzer | None = None,
     fixed_ncis: list | None = None,
     detect_nci_per_frame: bool = False,
@@ -1258,16 +1211,6 @@ def _render_frames(
     else:
         step = rotation_degrees / total
         angles = step * np.arange(total, dtype=float)
-    _rf_vec_origins = (
-        np.array([va.origin for va in config.vectors])
-        if (config.vectors and rotation_axis is not None)
-        else np.full((0, 3), np.nan)
-    )
-    _rf_vec_dirs = (
-        np.array([va.vector for va in config.vectors])
-        if (config.vectors and rotation_axis is not None)
-        else np.full((0, 3), np.nan)
-    )
     worker = partial(
         _render_traj_frame,
         graph=graph,
@@ -1278,13 +1221,11 @@ def _render_frames(
         nci_types=nci_types,
         rotation_axis=rotation_axis,
         rotation_center=rotation_center,
-        rotation_sign=rotation_sign,
-        angles=angles,
-        rf_vec_origins=_rf_vec_origins,
-        rf_vec_dirs=_rf_vec_dirs,
-        frame_label=frame_label,
     )
-    return _parallel_render(worker, enumerate(frames), total)
+    items = (
+        (idx, frame, None if angles is None else rotation_sign * float(angles[idx])) for idx, frame in enumerate(frames)
+    )
+    return _parallel_render(worker, items, total, center=center, frame_label=frame_label)
 
 
 def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
@@ -1295,11 +1236,7 @@ def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
         msg = "GIF generation requires Pillow"
         raise ImportError(msg) from None
 
-    images = []
-    for png_data in pngs:
-        img = Image.open(BytesIO(png_data)).convert("RGBA")
-        images.append(img)
-
+    images = (Image.open(BytesIO(png_data)).convert("RGBA") for png_data in pngs)
     duration = int(1000 / fps)
-    logger.debug("Stitching %d frames at %d fps (%d ms/frame)", len(images), fps, duration)
-    images[0].save(output, save_all=True, append_images=images[1:], duration=duration, loop=0, disposal=2)
+    logger.debug("Stitching %d frames at %d fps (%d ms/frame)", len(pngs), fps, duration)
+    next(images).save(output, save_all=True, append_images=images, duration=duration, loop=0, disposal=2)

@@ -2,32 +2,32 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import logging
-from typing import NamedTuple
+from dataclasses import dataclass
+from itertools import product
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import networkx as nx
 import numpy as np
-from xyzgraph import DATA
 
-from xyzrender.cmap import atom_colors as cmap_atom_colors
-from xyzrender.cmap import bond_color_hex, cmap_value_range, colorbar_extra_width, colorbar_svg, validate_cmap_selection
+from xyzrender.align import apply_companion_pose
+from xyzrender.cmap import colorbar_extra_width, colorbar_svg, validate_cmap_selection
 from xyzrender.colors import (
     _FOG_NEAR,
-    DEFAULT_CMAP_PALETTE,
     DEFAULT_ESP_PALETTE,
     WHITE,
     Color,
     blend_fog,
-    bond_color_from_atom,
     fog_alpha,
     fog_target,
     get_band_colors,
-    get_color,
     get_gradient_colors,
     resolve_color,
 )
+from xyzrender.config import bind_appearance, capture_hydrogen_visibility
 from xyzrender.dens import dens_layers_svg
 from xyzrender.hull import (
     get_convex_hull_edges_silhouette,
@@ -39,61 +39,213 @@ from xyzrender.hull import (
 )
 from xyzrender.interlock import compute_interlock_polygons
 from xyzrender.mo import mo_lobe_svg_items
-from xyzrender.types import BondStyle, RenderConfig
-from xyzrender.utils import pca_transform
+from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
+from xyzrender.types import ATOM_APPEARANCE, BOND_APPEARANCE, BondAppearance, BondStyle, RenderConfig, ScalarLegend
+from xyzrender.utils import project_point, ring_side
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from xyzrender.types import VectorArrow
+    from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
 
-_RADIUS_SCALE = 0.075  # VdW → atoms display radius
-_REF_SPAN = 6.0  # reference molecular span (Å) for proportional bond/stroke scaling
-_REF_CANVAS = 800  # reference canvas size (px) — bond/label widths are defined at this size
-_CENTROID_VDW = 0.5  # VdW radius (Å) for NCI pi-system centroid dummy nodes
 _HULL_EDGE_DARKEN = 0.4  # mild darken of hull edge stroke vs fill color
+
+
+REFERENCE_SPAN = 6.0
+REFERENCE_CANVAS = 800
+
+
+@dataclass(frozen=True)
+class DrawingScene:
+    """Finished drawing geometry, config and legend owned by a paint task."""
+
+    graph: nx.Graph
+    config: RenderConfig
+    legend: ScalarLegend | None
+
+
+def drawing_scene(graph: nx.Graph, config: RenderConfig, legend: ScalarLegend | None) -> DrawingScene:
+    """Consume finished geometry/style as an owned graph for fitting and paint.
+
+    Every node, edge and ID survives, with nodes ordered by integer ID so all
+    drawing and motion arrays share those rows. Scientific attributes have
+    already done their work: drawing needs only geometry, concrete appearance,
+    image flags and aromatic rings. Arbitrary metadata stays on the source model.
+    """
+    if set(graph) != set(range(len(graph))) or any(
+        not isinstance(node, (int, np.integer)) or isinstance(node, (bool, np.bool_)) for node in graph
+    ):
+        raise ValueError("Drawing graphs require contiguous integer atom IDs 0..n-1; select or relabel the input.")
+    source = graph
+    graph = nx.Graph(aromatic_rings=source.graph["aromatic_rings"])
+    graph.add_nodes_from(
+        (
+            node,
+            {
+                "symbol": data["symbol"],
+                "position": data["position"],
+                ATOM_APPEARANCE: data[ATOM_APPEARANCE],
+                "image": bool(data.get("image")),
+            },
+        )
+        for node, data in sorted(source.nodes(data=True))
+    )
+    graph.add_edges_from(
+        (first, second, {BOND_APPEARANCE: data[BOND_APPEARANCE]}) for first, second, data in source.edges(data=True)
+    )
+    return DrawingScene(graph, config, legend)
+
+
+def apply_frame_pose(scene: DrawingScene, pose: RigidTransform, *, positions: np.ndarray | None = None) -> None:
+    """Move owned drawing positions, cell and companions through one known pose."""
+    pose.apply_positions(scene.graph, positions=positions)
+    if scene.config.cell_data is not None:
+        pose.apply_cell(scene.config.cell_data)
+    apply_companion_pose(scene.config, pose)
+
+
+def vector_segment(arrow: VectorArrow, global_scale: float) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve the same physical tail/tip pair for fitting and painting."""
+    scale = 1.0 if arrow.is_axis else global_scale
+    direction = np.asarray(arrow.vector, dtype=float) * arrow.scale * scale
+    origin = np.asarray(arrow.origin, dtype=float)
+    tail = origin - direction / 2 if arrow.anchor == "center" else origin
+    return tail, tail + direction
+
+
+def _point_bounds(points, padding, axis, pivot) -> tuple[np.ndarray, np.ndarray]:
+    """Bound points or their complete axis orbits, with screen-space padding."""
+    if axis is None:
+        centers = points[:, :2]
+        radii = padding
+    else:
+        relative = points - pivot
+        along = relative @ axis
+        perpendicular = np.linalg.norm(relative - np.outer(along, axis), axis=1)
+        centers = pivot[:2] + np.outer(along, axis[:2])
+        radii = np.outer(perpendicular, np.sqrt(np.maximum(0.0, 1.0 - axis[:2] ** 2))) + padding
+    return (centers - radii).min(axis=0), (centers + radii).max(axis=0)
+
+
+def scene_bounds(
+    scene: DrawingScene,
+    *,
+    rotation_axis: np.ndarray | None = None,
+    rotation_center: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read the footprint of a bound scene, optionally sweeping a full orbit.
+
+    The producer supplies the physical motion pivot. Labels retain fixed XY
+    padding as their anchor moves; they do not rotate as physical rectangles.
+    Projected surface extents already use the scene's actual view.
+
+    Hidden atoms participate. The largest bound atom footprint or bond width
+    supplies conservative padding for all atoms, including full-orbit fits.
+    This is a geometry footprint, not a universal text/glow ink measurement.
+    """
+    cfg = scene.config
+    graph = scene.graph
+    positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+    atoms = [data[ATOM_APPEARANCE] for _, data in graph.nodes(data=True)]
+    ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
+    atom_pad = max(atom.radius + atom.stroke_width / (2 * ref_scale) for atom in atoms)
+    atom_pad = max(
+        atom_pad,
+        max((atom.vdw_radius + atom.vdw_stroke_width / (2 * ref_scale) for atom in atoms if atom.vdw), default=0.0),
+    )
+    for _, _, edge in graph.edges(data=True):
+        bond = edge[BOND_APPEARANCE]
+        half_width = bond.width / 2
+        if bond.style == BondStyle.DASHED:
+            half_width *= max(1.0, bond.config.ts_width)
+        elif bond.style == BondStyle.DOTTED:
+            half_width *= max(1.0, bond.config.nci_width)
+        else:
+            if 1.3 < bond.order < 1.7:
+                outer = 2 if bond.config.skeletal_style else 1
+            else:
+                outer = max(1, round(bond.order)) - 1
+            half_width += outer * abs(bond.config.bond_gap) * bond.width
+        atom_pad = max(atom_pad, (half_width + bond.outline_width) / ref_scale)
+    axis = None if rotation_axis is None else np.asarray(rotation_axis) / np.linalg.norm(rotation_axis)
+    pivot = None if rotation_center is None else np.asarray(rotation_center)
+    groups: list[tuple[np.ndarray, float | np.ndarray]] = [(positions, atom_pad)]
+    if cfg.cell_data is not None and cfg.show_cell:
+        a, b, c = cfg.cell_data.lattice
+        origin = cfg.cell_data.cell_origin
+        corners = np.array([origin + i * a + j * b + k * c for i, j, k in product((0, 1), repeat=3)])
+        groups.append((corners, 0.0))
+    for arrow in cfg.vectors:
+        tail, tip = vector_segment(arrow, cfg.vector_scale)
+        groups.append((np.array([tail, tip]), 0.0))
+        if arrow.label:
+            padding = np.array(
+                [
+                    len(arrow.label) * cfg.label_font_size * 1.2 * 0.35 / ref_scale,
+                    cfg.label_font_size * 1.2 / ref_scale,
+                ]
+            )
+            groups.append((tip[None, :], padding))
+    bounds = [_point_bounds(points, padding, axis, pivot) for points, padding in groups]
+
+    # Static surface precedence is retained; frame contours are prepared once
+    # before fitting, independently of the molecular full-orbit envelope.
+    surface_bounds = None
+    contour = cfg.dens_contours if cfg.dens_contours is not None else cfg.nci_contours
+    if cfg.mo_contours is not None:
+        mo = cfg.mo_contours
+        if mo.lobe_x_min is not None:
+            surface_bounds = np.array([mo.lobe_x_min, mo.lobe_y_min]), np.array([mo.lobe_x_max, mo.lobe_y_max])
+    elif contour is not None:
+        surface_bounds = np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])
+    if cfg.esp_surface is not None:
+        esp = cfg.esp_surface
+        surface_bounds = np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])
+    if surface_bounds is not None:
+        bounds.append(surface_bounds)
+    return np.array([lo for lo, _ in bounds]).min(axis=0), np.array([hi for _, hi in bounds]).max(axis=0)
+
+
+def fit_scene(scene: DrawingScene) -> tuple[float, float, float, int, int]:
+    """Project a ready fixed viewport or compute the requested static crop."""
+    cfg = scene.config
+    if cfg.fixed_span is not None and cfg.fixed_center is not None:
+        scale = (cfg.canvas_size - 2 * cfg.padding) / cfg.fixed_span
+        return scale, *cfg.fixed_center, cfg.canvas_size, cfg.canvas_size
+    lo, hi = scene_bounds(scene)
+    spans = hi - lo
+    span = cfg.fixed_span if cfg.fixed_span is not None else max(spans.max(), 1e-6)
+    scale = (cfg.canvas_size - 2 * cfg.padding) / span
+    if cfg.fixed_span is not None:
+        width = height = cfg.canvas_size
+    else:
+        # Normalize first so the longest extent reaches the requested canvas
+        # exactly; multiplying by scale first can lose one pixel to roundoff.
+        pixels = spans / span * (cfg.canvas_size - 2 * cfg.padding) + 2 * cfg.padding
+        width, height = int(pixels[0]), int(pixels[1])
+    center = cfg.fixed_center if cfg.fixed_center is not None else (lo + hi) / 2
+    return scale, center[0], center[1], width, height
+
+
+def animation_viewport(
+    bounds: Sequence[tuple[np.ndarray, np.ndarray]],
+    center: tuple[float, float],
+    *,
+    extra_bounds: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[float, tuple[float, float]]:
+    """Fit complete frame footprints around the mode's declared fixed center."""
+    measured = [*bounds, extra_bounds] if extra_bounds is not None else bounds
+    corners = np.array(measured)
+    half_span = float(np.abs(corners - np.asarray(center)).max())
+    return 2 * max(half_span, 1e-6), center
 
 
 def _hull_edge_stroke(fill_hex: str) -> str:
     """Return a slightly darkened hex stroke for a hull fill color."""
     return Color.from_hex(fill_hex).darken(strength=_HULL_EDGE_DARKEN).hex
-
-
-def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
-    """Return H atoms bonded to point stereocenters detected by xyzgraph.
-
-    Only covalent atoms and bonds participate, matching xyzgraph's unified
-    stereo annotator while avoiding unrelated E/Z, axial, and planar work.
-    """
-    from xyzgraph.stereo import assign_rs
-
-    def is_specified_atom(node: int) -> bool:
-        """Exclude nodes (atoms) with unspecified/wildcard symbols."""
-        symbol = graph.nodes[node].get("symbol")
-        return symbol != "*"
-
-    def is_not_ts_or_nci(left: int, right: int) -> bool:
-        """Exclude edges pertaining to NCIs or TSs."""
-        bond = graph.edges[left, right]
-        is_nci = bond.get("NCI", False)
-        is_ts = bond.get("TS", False)
-        return not is_nci and not is_ts
-
-    # return filtered graph without unspecified atoms and NCIs or TSs.
-    covalent_graph = nx.subgraph_view(
-        graph,
-        filter_node=is_specified_atom,
-        filter_edge=is_not_ts_or_nci,
-    )
-
-    centers = set(assign_rs(covalent_graph))  # Assign and return the set of r/s stereocenters.
-
-    # Returns hydrogen atoms covalently bonded to stereocenters.
-    hydrogen_indices: set[int] = set()
-
-    for center in centers:
-        for neighbor in covalent_graph.neighbors(center):
-            symbol = covalent_graph.nodes[neighbor].get("symbol")
-            if symbol == "H":
-                hydrogen_indices.add(neighbor)
-    return hydrogen_indices
 
 
 def _sphere_gradient_stops(
@@ -228,199 +380,61 @@ def _banded_polygon_svg(
     return "".join(svg)
 
 
-class _BondAttrs(NamedTuple):
-    """Per-bond lookup-cache entry.
-
-    ``order`` and ``style`` come from the edge; the four ``*_override`` fields
-    are stamped by :mod:`xyzrender.merge` (overlay / ensemble) and consumed by
-    ``add_bond`` — each ``None`` means "use the primary/style-region config".
-    """
-
-    order: float
-    style: BondStyle
-    color: str | None = None
-    width: float | None = None
-    outline_width: float | None = None
-    outline_color: str | None = None
-
-
 def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, _unique_ids: bool = True) -> str:
-    """Render molecular graph to SVG string."""
+    """Render a raw graph, admitting its requested view before painting."""
+    from xyzrender.align import prepare_view
+    from xyzrender.types import Molecule
+
     cfg = config or RenderConfig()
     validate_cmap_selection(atom=cfg.atom_cmap is not None, bond=cfg.bond_cmap is not None)
-    from xyzrender.annotations import prepare_bond_cmap_graph
+    owned = copy.copy(cfg)
+    owned.vectors = copy.deepcopy(cfg.vectors)
+    model = Molecule(graph=copy.deepcopy(graph), cell_data=cfg.cell_data)
+    capture_hydrogen_visibility(model.graph, owned)
+    prepare_view(model, owned)
+    legend = bind_appearance(model.graph, owned)
+    # Retain the raw entry's cell/pore updates; vector transforms stay local.
+    cfg.pore_centroids = owned.pore_centroids
+    return _paint_svg(drawing_scene(model.graph, owned, legend), _log=_log, _unique_ids=_unique_ids)
 
-    graph = prepare_bond_cmap_graph(graph, cfg.bond_cmap)
-    node_ids = list(graph.nodes())
+
+def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = True) -> str:
+    """Project and paint a scene already in its resolved view.
+
+    Producers pass the terminal drawing graph: geometry, bound atom/bond
+    records, image flags and aromatic rings. Scientific metadata belongs to
+    preparation. This consumer never chooses an orientation.
+    """
+    graph = scene.graph
+    cfg = scene.config
+    scale, cx, cy, canvas_w, canvas_h = fit_scene(scene)
+    node_ids = list(graph)
     n = len(node_ids)
     symbols = [graph.nodes[i]["symbol"] for i in node_ids]
     pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
-    a_nums = [DATA.s2n.get(s, 0) for s in symbols]  # 0 for NCI centroid nodes ("*")
 
-    # Per-atom config resolution for style regions (None = no regions, zero overhead)
-    _acfg: list[RenderConfig] | None = None
-    if cfg.style_regions:
-        _rmap: dict[int, RenderConfig] = {}
-        for region in cfg.style_regions:
-            for ai in region._index_set:
-                _rmap[ai] = region.config
-        # NCI centroid nodes ("*") are structural overlays — always base config
-        _acfg = [cfg if symbols[ai] == "*" else _rmap.get(ai, cfg) for ai in range(n)]
+    atoms = [graph.nodes[node][ATOM_APPEARANCE] for node in node_ids]
+    atom_styles = [atom.style for atom in atoms]
 
-    # Pre-compute local vector origins/directions so we can rotate them with auto_orient
+    # Read vector origins/directions already in the resolved view
     _vec_origins = np.array([va.origin for va in cfg.vectors], dtype=float) if cfg.vectors else np.full((0, 3), np.nan)
-    _vec_dirs = np.array([va.vector for va in cfg.vectors], dtype=float) if cfg.vectors else np.full((0, 3), np.nan)
 
-    if cfg.auto_orient and n > 1:
-        # Collect TS bond pairs to prioritize in orientation
-        ts_pairs = list(cfg.ts_bonds) if cfg.ts_bonds else []
-        for i, j, d in graph.edges(data=True):
-            if d.get("TS", False):
-                ts_pairs.append((i, j))
-        # Exclude NCI centroid dummy nodes from PCA fitting
-        atom_mask = np.array([s != "*" for s in symbols])
-        fit_mask = atom_mask if not atom_mask.all() else None
-        pose = pca_transform(pos, ts_pairs or None, fit_mask=fit_mask)
-        pos = pose.points(pos)
-        if cfg.vectors:
-            _vec_origins = pose.points(_vec_origins)
-            _vec_dirs = pose.directions(_vec_dirs)
-        if cfg.cell_data is not None:
-            pose.apply_cell(cfg.cell_data)
-        if cfg.pore_centroids:
-            cfg.pore_centroids = [tuple(point) for point in pose.points(np.array(cfg.pore_centroids))]
-
-    raw_vdw = np.array(
-        [_CENTROID_VDW if s == "*" else DATA.vdw.get(s, 1.5) * (cfg.h_scale if s == "H" else 1.0) for s in symbols]
-    )
-    # Per-atom absolute scale: start from cfg (or style-region _acfg), then
-    # overlay / ensemble extras replace it when structure_atom_scale is set.
-    if _acfg is not None:
-        _atom_scale_per = np.array([_acfg[ai].atom_scale for ai in range(n)])
-    else:
-        _atom_scale_per = np.full(n, cfg.atom_scale)
-    for ai, nid in enumerate(node_ids):
-        sa = graph.nodes[nid].get("structure_atom_scale")
-        if sa is not None:
-            _atom_scale_per[ai] = sa
-    radii = raw_vdw * _atom_scale_per * _RADIUS_SCALE
-
-    # Per-atom scale multipliers (--scale "N,M" 2.0 or API scale=[("N,M", 2.0)])
-    _per_atom_mult: np.ndarray | None = None
-    if cfg.radius_scale:
-        from xyzrender.selectors import resolve_atom_indices
-
-        _per_atom_mult = np.ones(n)
-        for spec, factor in cfg.radius_scale:
-            if isinstance(spec, str):
-                indices = resolve_atom_indices(spec, graph)
-            else:
-                indices = resolve_atom_indices(",".join(str(i) for i in spec), graph)
-            for idx in indices:
-                if 0 <= idx < n:
-                    _per_atom_mult[idx] *= factor
-        radii = radii * _per_atom_mult
-
-    # Overlay uses its own H scale so --vdw looks consistent regardless of
-    # which primary preset is active.
-    raw_vdw_sphere = np.array(
-        [_CENTROID_VDW if s == "*" else DATA.vdw.get(s, 1.5) * (cfg.vdw_h_scale if s == "H" else 1.0) for s in symbols]
-    )
-    if _per_atom_mult is not None:
-        raw_vdw_sphere = raw_vdw_sphere * _per_atom_mult
-
-    # Use VdW radii for canvas fitting when VdW spheres are active
-    if cfg.vdw_indices is not None:
-        vdw_active = set(range(n)) if len(cfg.vdw_indices) == 0 else set(cfg.vdw_indices)
-        fit_radii = np.array([raw_vdw_sphere[i] * cfg.vdw_scale if i in vdw_active else radii[i] for i in range(n)])
-    else:
-        fit_radii = radii
-
-    ref_scale = (_REF_CANVAS - 2 * cfg.padding) / _REF_SPAN
-    # Pad fit_radii by atom stroke overshoot so the bounding box accounts for it
-    fit_radii = fit_radii + cfg.atom_stroke_width / (2 * ref_scale)
-    # Ensure fit_radii covers at least half the bond width (+ stroke) so thick
-    # bonds don't extend past the canvas when atom_scale is 0.
-    _min_bond_r = (cfg.bond_width + 2 * cfg.bond_outline_width) / (2 * ref_scale)
-    fit_radii = np.maximum(fit_radii, _min_bond_r)
-    # Expand canvas for surface bounds (MO / density / ESP are mutually exclusive)
-    extra_lo = extra_hi = None
-    if cfg.mo_contours is not None:
-        mo = cfg.mo_contours
-        if mo.lobe_x_min is not None:
-            extra_lo = np.array([mo.lobe_x_min, mo.lobe_y_min])
-            extra_hi = np.array([mo.lobe_x_max, mo.lobe_y_max])
-    elif cfg.dens_contours is not None:
-        extra_lo = np.array([cfg.dens_contours.x_min, cfg.dens_contours.y_min])
-        extra_hi = np.array([cfg.dens_contours.x_max, cfg.dens_contours.y_max])
-    elif cfg.nci_contours is not None:
-        extra_lo = np.array([cfg.nci_contours.x_min, cfg.nci_contours.y_min])
-        extra_hi = np.array([cfg.nci_contours.x_max, cfg.nci_contours.y_max])
-    if cfg.esp_surface is not None:
-        extra_lo = np.array([cfg.esp_surface.x_min, cfg.esp_surface.y_min])
-        extra_hi = np.array([cfg.esp_surface.x_max, cfg.esp_surface.y_max])
-    # Expand canvas to encompass the unit cell box when crystal mode is active
-    if cfg.cell_data is not None and cfg.show_cell:
-        lat = cfg.cell_data.lattice
-        a_vec, b_vec, c_vec = lat[0], lat[1], lat[2]
-        orig3d = cfg.cell_data.cell_origin
-        box_verts = np.array(
-            [orig3d + i * a_vec + j * b_vec + k * c_vec for i, j, k in itertools.product((0, 1), repeat=3)]
-        )
-        box_lo = box_verts[:, :2].min(axis=0)
-        box_hi = box_verts[:, :2].max(axis=0)
-        extra_lo = np.minimum(extra_lo, box_lo) if extra_lo is not None else box_lo
-        extra_hi = np.maximum(extra_hi, box_hi) if extra_hi is not None else box_hi
-    # Expand canvas to encompass vector arrow tips, tails, and labels
-    if cfg.vectors:
-        _vec_tips = []
-        for vi, va in enumerate(cfg.vectors):
-            _vec_scale = 1.0 if va.is_axis else cfg.vector_scale
-            scaled_vec = _vec_dirs[vi] * va.scale * _vec_scale
-            tail3d = _vec_origins[vi] - scaled_vec / 2 if va.anchor == "center" else _vec_origins[vi]
-            tip3d = tail3d + scaled_vec
-            _vec_tips.append(tip3d)
-            for pt in (tail3d, tip3d):
-                pt2d = pt[:2]
-                extra_lo = np.minimum(extra_lo, pt2d) if extra_lo is not None else pt2d.copy()
-                extra_hi = np.maximum(extra_hi, pt2d) if extra_hi is not None else pt2d.copy()
-        for vi, va in enumerate(cfg.vectors):
-            if not va.label:
-                continue
-            tip2d = _vec_tips[vi][:2]
-            label_half_w = len(va.label) * cfg.label_font_size * 1.2 * 0.35 / ref_scale
-            label_h = cfg.label_font_size * 1.2 / ref_scale
-            lo = tip2d - np.array([label_half_w, label_h])
-            hi = tip2d + np.array([label_half_w, label_h])
-            extra_lo = np.minimum(extra_lo, lo) if extra_lo is not None else lo
-            extra_hi = np.maximum(extra_hi, hi) if extra_hi is not None else hi
-    scale, cx, cy, canvas_w, canvas_h = _fit_canvas(pos, fit_radii, cfg, extra_lo=extra_lo, extra_hi=extra_hi)
+    raw_vdw = np.array([atom.raw_vdw for atom in atoms])
+    radii = np.array([atom.radius for atom in atoms])
+    vdw_radii = np.array([atom.vdw_radius for atom in atoms])
+    vdw_set = {i for i, atom in enumerate(atoms) if atom.vdw}
+    ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
 
     # scale_ratio: encodes both molecule complexity AND canvas size so that
-    # bond/label widths defined at _REF_CANVAS grow proportionally on larger canvases.
+    # bond/label widths defined at REFERENCE_CANVAS grow proportionally on larger canvases.
     scale_ratio = scale / ref_scale
     bw = cfg.bond_width * scale_ratio
-    sw = cfg.atom_stroke_width * scale_ratio
     fs_label = cfg.label_font_size * scale_ratio
     # Mesh/wire surface stroke widths (scaled with canvas like bond widths)
     _mesh_sw = max(2.0, 6.0 * scale_ratio)
     _mesh_inner_sw = max(1.5, 3.5 * scale_ratio)
 
-    # Per-atom stroke overrides (read here so the _atom_sw block below sees them).
-    struct_stroke_widths: list[float | None] = [graph.nodes[nid].get("structure_atom_stroke_width") for nid in node_ids]
-    struct_stroke_colors: list[str | None] = [graph.nodes[nid].get("structure_atom_stroke_color") for nid in node_ids]
-
-    # Per-atom stroke width overrides: style regions first, then structure
-    # (overlay / ensemble) absolute overrides replace those values.
-    _atom_sw: np.ndarray | None = None
-    if _acfg is not None:
-        _atom_sw = np.array([_acfg[ai].atom_stroke_width * scale_ratio for ai in range(n)])
-    if any(v is not None for v in struct_stroke_widths):
-        if _atom_sw is None:
-            _atom_sw = np.full(n, sw)
-        for ai, sv in enumerate(struct_stroke_widths):
-            if sv is not None:
-                _atom_sw[ai] = sv * scale_ratio
+    _atom_sw = np.array([atom.stroke_width for atom in atoms]) * scale_ratio
 
     if _log:
         logger.debug(
@@ -436,60 +450,24 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
 
     # Pre-extract per-atom flags to avoid repeated NetworkX lookups in the render loop
     _is_image = [graph.nodes[nid].get("image", False) for nid in node_ids]
-    # Pre-extract diffuse_opacity for bonds (GIF diffuse animation)
-    _diffuse_op: dict[tuple[int, int], float] = {}
-    for u, v, d in graph.edges(data=True):
-        dop = d.get("diffuse_opacity")
-        if dop is not None:
-            _diffuse_op[(u, v)] = _diffuse_op[(v, u)] = dop
-
-    # Atom base colors — CPK by default, palette cmap when --cmap is active
-    scalar_values = cfg.atom_cmap if cfg.atom_cmap is not None else cfg.bond_cmap
-    scalar_palette = cfg.cmap_palette or DEFAULT_CMAP_PALETTE
-    scalar_range = (
-        cmap_value_range(scalar_values.values(), cmap_range=cfg.cmap_range, cmap_symm=cfg.cmap_symm)
-        if scalar_values is not None
-        else None
-    )
-
-    if cfg.atom_cmap is not None and scalar_range is not None:
-        cmap_vals = cfg.atom_cmap
-        vmin, vmax = scalar_range
-        colors = cmap_atom_colors(
-            cmap_vals,
-            n,
-            scalar_palette,
-            vmin,
-            vmax,
-            cfg.cmap_unlabeled,
-        )
-    elif _acfg is not None:
-        colors = [get_color(a_nums[ai], _acfg[ai].color_overrides) for ai in range(n)]
-    else:
-        colors = [get_color(a, cfg.color_overrides) for a in a_nums]
-
-    # Per-atom colours carried by the input file (CJSON `atoms.colors`).  These
-    # are more specific than CPK or a preset's per-element `colors`, so they win
-    # over both; `--cmap` (above) and `--mol-color` (below) still override them.
-    if cfg.atom_cmap is None:
-        for ai, nid in enumerate(node_ids):
-            file_color = graph.nodes[nid].get("file_color")
-            if file_color:
-                colors[ai] = Color.from_str(file_color)
+    colors = [atom.color for atom in atoms]
+    _color_hex = [color.hex for color in colors]
+    _bond_endpoint_hex = [atom.endpoint_hex for atom in atoms]
+    legend = scene.legend
 
     cbar_vmin: float | None = None
     cbar_vmax: float | None = None
     cbar_palette: str | None = None
-    if cfg.cbar and scalar_range is not None:
-        cbar_vmin, cbar_vmax = scalar_range
-        cbar_palette = scalar_palette
+    if cfg.cbar and legend is not None:
+        cbar_vmin, cbar_vmax = legend.vmin, legend.vmax
+        cbar_palette = legend.palette
     elif cfg.cbar and cfg.esp_surface is not None:
         cbar_vmin = cfg.esp_surface.esp_vmin
         cbar_vmax = cfg.esp_surface.esp_vmax
         cbar_palette = cfg.cmap_palette or DEFAULT_ESP_PALETTE
 
     # Reserve space on the right for the cmap colorbar.
-    # canvas_w stays at the molecule width so _proj() keeps the molecule centred there.
+    # canvas_w stays at the molecule width so project_point() keeps the molecule centred there.
     # _cb_svg_w is the full SVG width used only in the viewBox / width attribute.
     cb_extra_w = (
         colorbar_extra_width(cbar_vmin, cbar_vmax, fs_label, cfg.cbar_unit)
@@ -498,160 +476,21 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     )
     _cb_svg_w = canvas_w + cb_extra_w
 
-    # Per-structure colour override (overlay mol2 atoms and ensemble non-reference
-    # conformers both stamp `structure_color` on their nodes — single code path).
-    struct_colors: list[str | None] = [graph.nodes[nid].get("structure_color") for nid in node_ids]
-    for ai in range(n):
-        sc = struct_colors[ai]
-        if sc:
-            colors[ai] = Color.from_str(sc)
-
-    # Pre-extract structure_opacity per atom — avoids two dict lookups per atom inside the main loop.
-    struct_opacities: list[float | None] = [graph.nodes[nid].get("structure_opacity") for nid in node_ids]
-
-    # Per-atom opacity override (cfg.atom_opacity is 0-indexed).  Affects the
-    # atom's own fill-opacity in the render loop; bonds are NOT read from this
-    # list so an atom can be faded without dimming its connectivity.
-    _atom_only_op: list[float | None] = (
-        [cfg.atom_opacity.get(ai) for ai in range(n)] if cfg.atom_opacity else [None] * n
-    )
-
-    # Molecule color: override atom + bond colors with a single color.
-    # Skip atoms that carry structure_color (overlay mol2 / ensemble extras)
-    # so those structures keep their own colour rather than being over-painted.
-    mol_bond_color: str | None = None
-    if cfg.mol_color is not None:
-        flat = Color.from_str(cfg.mol_color)
-        for ai in range(n):
-            if struct_colors[ai] is None:
-                colors[ai] = flat
-        mol_bond_color = bond_color_from_atom(flat)
-
-    # Highlight: override colors for user-specified atom groups
-    hl_atom_group: dict[int, int] = {}  # atom_idx → group_id
-    hl_group_bond_color: list[str] = []  # group_id → darkened bond hex
-    if cfg.highlight_groups:
-        for gid, group in enumerate(cfg.highlight_groups):
-            gc = Color.from_str(group.color)
-            hl_group_bond_color.append(bond_color_from_atom(gc))
-            for ai in group._index_set:
-                colors[ai] = gc
-                hl_atom_group[ai] = gid
-
-    # Pre-cache hex strings so .hex property isn't recomputed in the render loop
-    _color_hex = [c.hex for c in colors]
-
-    # Centroids use their members' modal-element colour for the by_element split.
-    _bond_endpoint_hex = list(_color_hex)
-    centroid_sites: dict[int, tuple[int, ...]] = {
-        **graph.graph.get("nci_centroid_sites", {}),
-        **graph.graph.get("haptic_centroid_sites", {}),
-    }
-    if centroid_sites:
-        from collections import Counter
-
-        _id_to_idx = {nid: idx for idx, nid in enumerate(node_ids)}
-        for cid, members in centroid_sites.items():
-            ai = _id_to_idx.get(cid)
-            if ai is None or not members:
-                continue
-            modal = Counter(graph.nodes[m]["symbol"] for m in members).most_common(1)[0][0]
-            _bond_endpoint_hex[ai] = get_color(DATA.s2n.get(modal, 0), cfg.color_overrides).hex
-
-    # Bond lookup: per-edge attrs needed by the render loop.
-    bonds: dict[tuple[int, int], _BondAttrs] = {}
+    bonds: list[tuple[int, int, BondAppearance]] = []
     if not cfg.hide_bonds:
-        explicit_bond_colors: set[tuple[int, int]] = set()
-        for i, j, d in graph.edges(data=True):
-            if d.get("TS", False):
-                style = BondStyle.DASHED
-            elif d.get("NCI", False):
-                style = BondStyle.DOTTED
-            else:
-                style = BondStyle.SOLID
-            attrs = _BondAttrs(
-                order=d.get("bond_order", 1.0),  # always store raw; bond_orders flag applied per-bond at render
-                style=style,
-                color=d.get("bond_color_override"),
-                width=d.get("bond_width_override"),
-                outline_width=d.get("bond_outline_width_override"),
-                outline_color=d.get("bond_outline_color_override"),
-            )
-            bonds[(i, j)] = bonds[(j, i)] = attrs
-            if attrs.color is not None:
-                explicit_bond_colors.update(((i, j), (j, i)))
-        # Manual overrides (add or restyle)
-        _default = _BondAttrs(order=1.0, style=BondStyle.SOLID)
-        for i, j in cfg.ts_bonds:
-            bonds[(i, j)] = bonds[(j, i)] = bonds.get((i, j), _default)._replace(style=BondStyle.DASHED)
-        for i, j in cfg.nci_bonds:
-            bonds[(i, j)] = bonds[(j, i)] = bonds.get((i, j), _default)._replace(style=BondStyle.DOTTED)
-        # Molecule color: paint all SOLID bonds with darkened mol_color
-        if mol_bond_color is not None:
-            for (i, j), attrs in list(bonds.items()):
-                if attrs.color is None and attrs.style == BondStyle.SOLID:
-                    bonds[(i, j)] = bonds[(j, i)] = attrs._replace(color=mol_bond_color)
-        if cfg.bond_cmap is not None and scalar_range is not None:
-            bond_cmap_vmin, bond_cmap_vmax = scalar_range
-            for (i, j), val in cfg.bond_cmap.items():
-                attrs = bonds.get((i, j))
-                if attrs is None:
-                    continue
-                if (i, j) in explicit_bond_colors:
-                    continue
-                hex_color = bond_color_hex(val, scalar_palette, bond_cmap_vmin, bond_cmap_vmax)
-                bonds[(i, j)] = bonds[(j, i)] = attrs._replace(color=hex_color)
-
-        # Highlight: color bonds between two atoms in the SAME highlight group.
-        # Only SOLID covalent bonds — TS/NCI are structural overlays.
-        # Overrides mol_color bond coloring (but not explicit per-edge overrides).
-        if hl_atom_group:
-            for (i, j), attrs in list(bonds.items()):
-                gi, gj = hl_atom_group.get(i), hl_atom_group.get(j)
-                if (
-                    gi is not None
-                    and gi == gj
-                    and attrs.style == BondStyle.SOLID
-                    and (i, j) not in explicit_bond_colors
-                ):
-                    bonds[(i, j)] = bonds[(j, i)] = attrs._replace(color=hl_group_bond_color[gi])
-
-    # Pre-build adjacency list for O(degree) bond lookup in render loop
-    bond_adj: dict[int, list[int]] = {}
-    if bonds:
-        for i, j in bonds:
-            if i < j:  # bonds has both (i,j) and (j,i); add once
-                bond_adj.setdefault(i, []).append(j)
-                bond_adj.setdefault(j, []).append(i)
+        for i, j, edge in graph.edges(data=True):
+            appearance = edge[BOND_APPEARANCE]
+            if appearance.width > 0 or appearance.outline_width > 0:
+                bonds.append((min(i, j), max(i, j), appearance))
 
     _has_solid_bond: set[int] = set()
-    for (i, j), attrs in bonds.items():
+    for i, j, attrs in bonds:
         if attrs.style == BondStyle.SOLID:
             _has_solid_bond.add(i)
             _has_solid_bond.add(j)
 
-    # Only hide C-H hydrogens (not O-H, N-H, free H, etc.)
-    hidden = set()
-    if cfg.hide_h:
-        show = set(cfg.show_h_indices)
-        # A hydrogen can define the stereochemistry of an R/S stereocenter.
-        # Keep steric hydrogen explicit so an R/S center remains unambiguous.
-        show.update(_stereocenter_hydrogens(graph))
-        # Auto-show H atoms involved in manual NCI/TS pairs — these aren't in
-        # graph.edges (cfg.{nci,ts}_bonds is renderer-only), so the C-only
-        # neighbour check below would otherwise hide them and orphan the bond.
-        for i, j in (*cfg.nci_bonds, *cfg.ts_bonds):
-            if 0 <= i < n and symbols[i] == "H":
-                show.add(i)
-            if 0 <= j < n and symbols[j] == "H":
-                show.add(j)
-        for ai in range(n):
-            if symbols[ai] == "H" and ai not in show:
-                neighbours = list(graph.neighbors(ai))
-                if neighbours and all(symbols[nb] == "C" for nb in neighbours):
-                    hidden.add(ai)
-
-    aromatic_rings = [] if cfg.hide_bonds else _compute_aromatic_rings(graph, bonds)
+    hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
+    aromatic_rings = [] if cfg.hide_bonds else graph.graph["aromatic_rings"]
 
     # Normalized depth, with a dead-zone near the front. Shared by fog and depth-of-field.
     zr = max(pos[:, 2].max() - pos[:, 2].min(), 1e-6)
@@ -667,7 +506,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     dof_buckets: list[int] = []
     if cfg.dof:
         dof_buckets = [int(d * (n_dof_levels - 1) + 0.5) for d in fog_d]
-    glow_indices = set(cfg.glow_indices) if cfg.glow_indices else set()
+    glow_indices = {i for i, atom in enumerate(atoms) if atom.glow}
     glow_strength = cfg.glow_strength
 
     # --- Build SVG ---
@@ -698,92 +537,12 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
         )
         svg.append("  </defs>")
 
-    # Per-atom gradient and skeletal flags (style-region aware)
-    _atom_use_grad: list[bool] | None = None
-    if _acfg is not None:
-        _atom_use_grad = [bool(_acfg[ai].gradient) and not _acfg[ai].skeletal_style for ai in range(n)]
-        use_grad = any(_atom_use_grad)
-        any_skeletal = any(_acfg[ai].skeletal_style for ai in range(n))
-    else:
-        use_grad = bool(cfg.gradient) and not cfg.skeletal_style
-        any_skeletal = cfg.skeletal_style
-    if any_skeletal:
-        from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
-    # Fog requires per-atom gradient defs: each atom has a unique depth-blended fill
-    # AND stroke colour.  Everything else (overlay, ensemble, cmap) just sets colors[ai]
-    # to a per-atom value that can be shared by (element, colour_hex) — same def count
-    # as default CPK for normal molecules, O(elements x colours) for overlay/ensemble.
-    use_per_atom_grad = cfg.fog
-    # Per-atom fog stroke colours (only populated when fog is on).
-    atom_fog_stroke: list[str] = []
-    if use_grad:
-        svg.append("  <defs>")
-        if use_per_atom_grad:
-            # Fog: per-atom radialGradient + per-atom blended stroke colour.
-            # Inline <circle> in the render loop references these by id.
-            atom_fog_stroke = [cfg.atom_stroke_color] * n
-            for ai in range(n):
-                if ai in hidden:
-                    continue
-                if _atom_use_grad is not None and not _atom_use_grad[ai]:
-                    continue
-                acfg = _acfg[ai] if _acfg is not None else cfg
-                t = fog_f[ai]
-                stops = _sphere_gradient_stops(
-                    colors[ai], acfg, acfg.atom_gradient_strength, fog_color=fog_col, fog_factor=t
-                )
-                _stroke_src = struct_stroke_colors[ai] or acfg.atom_stroke_color
-                _base_stroke = colors[ai].hex if _stroke_src == "atom" else _stroke_src
-                atom_fog_stroke[ai] = blend_fog(_base_stroke, fog_col, fog_f[ai])
-                svg.append("    " + _sphere_gradient_def(f"g{ai}", stops, banded=acfg.gradient == "bands"))
-        else:
-            # Shared gradient defs keyed by (atomic_number, colour_hex, shift_factors).
-            # Default CPK: one def per element. Overlay/ensemble/cmap: one per
-            # (element, colour) pair — O(elements x colours), not O(atoms).
-            # Inline <circle fill="url(#g...)"> in the render loop: avoids the
-            # O(N²) cairosvg <use href> ID-lookup cost for large/ensemble molecules.
-            seen: dict[tuple, str] = {}
-            for ai in range(n):
-                if _atom_use_grad is not None and not _atom_use_grad[ai]:
-                    continue
-                an = a_nums[ai]
-                chex = colors[ai].hex
-                acfg = _acfg[ai] if _acfg is not None else cfg
-                key = (
-                    an,
-                    chex,
-                    acfg.hue_shift_factor,
-                    acfg.light_shift_factor,
-                    acfg.saturation_shift_factor,
-                    acfg.atom_gradient_strength,
-                    acfg.gradient,
-                    acfg.gradient_bands,
-                )
-                if key in seen or ai in hidden:
-                    continue
-                gid = f"{an}_{chex[1:]}"
-                if _acfg is not None:
-                    gid += f"_{id(acfg) & 0xFFFF:04x}"
-                seen[key] = gid
-                stops = _sphere_gradient_stops(colors[ai], acfg, acfg.atom_gradient_strength)
-                svg.append("    " + _sphere_gradient_def(f"g{gid}", stops, banded=acfg.gradient == "bands"))
-        svg.append("  </defs>")
-
-    # VdW surface defs
-    vdw_set = None
-    if cfg.vdw_indices is not None:
-        vdw_set = set(range(n)) if len(cfg.vdw_indices) == 0 else set(cfg.vdw_indices)
-        svg.append("  <defs>")
-        seen_vdw = set()
-        for ai in z_order:
-            if ai not in vdw_set:
-                continue
-            an = a_nums[ai]
-            if an not in seen_vdw:
-                seen_vdw.add(an)
-                stops = _sphere_gradient_stops(colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True)
-                svg.append("    " + _sphere_gradient_def(f"vg{an}", stops, banded=cfg.gradient == "bands"))
-        svg.append("  </defs>")
+    _atom_use_grad = [bool(style.gradient) and not style.skeletal_style for style in atom_styles]
+    # Cache definitions only when a circle requests its fill. Interlock
+    # polygons use their own position-anchored gradients below.
+    atom_material_ids: dict[tuple, str] = {}
+    atom_material_defs: list[str] = []
+    _atom_defs_index = len(svg)
 
     # --- Convex hull facets (low-alpha plane behind molecule) ---
     if cfg.show_convex_hull:
@@ -843,7 +602,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
 
         # Non-bond hull edges (1-skeleton) — darkened shade of the hull fill
         if cfg.show_hull_edges:
-            bond_pairs = {(min(i, j), max(i, j)) for (i, j) in bonds}
+            bond_pairs = {(i, j) for i, j, _ in bonds}
             # Each entry: ((ni, nj), mid_z, edge_color)
             hull_edges_with_z: list[tuple[tuple[int, int], float, str]] = []
             if subsets:
@@ -872,8 +631,8 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             hull_edges_with_z.sort(key=lambda x: x[1])
             hull_lw = max(bw * cfg.hull_edge_width_ratio, 1.0)
             for (ni, nj), _, edge_color in hull_edges_with_z:
-                x1, y1 = _proj(pos[ni], scale, cx, cy, canvas_w, canvas_h)
-                x2, y2 = _proj(pos[nj], scale, cx, cy, canvas_w, canvas_h)
+                x1, y1 = project_point(pos[ni], scale, cx, cy, canvas_w, canvas_h)
+                x2, y2 = project_point(pos[nj], scale, cx, cy, canvas_w, canvas_h)
                 svg.append(
                     f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
                     f'stroke="{edge_color}" stroke-width="{hull_lw:.1f}" stroke-linecap="round" '
@@ -884,35 +643,27 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     # Vectors are drawn just before the atom at their depth in the back-to-front
     # loop below, so each shaft is covered by its own atom while still being
     # occluded by any atoms closer to the viewer.
-    # However, when an arrow points toward the viewer the tip or
-    # tail may protrude in front of the host atom. To keep
-    # those elements visible they are placed in ``_vec_front_heads`` / ``_vec_front_tails``
-    # and redrawn on top of relevant atoms in a second pass below.
+    # Heads protruding in front of their host are redrawn after the atoms.
     _vec_lw = max(bw * 0.6, 1.5) if cfg.vectors else 0.0
     _fs_vec = fs_label * 1.2 if cfg.vectors else 0.0
     # Back-to-front order (ascending z, matching z_order convention)
     _pending_vecs = sorted(range(len(cfg.vectors)), key=lambda vi: _vec_origins[vi][2]) if cfg.vectors else []
     _pv_pos = 0  # pointer into _pending_vecs
+    _vec_depth_tolerance = 0.0
 
-    # Calculate whether a vector tip/tail protrudes beyond the atom sphere.
-    _atom_r3d = raw_vdw * cfg.atom_scale * _RADIUS_SCALE  # shape (n,)
-
-    # A vector endpoint "protrudes in front" when its z exceeds the z of the
-    # nearest atom plus that atom's 3D radius.
+    # Test each head against its host's already-bound physical radius.
     _vec_tip3d: list = []
     _vec_tail3d: list = []
     _vec_head_front: list[bool] = []
-    _vec_tail_front: list[bool] = []
     if cfg.vectors:
+        # Atom batches and arrow points can round differently under one pose.
+        # Resolve numerical depth ties here; fixed arrow origins remain fixed.
+        _vec_depth_tolerance = (
+            32 * np.finfo(float).eps * max(np.abs(pos).max(initial=1.0), np.abs(_vec_origins).max(initial=1.0))
+        )
         for vi in range(len(cfg.vectors)):
             va = cfg.vectors[vi]
-            _global = 1.0 if va.is_axis else cfg.vector_scale
-            scaled_vec = _vec_dirs[vi] * va.scale * _global
-            if va.anchor == "center":
-                tail3d = _vec_origins[vi] - scaled_vec / 2
-            else:
-                tail3d = _vec_origins[vi]
-            tip3d = tail3d + scaled_vec
+            tail3d, tip3d = vector_segment(va, cfg.vector_scale)
             _vec_tip3d.append(tip3d)
             _vec_tail3d.append(tail3d)
             # Resolve host atom: use the prescribed index when available (atom-index
@@ -922,11 +673,9 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             else:
                 host_ai = int(np.argmin(np.linalg.norm(pos - _vec_origins[vi], axis=1)))
             host_z = pos[host_ai][2]
-            host_r = _atom_r3d[host_ai]
+            host_r = radii[host_ai]
             # Tip protrudes in front when tip_z > host_z + host_r
             _vec_head_front.append(bool(tip3d[2] > host_z + host_r))
-            # Tail protrudes in front when tail_z > host_z + host_r (rare but symmetric)
-            _vec_tail_front.append(bool(tail3d[2] > host_z + host_r))
 
     # --- Unit cell box (12 edges, drawn before atoms so bonds/atoms render on top) ---
     if cfg.cell_data is not None and cfg.show_cell:
@@ -937,7 +686,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
         verts: dict[tuple[int, int, int], tuple[float, float]] = {}
         for i, j, k in itertools.product((0, 1), repeat=3):
             p3d = orig3d + i * a_vec + j * b_vec + k * c_vec
-            verts[(i, j, k)] = _proj(p3d, scale, cx, cy, canvas_w, canvas_h)
+            verts[(i, j, k)] = project_point(p3d, scale, cx, cy, canvas_w, canvas_h)
         # 12 edges: 4 along each axis direction
         cell_lw = cfg.cell_line_width * scale_ratio
         cell_dash = f"{cell_lw * 2.5:.1f},{cell_lw * 3.0:.1f}"
@@ -1042,7 +791,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 centroid = ring_pos.mean(axis=0)
                 dists = np.linalg.norm(ring_pos - centroid, axis=1)
                 radius = float(dists.min()) * 0.7
-            sx, sy = _proj(centroid, scale, cx, cy, canvas_w, canvas_h)
+            sx, sy = project_point(centroid, scale, cx, cy, canvas_w, canvas_h)
             sr = radius * scale
             z_depth = float(centroid[2])
             gid = _pore_grad_cache[pore_colors[pidx]]
@@ -1074,7 +823,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 outline_width=cfg.mo_outline_width * scale_ratio,
                 outline_color=cfg.mo_outline_color,
                 atom_pos=pos,
-                atom_radii=_atom_r3d,
+                atom_radii=radii,
                 fog_enabled=cfg.fog,
                 fog_strength=cfg.fog_strength,
                 fog_col=fog_col,
@@ -1095,23 +844,16 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
 
     # Interleaved z-order: for each atom, render it then its bonds to deeper atoms
 
-    # Bond config resolution for style regions
-    def _bond_cfg(ai: int, aj: int) -> RenderConfig:
-        if _acfg is None:
-            return cfg
-        ca, cb = _acfg[ai], _acfg[aj]
-        return ca if (ca is cb and ca is not cfg) else cfg
-
     # Cylinder shading: cache gradient colours and counter for unique IDs
     _bs_counter = itertools.count()
-    _shade_color_cache: dict[str, tuple[str, str]] = {}
+    _shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]] = {}
     # Deferred atom layers: draw all edges first, then place nodes on top for a
     # clean diagram-like aesthetic (enabled by atoms_above_bonds).
     _deferred_atom_layers: list[str] = []
     # Bond edge stroke: a wider shadow line behind each bond, collected into a
     # deferred layer inserted at the base of the molecule group.
     _bond_outline_layer: list[str] = []
-    _atoms_above = cfg.atoms_above_bonds if _acfg is None else any(c.atoms_above_bonds for c in _acfg)
+    _atoms_above = any(style.atoms_above_bonds for style in atom_styles)
 
     def _shaded_stroke(color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade_cfg):
         """Return an SVG stroke value — flat colour or perpendicular gradient.
@@ -1122,13 +864,19 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
         """
         if shade_cfg is None:
             return color_hex
-        chex = color_hex
-        if chex not in _shade_color_cache:
+        key = (
+            color_hex,
+            shade_cfg.bond_gradient_strength,
+            shade_cfg.hue_shift_factor,
+            shade_cfg.light_shift_factor,
+            shade_cfg.saturation_shift_factor,
+        )
+        if key not in _shade_color_cache:
             hi, _me, lo = get_gradient_colors(
-                Color.from_str(chex), shade_cfg, strength=shade_cfg.bond_gradient_strength
+                Color.from_str(color_hex), shade_cfg, strength=shade_cfg.bond_gradient_strength
             )
-            _shade_color_cache[chex] = (hi.hex, lo.hex)
-        hi_hex, lo_hex = _shade_color_cache[chex]
+            _shade_color_cache[key] = (hi.hex, lo.hex)
+        hi_hex, lo_hex = _shade_color_cache[key]
         sid = f"bs{next(_bs_counter)}"
         half = w * 0.5
         mx, my = (lx1 + lx2) / 2, (ly1 + ly2) / 2
@@ -1211,16 +959,6 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 _bond_line(lx1, ly1, xm, ym, w, c1, lpx, lpy, shade_cfg, op_attr, dash)
                 _bond_line(xm, ym, lx2, ly2, w, c2, lpx, lpy, shade_cfg, op_attr, dash)
 
-    # Pre-resolve bond config for the common case (no style regions)
-    _base_bcfg = cfg
-    _base_bw = cfg.bond_width * scale_ratio
-    _base_gap = cfg.bond_gap * _base_bw
-    _base_bond_color = cfg.bond_color
-    _base_outline_color = cfg.bond_outline_color
-    _base_outline_width = cfg.bond_outline_width * scale_ratio
-    _base_by_element = cfg.bond_color_by_element
-    _base_scfg = cfg if cfg.bond_gradient else None
-
     def _emit_line(
         lx1,
         ly1,
@@ -1302,56 +1040,21 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     def add_bond(
         ai,
         aj,
-        bo,
-        style,
-        opacity: float = 1.0,
-        color_override: str | None = None,
-        width_override: float | None = None,
-        outline_width_override: float | None = None,
-        outline_color_override: str | None = None,
+        attrs: BondAppearance,
+        geometry: tuple[float, float, float, float, float, float] | None,
+        *,
         phase: str = "both",
     ):
-        """Render bond — closure captures shared rendering state."""
-        # Config: use base config unless style regions exist and bond is solid
-        if _acfg is not None and style == BondStyle.SOLID:
-            ca, cb = _acfg[ai], _acfg[aj]
-            bcfg = ca if (ca is cb and ca is not cfg) else cfg
-        else:
-            bcfg = cfg
-        bo = bo if bcfg.bond_orders else 1.0
-
-        # Use pre-resolved values when config is the base (common path)
-        if bcfg is cfg:
-            _bw = _base_bw
-            _gap = _base_gap
-            _bond_color = _base_bond_color
-            _stroke_color = _base_outline_color
-            _stroke_width = _base_outline_width
-            _scfg = _base_scfg
-        else:
-            _bw = bcfg.bond_width * scale_ratio
-            _gap = bcfg.bond_gap * _bw
-            _bond_color = bcfg.bond_color
-            _stroke_color = bcfg.bond_outline_color
-            _stroke_width = bcfg.bond_outline_width * scale_ratio
-            _scfg = bcfg if bcfg.bond_gradient else None
-
-        # Per-edge overlay / structure overrides beat base and style-region values.
-        if width_override is not None:
-            _bw = width_override * scale_ratio
-            _gap = bcfg.bond_gap * _bw
-        if outline_width_override is not None:
-            _stroke_width = outline_width_override * scale_ratio
-        if outline_color_override is not None:
-            _stroke_color = outline_color_override
-
-        if style != BondStyle.SOLID:
-            _bw = min(_bw, 20.0 * scale_ratio)
-            _gap = bcfg.bond_gap * _bw
-        if style == BondStyle.DASHED and bcfg.ts_color is not None:
-            _bond_color = bcfg.ts_color
-        elif style == BondStyle.DOTTED and bcfg.nci_color is not None:
-            _bond_color = bcfg.nci_color
+        """Draw a resolved edge; only projection and glyph geometry happen here."""
+        bo, style, opacity = attrs.order, attrs.style, attrs.opacity
+        bcfg = attrs.config
+        color_override = attrs.color
+        _bw = attrs.width * scale_ratio
+        _gap = bcfg.bond_gap * _bw
+        _bond_color = attrs.color if attrs.color is not None else bcfg.bond_color
+        _stroke_color = attrs.outline_color
+        _stroke_width = attrs.outline_width * scale_ratio
+        _scfg = bcfg if bcfg.bond_gradient else None
 
         if bcfg.skeletal_style:
             skeletal_bond_svg(
@@ -1381,20 +1084,11 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             )
             return
 
-        _bg = bond_geom.get((ai, aj))
-        if _bg is None:
+        if geometry is None:
             return
-        x1, y1, x2, y2, px, py = _bg
+        x1, y1, x2, y2, px, py = geometry
 
-        by_element = (
-            color_override is None
-            and bcfg.bond_color_by_element
-            and (
-                style == BondStyle.SOLID
-                or (style == BondStyle.DASHED and bcfg.ts_element and bcfg.ts_color is None)
-                or (style == BondStyle.DOTTED and bcfg.nci_element and bcfg.nci_color is None)
-            )
-        )
+        by_element = color_override is None
         ci_hex = cj_hex = color = ""
         if by_element:
             ci_hex = _bond_endpoint_hex[ai]
@@ -1417,185 +1111,115 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             _si = blend_fog(_stroke_color, fog_col, _fi)
             _sj = blend_fog(_stroke_color, fog_col, _fj)
 
+        segments = []
         if style == BondStyle.DASHED:
             _dm, _gm = bcfg.ts_dash
             dd, gg = _bw * _dm, _bw * _gm
             dash = f' stroke-dasharray="{dd:.1f},{gg:.1f}"'
-            _emit_line(
-                x1,
-                y1,
-                x2,
-                y2,
-                _bw * bcfg.ts_width,
-                color,
-                px,
-                py,
-                shade=None,
-                op_attr=op_attr,
-                dash=dash,
-                by_element=by_element,
-                ci_hex=ci_hex,
-                cj_hex=cj_hex,
-                ri_vdw=_ri_vdw,
-                rj_vdw=_rj_vdw,
-                fi=_fi,
-                fj=_fj,
-                stroke_i=_si,
-                stroke_j=_sj,
-                stroke_w=_stroke_width,
-                phase=phase,
-            )
-            return
-        if style == BondStyle.DOTTED:
+            segments.append((x1, y1, x2, y2, _bw * bcfg.ts_width, None, dash))
+        elif style == BondStyle.DOTTED:
             _dm, _gm = bcfg.nci_dash
             dd, gg = _bw * _dm, _bw * _gm
             dash = f' stroke-dasharray="{dd:.1f},{gg:.1f}"'
-            _emit_line(
-                x1,
-                y1,
-                x2,
-                y2,
-                _bw * bcfg.nci_width,
-                color,
-                px,
-                py,
-                shade=None,
-                op_attr=op_attr,
-                dash=dash,
-                by_element=by_element,
-                ci_hex=ci_hex,
-                cj_hex=cj_hex,
-                ri_vdw=_ri_vdw,
-                rj_vdw=_rj_vdw,
-                fi=_fi,
-                fj=_fj,
-                stroke_i=_si,
-                stroke_j=_sj,
-                stroke_w=_stroke_width,
-                phase=phase,
-            )
-            return
-
-        is_aromatic = 1.3 < bo < 1.7
-        if is_aromatic:
-            side = _ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h)
+            segments.append((x1, y1, x2, y2, _bw * bcfg.nci_width, None, dash))
+        elif 1.3 < bo < 1.7:
+            side = ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h)
             w = _bw * 0.7
             for ib in [-1, 1]:
                 ox, oy = px * ib * _gap, py * ib * _gap
                 dash = f' stroke-dasharray="{w * 1.0:.1f},{w * 2.0:.1f}"' if ib == side else ""
-                _emit_line(
-                    x1 + ox,
-                    y1 + oy,
-                    x2 + ox,
-                    y2 + oy,
-                    w,
-                    color,
-                    px,
-                    py,
-                    shade=_scfg if not dash else None,
-                    op_attr=op_attr,
-                    dash=dash,
-                    by_element=by_element,
-                    ci_hex=ci_hex,
-                    cj_hex=cj_hex,
-                    ri_vdw=_ri_vdw,
-                    rj_vdw=_rj_vdw,
-                    fi=_fi,
-                    fj=_fj,
-                    stroke_i=_si,
-                    stroke_j=_sj,
-                    stroke_w=_stroke_width,
-                    phase=phase,
-                )
+                segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, _scfg if not dash else None, dash))
         else:
             nb = max(1, round(bo))
             w = _bw if nb == 1 else _bw * 0.7
             for ib in range(-nb + 1, nb, 2):
                 ox, oy = px * ib * _gap, py * ib * _gap
-                _emit_line(
-                    x1 + ox,
-                    y1 + oy,
-                    x2 + ox,
-                    y2 + oy,
-                    w,
-                    color,
-                    px,
-                    py,
-                    shade=_scfg,
-                    op_attr=op_attr,
-                    dash="",
-                    by_element=by_element,
-                    ci_hex=ci_hex,
-                    cj_hex=cj_hex,
-                    ri_vdw=_ri_vdw,
-                    rj_vdw=_rj_vdw,
-                    fi=_fi,
-                    fj=_fj,
-                    stroke_i=_si,
-                    stroke_j=_sj,
-                    stroke_w=_stroke_width,
-                    phase=phase,
-                )
+                segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, _scfg, ""))
 
-    # --- Vectorized bond geometry precomputation ---
-    # Precompute projected start/end/perpendicular for all bonds in one pass.
-    # bond_geom[(ai, aj)] = (x1, y1, x2, y2, px, py) or None if degenerate.
-    bond_geom: dict[tuple[int, int], tuple[float, float, float, float, float, float] | None] = {}
-    if bonds and not cfg.hide_bonds and bw > 0:
-        # Collect unique undirected bond pairs
-        _bpairs = [(i, j) for i, j in bonds if i < j]
-        if _bpairs:
-            _bi = np.array([p[0] for p in _bpairs])
-            _bj = np.array([p[1] for p in _bpairs])
-            # Vectorized 3D geometry
-            _rij = pos[_bj] - pos[_bi]  # (nb, 3)
-            _dist = np.sqrt((_rij * _rij).sum(axis=1))  # (nb,)
-            _valid = _dist > 1e-6
-            _d = np.zeros_like(_rij)
-            _d[_valid] = _rij[_valid] / _dist[_valid, None]
-            _ri = radii[_bi]
-            _rj = radii[_bj]
-            _start = pos[_bi] + _d * (_ri * 0.9)[:, None]
-            _end = pos[_bj] - _d * (_rj * 0.9)[:, None]
-            _dot_check = ((_end - _start) * _d).sum(axis=1)
-            _valid &= _dot_check > 0
-            # Vectorized 2D projection
-            _sx = canvas_w / 2 + scale * (_start[:, 0] - cx)
-            _sy = canvas_h / 2 - scale * (_start[:, 1] - cy)
-            _ex = canvas_w / 2 + scale * (_end[:, 0] - cx)
-            _ey = canvas_h / 2 - scale * (_end[:, 1] - cy)
-            _ddx = _ex - _sx
-            _ddy = _ey - _sy
-            _ln = np.sqrt(_ddx * _ddx + _ddy * _ddy)
-            _valid &= _ln >= 1
-            _ppx = np.zeros_like(_ln)
-            _ppy = np.zeros_like(_ln)
-            _ppx[_valid] = -_ddy[_valid] / _ln[_valid]
-            _ppy[_valid] = _ddx[_valid] / _ln[_valid]
-            # Store results
-            for k in range(len(_bpairs)):
-                ai_k, aj_k = _bpairs[k]
-                if _valid[k]:
-                    g = (float(_sx[k]), float(_sy[k]), float(_ex[k]), float(_ey[k]), float(_ppx[k]), float(_ppy[k]))
-                    bond_geom[(ai_k, aj_k)] = g
-                    bond_geom[(aj_k, ai_k)] = (
-                        float(_ex[k]),
-                        float(_ey[k]),
-                        float(_sx[k]),
-                        float(_sy[k]),
-                        float(-_ppx[k]),
-                        float(-_ppy[k]),
-                    )
-                else:
-                    bond_geom[(ai_k, aj_k)] = bond_geom[(aj_k, ai_k)] = None
+        for lx1, ly1, lx2, ly2, w, shade, dash in segments:
+            _emit_line(
+                lx1,
+                ly1,
+                lx2,
+                ly2,
+                w,
+                color,
+                px,
+                py,
+                shade=shade,
+                op_attr=op_attr,
+                dash=dash,
+                by_element=by_element,
+                ci_hex=ci_hex,
+                cj_hex=cj_hex,
+                ri_vdw=_ri_vdw,
+                rj_vdw=_rj_vdw,
+                fi=_fi,
+                fj=_fj,
+                stroke_i=_si,
+                stroke_j=_sj,
+                stroke_w=_stroke_width,
+                phase=phase,
+            )
+
+    # Project canonical edge directions once, then schedule each edge at its
+    # back atom. Outline and fill consume the same depth-ordered schedule.
+    bond_schedule: dict[
+        int, list[tuple[int, BondAppearance, tuple[float, float, float, float, float, float] | None, str]]
+    ] = {}
+    if bonds:
+        _bi = np.array([i for i, _, _ in bonds])
+        _bj = np.array([j for _, j, _ in bonds])
+        # Vectorized 3D geometry
+        _rij = pos[_bj] - pos[_bi]  # (nb, 3)
+        _dist = np.sqrt((_rij * _rij).sum(axis=1))  # (nb,)
+        _valid = _dist > 1e-6
+        _d = np.zeros_like(_rij)
+        _d[_valid] = _rij[_valid] / _dist[_valid, None]
+        _ri = radii[_bi]
+        _rj = radii[_bj]
+        _start = pos[_bi] + _d * (_ri * 0.9)[:, None]
+        _end = pos[_bj] - _d * (_rj * 0.9)[:, None]
+        _dot_check = ((_end - _start) * _d).sum(axis=1)
+        _valid &= _dot_check > 0
+        # Vectorized 2D projection
+        _sx = canvas_w / 2 + scale * (_start[:, 0] - cx)
+        _sy = canvas_h / 2 - scale * (_start[:, 1] - cy)
+        _ex = canvas_w / 2 + scale * (_end[:, 0] - cx)
+        _ey = canvas_h / 2 - scale * (_end[:, 1] - cy)
+        _ddx = _ex - _sx
+        _ddy = _ey - _sy
+        _ln = np.sqrt(_ddx * _ddx + _ddy * _ddy)
+        _valid &= _ln >= 1
+        _ppx = np.zeros_like(_ln)
+        _ppy = np.zeros_like(_ln)
+        _ppx[_valid] = -_ddy[_valid] / _ln[_valid]
+        _ppy[_valid] = _ddx[_valid] / _ln[_valid]
+        for k, (first, second, attrs) in enumerate(bonds):
+            if first == second or first in hidden or second in hidden or attrs.opacity < 0.01:
+                continue
+            g = (
+                (float(_sx[k]), float(_sy[k]), float(_ex[k]), float(_ey[k]), float(_ppx[k]), float(_ppy[k]))
+                if _valid[k]
+                else None
+            )
+            back, front = first, second
+            if _z_rank[first] > _z_rank[second]:
+                back, front = second, first
+                if g is not None:
+                    x1, y1, x2, y2, px, py = g
+                    g = (x2, y2, x1, y1, -px, -py)
+            # Discs split outline/fill around the atom; skeletal glyphs run once.
+            fill_phase = (
+                "fill"
+                if not attrs.config.skeletal_style and atoms[first].atom_scale > 0 and atoms[second].atom_scale > 0
+                else "both"
+            )
+            bond_schedule.setdefault(back, []).append((front, attrs, g, fill_phase))
+        for outgoing in bond_schedule.values():
+            outgoing.sort(key=lambda bond: _z_rank[bond[0]])
 
     _molecule_insert_idx = len(svg)
-
-    # With atom discs at both ends: outline before atom, fill after — disc
-    # masks the central join.  Without (atom_scale==0 at either end): the
-    # outline goes to one back-layer below the bonds, joint hidden by fills.
-    def _bond_interleaved(ai_b: int, aj_b: int) -> bool:
-        return _atom_scale_per[ai_b] > 0 and _atom_scale_per[aj_b] > 0
 
     # Interlocking primary atom spheres (--config vdw): pre-compute the
     # visibility polygon for each atom that 2D-overlaps a neighbour.  Atoms
@@ -1606,11 +1230,14 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
         if hidden:
             _il_radii[list(hidden)] = 0.0
         _atom_polys = compute_interlock_polygons(pos, _il_radii, samples=cfg.vdw_interlock_samples)
-    for idx, ai in enumerate(z_order):
+    for ai in z_order:
         # Flush all vectors whose origin depth <= this atom's depth.  The hidden
         # check is intentionally after the flush so hidden atoms still act as
         # depth markers, keeping vector z-ordering correct.
-        while _pv_pos < len(_pending_vecs) and _vec_origins[_pending_vecs[_pv_pos]][2] <= pos[ai][2]:
+        while (
+            _pv_pos < len(_pending_vecs)
+            and _vec_origins[_pending_vecs[_pv_pos]][2] <= pos[ai][2] + _vec_depth_tolerance
+        ):
             vi = _pending_vecs[_pv_pos]
             va = cfg.vectors[vi]
             if not va.draw_on_top:
@@ -1642,67 +1269,21 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             _drain_overlays(float(pos[ai][2]))
 
         is_image = _is_image[ai]
-        # Outgoing bonds to deeper atoms, sorted shallowest-last so front
-        # bonds paint on top at crossings.  Resolved once; the interleaved
-        # path consumes it twice (outline, then fill).
-        _outgoing_bonds: list[tuple[int, _BondAttrs, float]] = []
-        if not cfg.hide_bonds and bw > 0:
-            for aj_int in bond_adj.get(ai, ()):
-                if aj_int in hidden or _z_rank[aj_int] <= idx:
-                    continue
-                battrs = bonds[(ai, aj_int)]
-                _aj_image = _is_image[aj_int]
-                _aj_struct_op = struct_opacities[aj_int] if not _aj_image else None
-                _ai_struct_op = struct_opacities[ai]
-                if is_image or _aj_image:
-                    bond_op = cfg.periodic_image_opacity
-                elif _ai_struct_op is not None or _aj_struct_op is not None:
-                    bond_op = min(v for v in (_ai_struct_op, _aj_struct_op) if v is not None)
-                else:
-                    bond_op = 1.0
-                _diff_op = _diffuse_op.get((ai, aj_int))
-                if _diff_op is not None:
-                    bond_op = min(bond_op, _diff_op)
-                if bond_op < 0.01:
-                    continue
-                _outgoing_bonds.append((aj_int, battrs, bond_op))
-            _outgoing_bonds.sort(key=lambda b: _z_rank[b[0]])
+        _outgoing_bonds = bond_schedule.get(ai, ())
 
         # Phase 1 — outlines first; atom disc next will mask the central join.
-        if _outgoing_bonds:
-            for aj_int, battrs, bond_op in _outgoing_bonds:
-                if not _bond_interleaved(ai, aj_int):
-                    continue
-                add_bond(
-                    ai,
-                    aj_int,
-                    battrs.order,
-                    battrs.style,
-                    opacity=bond_op,
-                    color_override=battrs.color,
-                    width_override=battrs.width,
-                    outline_width_override=battrs.outline_width,
-                    outline_color_override=battrs.outline_color,
-                    phase="outline",
-                )
+        for aj_int, battrs, geometry, fill_phase in _outgoing_bonds:
+            if fill_phase == "fill":
+                add_bond(ai, aj_int, battrs, geometry, phase="outline")
 
         xi, yi = _px[ai], _py[ai]
-        if is_image:
-            atom_op = cfg.periodic_image_opacity
-        elif struct_opacities[ai] is not None:
-            atom_op = struct_opacities[ai]
-        else:
-            atom_op = 1.0
-        # Per-atom fill override: composes multiplicatively with whatever is above
-        # so fading a specific atom on a half-opaque overlay still fades it further.
-        if _atom_only_op[ai] is not None:
-            atom_op = min(atom_op, _atom_only_op[ai])
+        atom_op = atoms[ai].opacity
         op_attr_atom = f' opacity="{atom_op:.2f}"' if atom_op < 1.0 else ""
 
         # Atom graphics / labels — per-atom config for style regions.
         # NCI centroid nodes ("*") are structural overlays — always use the
         # base config so they stay visible regardless of region styling.
-        acfg = cfg if symbols[ai] == "*" else (_acfg[ai] if _acfg is not None else cfg)
+        acfg = atom_styles[ai]
         _atom_layer_start = len(svg)
         if acfg.skeletal_style:
             if not is_image:
@@ -1724,10 +1305,9 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             # interlock polygon (overlaps a neighbour in 2D), the main fill
             # is a <polygon>; otherwise a <circle>.  Glow stays a circle —
             # it's a blurred background, not a hard silhouette.
-            _sw_ai = _atom_sw[ai] if _atom_sw is not None else sw
-            _grad_ai = _atom_use_grad[ai] if _atom_use_grad is not None else use_grad
-            _stroke_src = struct_stroke_colors[ai] or acfg.atom_stroke_color
-            _stroke_atom = _color_hex[ai] if _stroke_src == "atom" else _stroke_src
+            _sw_ai = _atom_sw[ai]
+            _grad_ai = _atom_use_grad[ai]
+            _stroke_atom = atoms[ai].stroke_color
             dof_attr = f' filter="url(#dof{dof_buckets[ai]})"' if cfg.dof else ""
             _poly_xy = _atom_polys[ai] if _atom_polys is not None else None
             _r_px = radii[ai] * scale
@@ -1784,7 +1364,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 # interlock polygons (anchored at sphere centre, not the
                 # polygon's bounding box), or tube/wire dot fallbacks promoted
                 # to gradient without cfg.gradient being set.
-                if _poly_xy is not None or not use_grad:
+                if _poly_xy is not None or not _atom_use_grad[ai]:
                     stops = _sphere_gradient_stops(
                         colors[ai],
                         acfg,
@@ -1795,16 +1375,34 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                     )
                     grad_id = f"p{ai}"
                     svg.append("  " + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, _r_px)))
-                    fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if use_per_atom_grad else _stroke_atom
-                elif use_per_atom_grad:
-                    grad_id = f"g{ai}"
-                    fs_atom = atom_fog_stroke[ai]
+                    fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if cfg.fog else _stroke_atom
                 else:
-                    gid_suffix = f"{a_nums[ai]}_{_color_hex[ai][1:]}"
-                    if _acfg is not None:
-                        gid_suffix += f"_{id(acfg) & 0xFFFF:04x}"
-                    grad_id = f"g{gid_suffix}"
-                    fs_atom = _stroke_atom
+                    fog_amount = fog_f[ai] if cfg.fog else 0.0
+                    key = (
+                        _color_hex[ai],
+                        acfg.hue_shift_factor,
+                        acfg.light_shift_factor,
+                        acfg.saturation_shift_factor,
+                        acfg.atom_gradient_strength,
+                        acfg.gradient,
+                        acfg.gradient_bands,
+                        fog_amount,
+                    )
+                    grad_id = atom_material_ids.get(key)
+                    if grad_id is None:
+                        grad_id = f"g{len(atom_material_ids)}"
+                        atom_material_ids[key] = grad_id
+                        stops = _sphere_gradient_stops(
+                            colors[ai],
+                            acfg,
+                            acfg.atom_gradient_strength,
+                            fog_color=fog_col if cfg.fog else None,
+                            fog_factor=fog_amount,
+                        )
+                        atom_material_defs.append(
+                            "    " + _sphere_gradient_def(grad_id, stops, banded=acfg.gradient == "bands")
+                        )
+                    fs_atom = blend_fog(atoms[ai].stroke_color, fog_col, fog_amount) if cfg.fog else _stroke_atom
                 svg.append(
                     f"  {_shape_geom} "
                     f'fill="url(#{grad_id})" stroke="{fs_atom}" stroke-width="{_sw_ai:.1f}"{op_attr_atom}{dof_attr}/>'
@@ -1839,20 +1437,8 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
 
         # Phase 2 — fills on top of the atom disc (stick-into-ball).  No
         # disc: phase="both" also emits the back-layer outline.
-        for aj_int, battrs, bond_op in _outgoing_bonds:
-            _fill_phase = "fill" if _bond_interleaved(ai, aj_int) else "both"
-            add_bond(
-                ai,
-                aj_int,
-                battrs.order,
-                battrs.style,
-                opacity=bond_op,
-                color_override=battrs.color,
-                width_override=battrs.width,
-                outline_width_override=battrs.outline_width,
-                outline_color_override=battrs.outline_color,
-                phase=_fill_phase,
-            )
+        for aj_int, battrs, geometry, fill_phase in _outgoing_bonds:
+            add_bond(ai, aj_int, battrs, geometry, phase=fill_phase)
 
     # Insert edge stroke shadow layer at the base of the molecule group
     if _bond_outline_layer:
@@ -1925,38 +1511,35 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
         svg.extend(esp_surface_svg(cfg.esp_surface, scale, cx, cy, canvas_w, canvas_h, cfg.surface_opacity))
 
     # VdW surface overlay — on top of molecule, group opacity for proper occlusion
-    if vdw_set is not None:
+    if vdw_set:
         svg.append(f'  <g opacity="{cfg.vdw_opacity}">')
         # Interlocking: compute visibility polygons once for the active VdW set,
         # then per atom emit polygon (overlap) or <circle> (singleton).
         _interlock_polys: list[np.ndarray | None] | None = None
         if cfg.vdw_interlocking and vdw_set:
-            # Drop out-of-range indices (the --vdw selector can return graph IDs
-            # outside the in-memory position array).
-            _active = np.fromiter((ai for ai in sorted(vdw_set) if 0 <= ai < n), dtype=np.intp)
+            _active = np.array(sorted(vdw_set), dtype=np.intp)
             if _active.size:
-                _vdw_r3d = raw_vdw_sphere[_active] * cfg.vdw_scale
+                _vdw_r3d = vdw_radii[_active]
                 _polys_sub = compute_interlock_polygons(pos[_active], _vdw_r3d, samples=cfg.vdw_interlock_samples)
                 _interlock_polys = [None] * n
                 for k, ai in enumerate(_active.tolist()):
                     _interlock_polys[ai] = _polys_sub[k]
-        # Independent overlay outline: vdw_outline_width / vdw_outline_color
-        # fall back to atom_stroke_width / atom_stroke_color when None.
-        _vdw_sw_raw = cfg.vdw_outline_width if cfg.vdw_outline_width is not None else cfg.atom_stroke_width
-        _vdw_sw = _vdw_sw_raw * scale_ratio
+        # Overlay width is bound; its colour keeps the independent global fallback.
         _vdw_sc = cfg.vdw_outline_color if cfg.vdw_outline_color is not None else cfg.atom_stroke_color
         _vdw_grad_counter = itertools.count()
+        vdw_material_ids: dict[str, str] = {}
         for ai in z_order:
             if ai not in vdw_set:
                 continue
+            _vdw_sw = atoms[ai].vdw_stroke_width * scale_ratio
             stroke_attr = ""
             if _vdw_sw > 0:
                 _stroke_col = _color_hex[ai] if _vdw_sc == "atom" else _vdw_sc
                 stroke_attr = f' stroke="{_stroke_col}" stroke-width="{_vdw_sw:.1f}" stroke-linejoin="round"'
             poly = _interlock_polys[ai] if _interlock_polys is not None else None
             if poly is not None:
-                xi, yi = _proj(pos[ai], scale, cx, cy, canvas_w, canvas_h)
-                vr = raw_vdw_sphere[ai] * cfg.vdw_scale * scale
+                xi, yi = project_point(pos[ai], scale, cx, cy, canvas_w, canvas_h)
+                vr = vdw_radii[ai] * scale
                 xs = canvas_w / 2 + scale * (poly[:, 0] - cx)
                 ys = canvas_h / 2 - scale * (poly[:, 1] - cy)
                 if cfg.gradient == "bands":
@@ -1978,19 +1561,24 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                     pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
                     svg.append(f'    <polygon points="{pts}" fill="url(#{gid})"{stroke_attr}/>')
             else:
-                vr = raw_vdw_sphere[ai] * cfg.vdw_scale * scale
-                xi, yi = _proj(pos[ai], scale, cx, cy, canvas_w, canvas_h)
-                fill = f"url(#vg{a_nums[ai]})"
-                svg.append(f'    <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{vr:.1f}" fill="{fill}"{stroke_attr}/>')
+                color = _color_hex[ai]
+                gid = vdw_material_ids.get(color)
+                if gid is None:
+                    gid = f"vg{len(vdw_material_ids)}"
+                    vdw_material_ids[color] = gid
+                    stops = _sphere_gradient_stops(colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True)
+                    definition = _sphere_gradient_def(gid, stops, banded=cfg.gradient == "bands")
+                    svg.append(f"    <defs>{definition}</defs>")
+                vr = vdw_radii[ai] * scale
+                xi, yi = project_point(pos[ai], scale, cx, cy, canvas_w, canvas_h)
+                svg.append(f'    <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{vr:.1f}" fill="url(#{gid})"{stroke_attr}/>')
         svg.append("  </g>")
 
     # --- Annotations (bond/angle/dihedral/custom labels, always on top) ---
     has_annotations = bool(cfg.annotations)
     if has_annotations:
         svg.extend(
-            _annotations_svg(
-                graph, cfg, pos, hidden, scale, cx, cy, canvas_w, canvas_h, fog_f, fog_col, bw, fs_label, radii
-            )
+            _annotations_svg(cfg, pos, hidden, scale, cx, cy, canvas_w, canvas_h, fog_f, fog_col, bw, fs_label, radii)
         )
 
     # --- Final pass: Vectors with draw_on_top=True ---
@@ -2029,6 +1617,8 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             )
         )
 
+    if atom_material_defs:
+        svg[_atom_defs_index:_atom_defs_index] = ["  <defs>", *atom_material_defs, "  </defs>"]
     svg.append("</svg>")
     raw = "\n".join(svg)
     # Prefix document-global SVG IDs so notebook outputs cannot affect one another.
@@ -2043,38 +1633,6 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-
-
-def _compute_aromatic_rings(
-    graph,
-    bonds: dict[tuple[int, int], _BondAttrs],
-) -> list[set[int]]:
-    """Return list of aromatic ring atom index sets, with fallback when graph has no ring data.
-
-    If the graph has ``aromatic_rings``, use it. If any bond with order in (1.3, 1.7)
-    is not covered by those rings, build an aromatic subgraph and use minimum_cycle_basis.
-    """
-    aromatic_rings = [set(r) for r in graph.graph.get("aromatic_rings", [])]
-    aromatic_ring_edges = set()
-    for ring in aromatic_rings:
-        rl = list(ring)
-        for ii in range(len(rl)):
-            for jj in range(ii + 1, len(rl)):
-                if (rl[ii], rl[jj]) in bonds or (rl[jj], rl[ii]) in bonds:
-                    aromatic_ring_edges.add((min(rl[ii], rl[jj]), max(rl[ii], rl[jj])))
-    missing = False
-    for (i, j), attrs in bonds.items():
-        if i < j and 1.3 < attrs.order < 1.7 and (i, j) not in aromatic_ring_edges:
-            missing = True
-            break
-    if missing:
-        arom_g = nx.Graph()
-        for (i, j), attrs in bonds.items():
-            if i < j and 1.3 < attrs.order < 1.7:
-                arom_g.add_edge(i, j)
-        if arom_g.number_of_edges() > 0:
-            aromatic_rings = [set(c) for c in nx.minimum_cycle_basis(arom_g)]
-    return aromatic_rings
 
 
 def _draw_arrow_svg(
@@ -2101,8 +1659,8 @@ def _draw_arrow_svg(
     is long enough to draw a proper arrowhead, where it is centred on the
     arrowhead tip.
     """
-    ox, oy = _proj(tail3d, scale, cx, cy, cw, ch)
-    tx, ty = _proj(tip3d, scale, cx, cy, cw, ch)
+    ox, oy = project_point(tail3d, scale, cx, cy, cw, ch)
+    tx, ty = project_point(tip3d, scale, cx, cy, cw, ch)
     dx, dy = tx - ox, ty - oy
     px_len = (dx * dx + dy * dy) ** 0.5
     arr = max(lw * 3.5, 7.0)
@@ -2154,39 +1712,6 @@ def _draw_arrow_svg(
             )
 
 
-def _fit_canvas(pos, radii, cfg, extra_lo=None, extra_hi=None):
-    """Scale + center so molecule fits canvas with tight aspect ratio."""
-    pad = radii.max() if len(radii) else 0
-    lo = pos[:, :2].min(axis=0) - pad
-    hi = pos[:, :2].max(axis=0) + pad
-    if extra_lo is not None:
-        lo = np.minimum(lo, extra_lo)
-    if extra_hi is not None:
-        hi = np.maximum(hi, extra_hi)
-    spans = hi - lo  # [x_span, y_span]
-    if cfg.fixed_span is not None:
-        max_span = cfg.fixed_span
-    else:
-        max_span = max(spans.max(), 1e-6)
-    scale = (cfg.canvas_size - 2 * cfg.padding) / max_span
-    if cfg.fixed_span is not None:
-        # GIF mode: keep canvas square for consistent framing
-        w = h = cfg.canvas_size
-    else:
-        # Static: crop to molecule aspect ratio
-        w = int(spans[0] * scale + 2 * cfg.padding)
-        h = int(spans[1] * scale + 2 * cfg.padding)
-    if cfg.fixed_center is not None:
-        return scale, cfg.fixed_center[0], cfg.fixed_center[1], w, h
-    center = (lo + hi) / 2
-    return scale, center[0], center[1], w, h
-
-
-def _proj(p, scale, cx, cy, cw, ch):
-    """3D position → 2D pixel coordinates (y-flipped for SVG)."""
-    return cw / 2 + scale * (p[0] - cx), ch / 2 - scale * (p[1] - cy)
-
-
 def _text_svg(x: float, y: float, text: str, font_size: float, color: str, *, halo: bool = True) -> str:
     """SVG <text> element, bold, with optional white halo for legibility over bond lines.
 
@@ -2212,7 +1737,6 @@ _DIHEDRAL_PALETTE = ["#984ea3", "#458f41", "#3177b0", "#a72d2f", "#A46424"]
 
 
 def _annotations_svg(
-    graph,
     cfg: RenderConfig,
     pos: np.ndarray,
     hidden: set,
@@ -2237,7 +1761,7 @@ def _annotations_svg(
     dihedral_idx = 0
     for ann in cfg.annotations:
         if isinstance(ann, AtomValueLabel):
-            xi, yi = _proj(pos[ann.index], scale, cx, cy, canvas_w, canvas_h)
+            xi, yi = project_point(pos[ann.index], scale, cx, cy, canvas_w, canvas_h)
             if ann.on_atom:
                 # NB: overlaps with --idx labels which also render at (xi, yi);
                 # use on_atom=False (--stereo label) when combining with --idx.
@@ -2247,10 +1771,10 @@ def _annotations_svg(
 
         elif isinstance(ann, BondLabel):
             mi = (pos[ann.i] + pos[ann.j]) / 2
-            mx, my = _proj(mi, scale, cx, cy, canvas_w, canvas_h)
+            mx, my = project_point(mi, scale, cx, cy, canvas_w, canvas_h)
             # Perpendicular offset so label doesn't overlap bond line
-            xi, yi = _proj(pos[ann.i], scale, cx, cy, canvas_w, canvas_h)
-            xj, yj = _proj(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
+            xi, yi = project_point(pos[ann.i], scale, cx, cy, canvas_w, canvas_h)
+            xj, yj = project_point(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
             dx, dy = xj - xi, yj - yi
             ln = (dx * dx + dy * dy) ** 0.5
             bl_off = fs * cfg.label_offset
@@ -2261,9 +1785,9 @@ def _annotations_svg(
             svg.append(_text_svg(mx + px_off, my + py_off, ann.text, fs, col))
 
         elif isinstance(ann, AngleLabel):
-            xi, yi = _proj(pos[ann.i], scale, cx, cy, canvas_w, canvas_h)
-            xj, yj = _proj(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
-            xk, yk = _proj(pos[ann.k], scale, cx, cy, canvas_w, canvas_h)
+            xi, yi = project_point(pos[ann.i], scale, cx, cy, canvas_w, canvas_h)
+            xj, yj = project_point(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
+            xk, yk = project_point(pos[ann.k], scale, cx, cy, canvas_w, canvas_h)
 
             # 2D vectors from center j toward i and k
             vi = np.array([xi - xj, yi - yj])
@@ -2311,8 +1835,8 @@ def _annotations_svg(
             # Draw 3 segments: i-j, j-k, k-m, each fog-blended by segment midpoint depth
             atoms_seq = [ann.i, ann.j, ann.k, ann.m]
             for seg_a, seg_b in itertools.pairwise(atoms_seq):
-                xa, ya = _proj(pos[seg_a], scale, cx, cy, canvas_w, canvas_h)
-                xb, yb = _proj(pos[seg_b], scale, cx, cy, canvas_w, canvas_h)
+                xa, ya = project_point(pos[seg_a], scale, cx, cy, canvas_w, canvas_h)
+                xb, yb = project_point(pos[seg_b], scale, cx, cy, canvas_w, canvas_h)
                 seg_col = seg_color
                 if cfg.fog:
                     avg_fog = (fog_f[seg_a] + fog_f[seg_b]) / 2
@@ -2325,9 +1849,9 @@ def _annotations_svg(
 
             # Text near j-k midpoint, perpendicular offset opposite to BondLabel
             mid_jk = (pos[ann.j] + pos[ann.k]) / 2
-            mx, my = _proj(mid_jk, scale, cx, cy, canvas_w, canvas_h)
-            xj2, yj2 = _proj(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
-            xk2, yk2 = _proj(pos[ann.k], scale, cx, cy, canvas_w, canvas_h)
+            mx, my = project_point(mid_jk, scale, cx, cy, canvas_w, canvas_h)
+            xj2, yj2 = project_point(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
+            xk2, yk2 = project_point(pos[ann.k], scale, cx, cy, canvas_w, canvas_h)
             ddx, ddy = xk2 - xj2, yk2 - yj2
             dln = (ddx * ddx + ddy * ddy) ** 0.5
             doff = fs * cfg.label_offset * 0.5
@@ -2339,18 +1863,7 @@ def _annotations_svg(
 
         elif isinstance(ann, CentroidLabel):
             centroid = pos[list(ann.atoms)].mean(axis=0)
-            cx2, cy2 = _proj(centroid, scale, cx, cy, canvas_w, canvas_h)
+            cx2, cy2 = project_point(centroid, scale, cx, cy, canvas_w, canvas_h)
             svg.append(_text_svg(cx2, cy2, ann.text, fs, col))
 
     return svg
-
-
-def _ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h):
-    """Which perpendicular side (+1/-1) of the bond faces the aromatic ring center."""
-    for ring in aromatic_rings:
-        if ai in ring and aj in ring:
-            centroid = pos[list(ring)].mean(axis=0)
-            rcx, rcy = _proj(centroid, scale, cx, cy, canvas_w, canvas_h)
-            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
-            return 1 if px * (rcx - mx) + py * (rcy - my) > 0 else -1
-    return 1

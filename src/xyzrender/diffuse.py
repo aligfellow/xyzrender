@@ -52,6 +52,7 @@ def diffuse_frames(
     Each frame dict includes a ``"bond_opacities"`` mapping
     ``{(i,j): float}`` for bonds whose current length exceeds the
     equilibrium length — the renderer uses this to fade stretched bonds.
+    The input is a prepared drawing graph with nodes ordered ``0..n-1``.
     """
     _sigma = 4.0
     _radial_bias = 0.5

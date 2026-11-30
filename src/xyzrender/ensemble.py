@@ -108,7 +108,6 @@ def _move_ensemble(
     """
     result = copy.copy(ensemble)
     result.positions = pose.points(ensemble.positions)
-    result._poses = tuple(frame_pose.then(pose) for frame_pose in ensemble._poses)
     if ensemble.conformer_graphs is not None:
         result.conformer_graphs = []
         for idx, graph in enumerate(ensemble.conformer_graphs):

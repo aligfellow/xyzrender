@@ -85,15 +85,15 @@ def test_source_volume_retains_known_roll_through_copy_and_filter(atom_count, su
     assert cube.atoms[0][1] == (0.0, 0.0, -(atom_count - 1.0))
     ref = tmp_path / "view.xyz"
     selected.to_xyz(ref)
-    with patch("xyzrender.gif.render_rotation_gif") as worker:
+    with patch("xyzrender.gif._render_rotation_gif") as worker:
         render_gif(
             selected, gif_rot="y", ref=ref, mo=surface == "mo", dens=surface == "dens", output=tmp_path / "view.gif"
         )
-    payload = worker.call_args.kwargs
-    assert payload[f"{surface}_cube"] is cube
-    assert payload[f"{surface}_params"] is not None
+    (binding,) = worker.call_args.kwargs["surfaces"]
+    assert binding.cube is cube
+    assert isinstance(binding.params, MOParams if surface == "mo" else DensParams)
     np.testing.assert_allclose(
-        payload["_surface_pose"].points(np.eye(3)), np.diag([-1, -1, 1]) + np.array([0, 0, atom_count - 1]), atol=1e-8
+        binding.pose.points(np.eye(3)), np.diag([-1, -1, 1]) + np.array([0, 0, atom_count - 1]), atol=1e-8
     )
 
 
@@ -310,10 +310,15 @@ def test_dens_layers_svg_returns_paths(caffeine_mol, caffeine_dens_cube):
 # ---------------------------------------------------------------------------
 
 
-def test_compute_mo_surface_sets_contours(caffeine_mol, caffeine_homo_cube):
+@pytest.mark.parametrize("blur_sigma", [0.0, 0.8])
+def test_compute_mo_surface_sets_contours(caffeine_mol, caffeine_homo_cube, blur_sigma):
     cfg = RenderConfig(auto_orient=False)
-    compute_mo_surface(caffeine_mol, caffeine_homo_cube, cfg, MOParams())
+    compute_mo_surface(caffeine_mol, caffeine_homo_cube, cfg, MOParams(blur_sigma=blur_sigma))
     assert cfg.mo_contours is not None
+    assert cfg.mo_contours.lobes
+    for lobe in cfg.mo_contours.lobes:
+        assert lobe.loops
+        assert all(np.isfinite(loop).all() for loop in lobe.loops)
 
 
 # ---------------------------------------------------------------------------

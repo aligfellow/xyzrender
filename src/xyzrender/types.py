@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.annotations import Annotation
+    from xyzrender.colors import Color
     from xyzrender.contours import SurfaceContours
     from xyzrender.cube import CubeData
     from xyzrender.esp import ESPSurface
@@ -200,6 +201,22 @@ class SourceFrame:
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class VibrationFrames:
+    """Admitted generated frames and their frequency/reference correspondence.
+
+    Canonical sources stay read-only while the model carries the known view.
+    ``frame_request`` retains the requested sample count, which XYZ inputs may
+    ignore, so reuse never mistakes a differently requested generation.
+    """
+
+    mode: int
+    reference_idx: int
+    sources: tuple[SourceInput, ...]
+    frequencies: tuple[float, ...] | None
+    frame_request: int | None
+
+
 @dataclass
 class EnsembleFrames:
     """Per-conformer data for an ensemble loaded with ``load(ensemble=True)``.
@@ -214,7 +231,7 @@ class EnsembleFrames:
     positions:
         Stacked conformer positions, shape ``(n_conformers, n_atoms, 3)``.
         Frames use model coordinates after the requested alignment/view.
-        Canonical source records and known per-frame poses remain separate.
+        Canonical source records retain the collection preparation inputs.
         Contiguous memory allows vectorised rotation across all conformers
         simultaneously (single matmul for GIF frames).
     colors:
@@ -239,7 +256,6 @@ class EnsembleFrames:
     _auto_align: bool = field(default=True, init=False, repr=False, compare=False)
     _align_atoms: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
     _nci_types: frozenset[str] | None = field(default=frozenset(), init=False, repr=False, compare=False)
-    _poses: tuple[RigidTransform, ...] = field(default=(), init=False, repr=False, compare=False)
 
 
 @dataclass
@@ -264,6 +280,9 @@ class Molecule:
     ensemble: EnsembleFrames | None = None
     _source_frame: SourceFrame | None = field(default=None, init=False, repr=False, compare=False)
     _input: SourceInput | None = field(default=None, init=False, repr=False, compare=False)
+    _trajectory_sources: tuple[SourceInput, ...] = field(default=(), init=False, repr=False, compare=False)
+    _trajectory_reference_idx: int = field(default=0, init=False, repr=False, compare=False)
+    _vibration: VibrationFrames | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def lattice(self) -> np.ndarray | None:
@@ -274,7 +293,8 @@ class Molecule:
         """Deep-copy the parts that ``render()`` must not mutate.
 
         Graph and cell_data are deep-copied; cube_data and ensemble frames are
-        read-only after parsing and are shared, as is the parsed source input.
+        read-only after parsing and are shared, as are admitted vibration
+        frames and the parsed source input.
         Encapsulates the contract from
         MEMORY.md (render must never mutate caller's mol).
         """
@@ -319,6 +339,7 @@ class Molecule:
         don't bias the orientation.  Lattice direction vectors and the cell
         origin are rotated together and synced across ``cell_data`` and
         ``graph['lattice']`` / ``graph['lattice_origin']``.
+        Priority pairs identify graph nodes, independently of insertion order.
 
         When *return_transform* is True, returns ``(rot, fit_centroid)`` so a
         caller (e.g. overlay setup) can mirror the same rigid transform onto
@@ -334,8 +355,9 @@ class Molecule:
 
         pos = np.array([self.graph.nodes[i]["position"] for i in node_ids], dtype=float)
         _, fit_mask = self._fit_centroid(node_ids, pos)
-
-        pose = pca_transform(pos, priority_pairs=priority_pairs, fit_mask=fit_mask)
+        rows = {node: row for row, node in enumerate(node_ids)}
+        pairs = [(rows[first], rows[second]) for first, second in priority_pairs] if priority_pairs else None
+        pose = pca_transform(pos, priority_pairs=pairs, fit_mask=fit_mask)
         if tilt_degrees is not None:
             rx = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
             pose = RigidTransform(rx @ pose.rotation, pose.source_center, pose.target_center)
@@ -416,6 +438,87 @@ class Molecule:
         Path(path).write_text("".join(lines))
 
 
+@dataclass(frozen=True)
+class PreparedScene:
+    """Owned molecular geometry and config ready for projection or frame motion."""
+
+    model: Molecule
+    config: RenderConfig
+    legend: ScalarLegend | None
+
+
+@dataclass(frozen=True)
+class ViewPolicy:
+    """Explicit fit semantics retained by the existing public adapters."""
+
+    real_atoms: bool = True
+    ts_priority: bool = False
+    respect_oriented: bool = False
+    min_nodes: int = 1
+
+
+ATOM_APPEARANCE = "_xyzrender_atom_appearance"
+
+BOND_APPEARANCE = "_xyzrender_bond_appearance"
+
+_HIDDEN_HYDROGEN = "_xyzrender_hidden_hydrogen"
+
+
+class _SharedAppearance:
+    def __deepcopy__(self, memo):
+        """Share immutable appearance and its render-owned, read-only style."""
+        return self
+
+
+@dataclass(frozen=True, eq=False)
+class AtomAppearance(_SharedAppearance):
+    """Concrete atom presentation; lengths remain unprojected."""
+
+    identity: int
+    style: RenderConfig
+    color: Color
+    endpoint_hex: str
+    atom_scale: float
+    raw_vdw: float
+    radius: float
+    vdw_radius: float
+    vdw_stroke_width: float
+    stroke_width: float
+    stroke_color: str
+    opacity: float
+    hidden: bool
+    glow: bool
+    vdw: bool
+
+
+@dataclass(frozen=True, eq=False)
+class BondAppearance(_SharedAppearance):
+    """Final drawing order and style, separate from physical bond metadata.
+
+    ``display_only`` identifies an absent edge created by a manual TS/NCI/cmap
+    pair. Existing scientific, global-rule and haptic edges remain structural.
+    """
+
+    order: float
+    style: BondStyle
+    config: RenderConfig
+    color: str | None
+    width: float
+    outline_width: float
+    outline_color: str
+    opacity: float
+    display_only: bool
+
+
+@dataclass(frozen=True, eq=False)
+class ScalarLegend(_SharedAppearance):
+    """One resolved scalar range and palette for the scene."""
+
+    vmin: float
+    vmax: float
+    palette: str
+
+
 # ---------------------------------------------------------------------------
 # Surface parameter defaults — named constants
 # ---------------------------------------------------------------------------
@@ -453,7 +556,7 @@ class MOParams:
     neg_color:
         Color for the negative-phase lobe (hex or CSS4 name).
     blur_sigma:
-        Gaussian blur sigma in 2D grid-cell units applied before upsampling.
+        Gaussian blur sigma in 2D grid-cell units; zero disables smoothing.
     upsample_factor:
         Integer upsampling multiplier applied to the 2D projection grid.
     flat:

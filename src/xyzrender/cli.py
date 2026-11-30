@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import logging
-import math
 import sys
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +20,11 @@ def _basename(input_path: str | None, from_stdin: bool) -> str:
     return Path(input_path).stem
 
 
-def _parse_pairs(s: str) -> list[tuple[int, int]]:
-    """Parse '1-6,3-4' → [(0,5), (2,3)] (1-indexed input → 0-indexed)."""
+def _parse_pairs(s: str, *, one_indexed: bool = False) -> list[tuple[int, int]]:
+    """Parse pairs, retaining public numbering when requested.
+
+    The default converts to the preset/overlay-local zero-based convention.
+    """
     if not s.strip():
         return []
     pairs = []
@@ -37,7 +39,7 @@ def _parse_pairs(s: str) -> list[tuple[int, int]]:
             a, b = int(tokens[0].strip()), int(tokens[1].strip())
         except ValueError as e:
             raise ValueError(f"Invalid pair {segment!r}: atom indices must be integers (e.g. 1-6,3-4)") from e
-        pairs.append((a - 1, b - 1))
+        pairs.append((a, b) if one_indexed else (a - 1, b - 1))
     return pairs
 
 
@@ -578,7 +580,7 @@ def main() -> None:
     )
     ov_g.add_argument(
         "--overlay-ts-bond",
-        default="",
+        default=None,
         dest="overlay_ts_bond",
         help='Manual TS bond pair(s) on the overlay, 1-indexed in the overlay\'s atom list: "1-6,3-4"',
     )
@@ -619,7 +621,7 @@ def main() -> None:
     ts_g = p.add_argument_group("transition state / NCI")
     ts_g.add_argument("--ts", action="store_true", dest="ts_detect", help="Auto-detect TS bonds via graphRC")
     ts_g.add_argument("--ts-frame", type=int, default=0, help="TS reference frame for graphRC (0-indexed)")
-    ts_g.add_argument("--ts-bond", default="", help='Manual TS bond pair(s), 1-indexed: "1-6,3-4"')
+    ts_g.add_argument("--ts-bond", default=None, help='Manual TS bond pair(s), 1-indexed: "1-6,3-4"')
     ts_g.add_argument(
         "--ts-color", default=None, help="Flat colour for TS dashes (hex or named); overrides --ts-element"
     )
@@ -651,7 +653,7 @@ def main() -> None:
         dest="nci_detect",
         help="Auto-detect NCIs via xyzgraph; optionally select comma-separated exact types or hb/pi/ion groups",
     )
-    ts_g.add_argument("--nci-bond", default="", help='Manual NCI bond pair(s), 1-indexed: "1-5,2-8"')
+    ts_g.add_argument("--nci-bond", default=None, help='Manual NCI bond pair(s), 1-indexed: "1-5,2-8"')
     ts_g.add_argument(
         "--nci-color", default=None, help="Flat colour for NCI/haptic dots (hex or named); overrides --nci-element"
     )
@@ -1026,10 +1028,15 @@ def main() -> None:
             p.error(str(exc))
 
     from xyzrender import configure_logging
-    from xyzrender.api import load, orient, render, render_gif
-    from xyzrender.config import build_config
-    from xyzrender.readers import load_stdin
-    from xyzrender.types import Molecule
+    from xyzrender.api import (
+        _needs_ts_detection,
+        _resolve_gif_motion,
+        load,
+        orient,
+        render,
+        render_gif,
+    )
+    from xyzrender.config import load_config
 
     configure_logging(verbose=True, debug=args.debug)
 
@@ -1040,69 +1047,31 @@ def main() -> None:
     if args.hy is not None:
         hy_spec = True if args.hy == "" else parse_atom_indices(args.hy, one_indexed=True)
 
-    # Resolve orient flag before build_config so it can be passed in directly
+    # Preserve the input/viewer request; the API owns view resolution.
     _orient: bool | None = args.orient
     if _orient is None and (args.interactive or from_stdin):
         _orient = False
 
-    cfg = build_config(
-        args.config or "default",
-        canvas_size=args.canvas_size,
-        atom_scale=args.atom_scale,
-        bond_width=args.bond_width,
-        atom_stroke_width=args.atom_stroke_width,
-        bond_color=args.bond_color,
-        bond_outline_color=args.bond_outline_color,
-        bond_outline_width=args.bond_outline_width,
-        mo_outline_color=args.mo_outline_color,
-        mo_outline_width=args.mo_outline_width,
-        ts_color=args.ts_color,
-        ts_element=args.ts_element,
-        ts_dash=args.ts_dash,
-        ts_width=args.ts_width,
-        nci_color=args.nci_color,
-        nci_element=args.nci_element,
-        nci_dash=args.nci_dash,
-        nci_width=args.nci_width,
-        background=args.background,
-        transparent=args.transparent,
-        gradient=args.grad,
-        gradient_bands=args.gradient_bands,
-        hue_shift_factor=args.hue_shift_factor,
-        light_shift_factor=args.light_shift_factor,
-        saturation_shift_factor=args.saturation_shift_factor,
-        fog=args.fog,
-        fog_strength=args.fog_strength,
-        fog_color=args.fog_color,
-        bo=args.bo,
-        hy=hy_spec,
-        hide_bonds=args.no_bonds,
-        unbond=_flatten_specs(args.unbond) or None,
-        bond=_flatten_specs(args.bond) or None,
-        no_hy=args.no_hy,
-        orient=_orient,
-        opacity=args.opacity,
-        label_font_size=args.label_size,
-        vdw_opacity=args.vdw_opacity,
-        vdw_scale=args.vdw_scale,
-        atom_gradient_strength=args.atom_gradient_strength,
-        bond_gradient_strength=args.bond_gradient_strength,
-        vdw_gradient_strength=args.vdw_gradient_strength,
-        ts_bonds=_parse_pairs(args.ts_bond),
-        nci_bonds=_parse_pairs(args.nci_bond),
-        vdw_indices=None,
-        show_indices=args.idx is not None,
-        idx_format=args.idx or "sn",
-        cmap_range=tuple(args.cmap_range) if args.cmap_range else None,
-        cmap_palette=args.cmap_palette,
-        cbar=args.cbar,
-        cmap_symm=args.cmap_symm,
+    # Preset data remains unresolved until the API knows the source context.
+    definition = load_config(args.config or "default")
+    definition.update(
+        {
+            key: value
+            for key, value in {
+                "skeletal_label_color": args.skeletal_label_color,
+                "vdw_interlocking": args.vdw_interlocking,
+                "atom_interlocking": args.atom_interlocking,
+                "vdw_outline_width": args.vdw_outline_width,
+                "vdw_outline_color": args.vdw_outline_color,
+                "h_scale": args.h_scale,
+                "vdw_h_scale": args.vdw_h_scale,
+                "cbar_unit": args.cbar_unit,
+            }.items()
+            if value is not None
+        }
     )
-
-    if args.haptic:
-        cfg.haptic = True
-    if args.skeletal_label_color is not None:
-        cfg.skeletal_label_color = args.skeletal_label_color
+    _ts_bonds = None if args.ts_bond is None else _parse_pairs(args.ts_bond, one_indexed=True)
+    _nci_bonds = None if args.nci_bond is None else _parse_pairs(args.nci_bond, one_indexed=True)
 
     # Highlight atoms (multi-group) — convert argparse lists to tuples for render()
     _highlight: list[tuple[str, ...]] | None = None
@@ -1112,28 +1081,9 @@ def main() -> None:
                 p.error(f"--hl takes 1-2 arguments (ATOMS [COLOR]), got {len(entry)}")
         _highlight = [tuple(e) for e in args.hl]
 
-    # Bond coloring
-    if args.bond_by_element is not None:
-        cfg.bond_color_by_element = args.bond_by_element
-    elif args.bond_color is not None:
-        # --bond-color implies uniform colour unless --bond-by-element is explicit
-        cfg.bond_color_by_element = False
-    if args.bond_gradient is not None:
-        cfg.bond_gradient = args.bond_gradient
-
-    # Depth of field
-    if args.dof:
-        cfg.dof = True
-    if args.dof_strength is not None:
-        cfg.dof_strength = args.dof_strength
-    if args.glow_strength is not None:
-        if args.glow_strength < 0:
-            p.error("--glow-strength must be >= 0")
-        cfg.glow_strength = args.glow_strength
-
-    # Per-atom radius scale
-    if args.radius_scale is not None:
-        cfg.radius_scale = [(sel, float(fac)) for sel, fac in args.radius_scale]
+    _radius_scale = (
+        [(selector, float(factor)) for selector, factor in args.radius_scale] if args.radius_scale is not None else None
+    )
 
     # Output path defaults and validation
     base = _basename(args.input, from_stdin)
@@ -1148,36 +1098,21 @@ def main() -> None:
     has_vibration = args.gif_ts or args.gif_vib is not None
     wants_gif = has_vibration or args.gif_rot or args.gif_trj or args.gif_diffuse or args.gif_bounce is not None
 
-    if args.gif_vib is not None and args.gif_vib < 0:
-        p.error("--gif-vib must be a zero-based mode index (an integer >= 0)")
-    if not math.isfinite(args.vib_scale) or args.vib_scale <= 0:
-        p.error("--vib-scale must be finite and > 0")
-    if args.vib_frames is not None and (args.vib_frames <= 0 or args.vib_frames % 4 != 0):
-        p.error("--vib-frames must be a positive multiple of 4")
-    if args.gif_ts and args.gif_vib is not None:
-        p.error("--gif-ts cannot be combined with --gif-vib")
-    if has_vibration and args.gif_trj:
-        p.error("vibration GIF modes cannot be combined with --gif-trj")
-    if args.gif_diffuse and (has_vibration or args.gif_trj):
-        p.error("--gif-diffuse cannot be combined with vibration modes or --gif-trj")
-
-    if args.gif_bounce is not None:
-        _bounce_deg, _bounce_ax = args.gif_bounce
-        if _bounce_deg <= 0:
-            p.error("--gif-bounce must be > 0")
-        if args.gif_trj or args.gif_diffuse:
-            p.error("--gif-bounce cannot be combined with --gif-trj or --gif-diffuse")
-        if args.gif_rot:
-            p.error("--gif-bounce cannot be combined with --gif-rot — set the axis as --gif-bounce DEG,AXIS")
-
-    # --diffuse-rot without --gif-rot implies y-axis rotation
-    if args.gif_diffuse and args.diffuse_rot is not None and not args.gif_rot:
-        args.gif_rot = "y"
-
-    # Warn when SVG-only flags are combined with GIF output
-    annotation_flags_used = args.idx is not None or args.label_specs or args.label
-    if annotation_flags_used and wants_gif:
-        logger.warning("--idx, -l and --label apply to static SVG output only and will not appear in the GIF")
+    motion: dict[str, Any] = {
+        "gif_rot": args.gif_rot or None,
+        "gif_bounce": args.gif_bounce,
+        "gif_trj": args.gif_trj,
+        "gif_ts": args.gif_ts,
+        "gif_vib": args.gif_vib,
+        "gif_diffuse": args.gif_diffuse,
+        "vib_frames": args.vib_frames,
+        "vib_scale": args.vib_scale,
+        "diffuse_rot": args.diffuse_rot,
+    }
+    try:
+        _resolve_gif_motion(**motion)
+    except ValueError as exc:
+        p.error(str(exc))
 
     is_cube = args.input and args.input.endswith((".cube", ".cub"))
 
@@ -1193,6 +1128,8 @@ def main() -> None:
     # Validate --smi / --rebuild usage
     if args.smi and args.input:
         p.error("--smi cannot be combined with a positional input file")
+    if has_vibration and not args.input:
+        p.error("vibration modes require a file input")
     if args.rebuild and args.smi:
         logger.warning("--rebuild has no effect on SMILES input (rdkit bonds are always used)")
 
@@ -1209,7 +1146,11 @@ def main() -> None:
             p.error(f"GIF output must have .gif extension, got: .{gif_ext}")
 
     # --- Load molecule ---
-    needs_ts = (args.ts_detect or args.gif_ts) and not cfg.ts_bonds
+    needs_ts = _needs_ts_detection(
+        args.ts_detect or args.gif_ts,
+        manual_pairs=_ts_bonds,
+        configured_pairs=definition.get("ts_bonds", ()),
+    )
     if is_cube and needs_ts:
         logger.warning(
             "--ts/--gif-ts has no effect with cube files (single geometry, no frequency data). "
@@ -1224,54 +1165,51 @@ def main() -> None:
             multiplicity=args.multiplicity,
             kekule=args.kekule,
             nci_detect=args.nci_detect,
+            unwrap=args.unwrap,
         )
         xyz_path = Path(args.output).with_suffix(".xyz")
         mol.to_xyz(xyz_path, title=args.smi)
         logger.info("3D geometry written to %s", xyz_path)
-    elif from_stdin:
-        graph = load_stdin(charge=args.charge, multiplicity=args.multiplicity, kekule=args.kekule)
-        if args.nci_detect:
-            from xyzrender.readers import detect_nci
-
-            graph = detect_nci(graph, args.nci_detect)
-        mol = Molecule(graph=graph, cube_data=None, cell_data=None, oriented=False)
-    elif not args.input:
+    elif not args.input and not from_stdin:
         p.error("No input file and stdin is a terminal")
     else:
+        source_options: dict[str, Any] = {
+            "charge": args.charge,
+            "multiplicity": args.multiplicity,
+            "kekule": args.kekule,
+            "rebuild": args.rebuild,
+            "mol_frame": args.mol_frame,
+            "ts_frame": args.ts_frame,
+            "nci_detect": args.nci_detect,
+            "cell": args.cell,
+            "quick": args.bo is False,
+            "bohr": True if args.bohr else None,
+            "camera": args.orient is None,
+            "ensemble": args.ensemble,
+            "trajectory": args.gif_trj,
+            "var_atoms": args.var_atoms,
+            "unwrap": args.unwrap,
+            "align_atoms": args.align_atoms,
+            "ensemble_color": args.ensemble_color,
+            "ensemble_opacity": args.opacity,
+            "auto_align": args.align,
+        }
+        source_options = {key: value for key, value in source_options.items() if value is not None}
         try:
             mol = load(
-                args.input,
-                charge=args.charge,
-                multiplicity=args.multiplicity,
-                kekule=args.kekule,
-                rebuild=args.rebuild,
-                mol_frame=args.mol_frame,
-                ts_detect=needs_ts,
-                ts_frame=args.ts_frame,
-                nci_detect=args.nci_detect,
-                cell=args.cell,
-                quick=args.bo is False,
-                bohr=True if args.bohr else None,
-                # Either --orient (PCA) or --no-orient (raw coordinates) is an
-                # explicit request for a frame, so a camera saved in the file
-                # (CJSON modelView) only applies when neither was given.
-                camera=args.orient is None,
-                ensemble=args.ensemble and not needs_ts,
-                align_atoms=args.align_atoms,
-                ensemble_color=args.ensemble_color,
-                ensemble_opacity=args.opacity,
-                auto_align=True if args.align is None else args.align,
+                sys.stdin if from_stdin else args.input,
+                **source_options,
+                ts_detect=needs_ts if args.gif_vib is None else False,
+                vibration_mode=(args.gif_vib if args.gif_vib is not None else 0) if has_vibration else None,
+                vibration_frames=args.vib_frames if has_vibration else None,
             )
+            animation_mol = mol
+            if args.gif_vib is not None and needs_ts:
+                # Explicit static TS analysis and a normal mode are distinct
+                # source requests; each uses the same API-owned load policy.
+                mol = load(args.input, **source_options, ts_detect=True)
         except ValueError as e:
             p.error(str(e))
-
-    # Physical preparation belongs to the API, before selectors or annotations.
-    from xyzrender.api import _prepare_model
-
-    try:
-        mol = _prepare_model(mol, unwrap=args.unwrap)
-    except ValueError as e:
-        p.error(str(e))
 
     if (args.only or args.exclude) and (has_vibration or args.gif_trj):
         p.error("--only/--exclude are not supported with vibration modes or --gif-trj")
@@ -1283,29 +1221,8 @@ def main() -> None:
         except (TypeError, ValueError) as e:
             p.error(str(e))
 
-    # VdW selection is still resolved here; maps, regions and glow go to the API.
-    from xyzrender.selectors import resolve_atom_indices
-
-    if args.vdw is not None:
-        if args.vdw == "":
-            cfg.vdw_indices = []
-        else:
-            cfg.vdw_indices = sorted(resolve_atom_indices(args.vdw, mol.graph))
-    # Interlock + scale flags: only override the preset when the user actually set them.
-    if args.vdw_interlocking is not None:
-        cfg.vdw_interlocking = args.vdw_interlocking
-    if args.atom_interlocking is not None:
-        cfg.atom_interlocking = args.atom_interlocking
-    if args.vdw_outline_width is not None:
-        cfg.vdw_outline_width = args.vdw_outline_width
-    if args.vdw_outline_color is not None:
-        from xyzrender.colors import resolve_color
-
-        cfg.vdw_outline_color = resolve_color(args.vdw_outline_color)
-    if args.h_scale is not None:
-        cfg.h_scale = args.h_scale
-    if args.vdw_h_scale is not None:
-        cfg.vdw_h_scale = args.vdw_h_scale
+    if not has_vibration:
+        animation_mol = mol
 
     # Resolve hull argument string → type for render().
     # Actual detection happens inside render() after crystal images / supercell.
@@ -1340,8 +1257,31 @@ def main() -> None:
             ts_detect=args.overlay_ts,
         )
 
-    if args.overlay_ts_bond:
-        cfg.overlay.ts_bonds = _parse_pairs(args.overlay_ts_bond)
+    overlay_overrides = {}
+    if args.overlay_ts_bond is not None:
+        overlay_overrides["ts_bonds"] = _parse_pairs(args.overlay_ts_bond)
+    if (
+        args.overlay_unbond
+        or args.overlay_bond
+        or args.overlay_show
+        or args.overlay_atom_scale is not None
+        or args.overlay_bond_width is not None
+    ):
+        overlay_overrides.update(
+            {
+                key: value
+                for key, value in {
+                    "unbond": list(args.overlay_unbond),
+                    "bond": list(args.overlay_bond),
+                    "show": list(args.overlay_show),
+                    "atom_scale": args.overlay_atom_scale,
+                    "bond_width": args.overlay_bond_width,
+                }.items()
+                if value is not None
+            }
+        )
+    if overlay_overrides:
+        definition["overlay"] = {**(definition.get("overlay") or {}), **overlay_overrides}
 
     # --- Measurements (terminal output only) ---
     if args.measure is not None:
@@ -1354,49 +1294,15 @@ def main() -> None:
                 p.error(f"--measure: unknown type {m!r} (valid: d, a, t, or omit for all)")
         print_measurements(mol.graph, modes)
 
-    # --- Annotations (store on cfg; render() uses cfg.annotations directly) ---
-    if args.label_specs or args.label:
-        from xyzrender.annotations import parse_annotations
-
-        try:
-            cfg.annotations = parse_annotations(
-                inline_specs=args.label_specs or [],
-                file_path=args.label,
-                graph=mol.graph,
-            )
-        except (ValueError, FileNotFoundError) as e:
-            p.error(str(e))
-
-    # --- Stereochemistry labels ---
+    _stereo: bool | list[str] = False
     if args.stereo is not None:
-        from xyzrender.stereo import STEREO_CLASSES, build_stereo_annotations
-
-        stereo_cls: set[str] | None = None
-        if args.stereo:  # non-empty string → parse classes
-            stereo_cls = {c.strip() for c in args.stereo.split(",")}
-            bad = stereo_cls - STEREO_CLASSES
-            if bad:
-                p.error(
-                    f"Unknown stereo class(es): {', '.join(sorted(bad))}. Valid: {', '.join(sorted(STEREO_CLASSES))}"
-                )
-
-        try:
-            cfg.annotations.extend(build_stereo_annotations(mol.graph, rs_style=args.stereo_style, classes=stereo_cls))
-        except ValueError as e:
-            p.error(str(e))
-
-    if args.cbar_unit:
-        cfg.cbar_unit = args.cbar_unit
+        _stereo = [part.strip() for part in args.stereo.split(",")] if args.stereo else True
 
     # --- align-atoms: pass through as a selector string ---
     # The full selector grammar applies — numeric ranges ("1,2-5"),
     # element symbols ("Fe,P"), and categories ("M", "L", "het") are all
     # resolved per-graph by xyzrender.selectors.resolve_atom_indices.
     _align_atoms: list[int] | str | None = args.align_atoms
-
-    _anchor_atoms: list[int] | None = None
-    if args.anchor:
-        _anchor_atoms = parse_atom_indices(args.anchor, one_indexed=True)
 
     # --- Interactive viewer (operates on the reference frame only) ---
     if args.interactive:
@@ -1411,28 +1317,13 @@ def main() -> None:
             # this is a harmless no-op (Kabsch re-aligns).
             from xyzrender.types import Molecule as _Molecule
 
-            _also = [args.overlay] if isinstance(args.overlay, _Molecule) else None
+            _also = [args.overlay] if isinstance(args.overlay, _Molecule) else []
+            if animation_mol is not mol:
+                _also.append(animation_mol)
             orient(mol, also=_also, viewer=args.viewer)
             if not mol.oriented:
                 sys.exit(1)
 
-    # graphRC's separately requested TS reference still enters through its
-    # analysis boundary; ordinary ensembles were loaded once above.
-    if args.ensemble and needs_ts:
-        mol = load(
-            args.input,
-            ensemble=True,
-            align_atoms=_align_atoms,
-            ensemble_color=args.ensemble_color,
-            ensemble_opacity=args.opacity,
-            auto_align=True if args.align is None else args.align,
-            rebuild=args.rebuild,
-            nci_detect=args.nci_detect,
-            charge=args.charge,
-            multiplicity=args.multiplicity,
-            kekule=args.kekule,
-            reference_mol=mol,
-        )
     # Validate supercell usage: allowed for any input that has a valid lattice.
     if _supercell != (1, 1, 1):
         if mol.cell_data is None:
@@ -1446,207 +1337,159 @@ def main() -> None:
         if lat.shape != (3, 3) or np.allclose(lat, 0.0):
             p.error("--supercell requires a non-zero 3x3 lattice matrix.")
 
-    # Per-atom opacity: validate numeric values up-front, then hand selector specs
-    # to the shared resolver (same path the Python API uses).  Later specs overwrite
-    # earlier ones for atoms that appear in multiple specs.
+    # Convert lexical numbers; selectors remain unresolved API requests.
+    _opacity_specs: list[tuple[str | list[int], float]] | None = None
     if args.atom_opacity is not None:
-        from xyzrender.api import _resolve_atom_opacity
-
-        _specs: list[tuple[str | list[int], float]] = []
-        for sel, val in args.atom_opacity:
+        _opacity_specs = []
+        for selector, value in args.atom_opacity:
             try:
-                _specs.append((sel, float(val)))
-            except ValueError as e:
-                p.error(f"--atom-opacity: value must be a number, got {val!r}: {e}")
-        cfg.atom_opacity = _resolve_atom_opacity(_specs, mol.graph)
+                _opacity_specs.append((selector, float(value)))
+            except ValueError as exc:
+                p.error(f"--atom-opacity: value must be a number, got {value!r}: {exc}")
 
-    # --- Overlay config: fold per-overlay CLI flags onto the preset defaults.
-    # Only built when there's something overlay-specific to say; else None lets
-    # render() keep using cfg.overlay (preset + --overlay-color / --opacity).
-    _overlay_config = None
-    _has_overlay_flags = (
-        args.overlay_unbond
-        or args.overlay_bond
-        or args.overlay_show
-        or args.overlay_atom_scale is not None
-        or args.overlay_bond_width is not None
-    )
-    if _has_overlay_flags:
-        _overlay_config = copy.copy(cfg.overlay)
-        _overlay_config.unbond = list(args.overlay_unbond)
-        _overlay_config.bond = list(args.overlay_bond)
-        _overlay_config.show = list(args.overlay_show)
-        if args.overlay_atom_scale is not None:
-            _overlay_config.atom_scale = args.overlay_atom_scale
-        if args.overlay_bond_width is not None:
-            _overlay_config.bond_width = args.overlay_bond_width
+    common: dict[str, Any] = {
+        "config": definition,
+        "canvas_size": args.canvas_size,
+        "atom_scale": args.atom_scale,
+        "radius_scale": _radius_scale,
+        "bond_width": args.bond_width,
+        "atom_stroke_width": args.atom_stroke_width,
+        "bond_color": args.bond_color,
+        "bond_outline_color": args.bond_outline_color,
+        "bond_outline_width": args.bond_outline_width,
+        "ts_color": args.ts_color,
+        "ts_element": args.ts_element,
+        "ts_dash": args.ts_dash,
+        "ts_width": args.ts_width,
+        "nci_color": args.nci_color,
+        "nci_element": args.nci_element,
+        "nci_dash": args.nci_dash,
+        "nci_width": args.nci_width,
+        "background": args.background,
+        "transparent": args.transparent,
+        "gradient": args.grad,
+        "gradient_bands": args.gradient_bands,
+        "hue_shift_factor": args.hue_shift_factor,
+        "light_shift_factor": args.light_shift_factor,
+        "saturation_shift_factor": args.saturation_shift_factor,
+        "fog": args.fog,
+        "fog_strength": args.fog_strength,
+        "fog_color": args.fog_color,
+        "label_font_size": args.label_size,
+        "vdw_opacity": args.vdw_opacity,
+        "vdw_scale": args.vdw_scale,
+        "atom_gradient_strength": args.atom_gradient_strength,
+        "bond_gradient_strength": args.bond_gradient_strength,
+        "vdw_gradient_strength": args.vdw_gradient_strength,
+        "hide_bonds": args.no_bonds,
+        "unbond": _flatten_specs(args.unbond) or None,
+        "bond": _flatten_specs(args.bond) or None,
+        "haptic": args.haptic,
+        "hy": hy_spec,
+        "no_hy": args.no_hy,
+        "bo": args.bo,
+        "orient": _orient,
+        "ts_bonds": _ts_bonds,
+        "nci_bonds": _nci_bonds,
+        "vdw": True if args.vdw == "" else args.vdw,
+        "idx": (args.idx or "sn") if args.idx is not None else False,
+        "atom_opacity": _opacity_specs,
+        "labels": args.label_specs,
+        "label_file": args.label,
+        "stereo": _stereo,
+        "stereo_style": args.stereo_style,
+        "mol_color": args.mol_color,
+        "highlight": _highlight,
+        "cmap": args.cmap,
+        "bond_cmap": args.bond_cmap,
+        "cmap_range": tuple(args.cmap_range) if args.cmap_range else None,
+        "cmap_palette": args.cmap_palette,
+        "cmap_symm": args.cmap_symm,
+        "cbar": args.cbar,
+        "regions": args.region,
+        "bond_color_by_element": args.bond_by_element,
+        "bond_gradient": args.bond_gradient,
+        "dof": args.dof,
+        "dof_strength": args.dof_strength,
+        "glow": args.glow,
+        "glow_strength": args.glow_strength,
+        "no_cell": args.no_cell,
+        "axes": args.axes,
+        "axis": args.axis,
+        "supercell": _supercell,
+        "ghosts": args.ghosts,
+        "cell_color": args.cell_color,
+        "cell_width": args.cell_width,
+        "ghost_opacity": args.ghost_opacity,
+        "unwrap": args.unwrap,
+        "mo": args.mo,
+        "dens": args.dens,
+        "iso": args.iso,
+        "mo_pos_color": args.mo_colors[0] if args.mo_colors else None,
+        "mo_neg_color": args.mo_colors[1] if args.mo_colors else None,
+        "mo_blur": args.mo_blur,
+        "mo_upsample": args.mo_upsample,
+        "mo_outline_width": args.mo_outline_width,
+        "mo_outline_color": args.mo_outline_color,
+        "flat_mo": args.flat_mo,
+        "dens_color": args.dens_color,
+        "surface_style": args.surface_style,
+        "opacity": args.opacity,
+        "overlay": args.overlay,
+        "overlay_color": args.overlay_color,
+        "align_atoms": _align_atoms,
+        "auto_align": args.align,
+        "vector": args.vector,
+        "vector_scale": args.vector_scale,
+        "hull": _hull_arg,
+        "hull_color": args.hull_color,
+        "hull_opacity": args.hull_opacity,
+        "hull_edge": args.hull_edge,
+        "hull_edge_width_ratio": args.hull_edge_width_ratio,
+        "hull_color_type": args.hull_color_type,
+        "pore": args.pore,
+        "ring_max_size": args.ring_max_size,
+        "ring_min_size": args.ring_min_size,
+        "face_planarity": args.face_planarity,
+        "pore_color": args.pore_color,
+        "pore_opacity": args.pore_opacity,
+        "hide_metals": args.hide_metals,
+        "ref": args.ref,
+    }
 
     # --- Render static SVG ---
     try:
         render(
             mol,
-            config=cfg,
-            mol_color=args.mol_color,
-            highlight=_highlight,
-            cmap=args.cmap,
-            bond_cmap=args.bond_cmap,
-            regions=args.region,
-            no_cell=args.no_cell,
-            axes=args.axes,
-            axis=args.axis,
-            supercell=_supercell,
-            ghosts=args.ghosts,
-            cell_color=args.cell_color,
-            cell_width=args.cell_width,
-            ghost_opacity=args.ghost_opacity,
-            unwrap=args.unwrap,
-            mo=args.mo,
-            dens=args.dens,
+            **common,
             esp=args.esp,
             nci=args.nci_surf,
-            iso=args.iso,
-            mo_pos_color=args.mo_colors[0] if args.mo_colors else None,
-            mo_neg_color=args.mo_colors[1] if args.mo_colors else None,
-            mo_blur=args.mo_blur,
-            mo_upsample=args.mo_upsample,
-            mo_outline_width=args.mo_outline_width,
-            mo_outline_color=args.mo_outline_color,
-            flat_mo=args.flat_mo,
-            dens_color=args.dens_color,
             nci_mode=args.nci_mode,
-            surface_style=args.surface_style,
-            opacity=args.opacity,
-            overlay=args.overlay,
-            overlay_color=args.overlay_color,
-            overlay_config=_overlay_config,
-            align_atoms=_align_atoms,
-            auto_align=args.align,  # None = preset default; True/False = explicit override
-            vector=args.vector,
-            vector_scale=args.vector_scale,
-            glow=args.glow,
-            glow_strength=args.glow_strength,
-            hull=_hull_arg,
-            hull_color=args.hull_color,
-            hull_opacity=args.hull_opacity,
-            hull_edge=args.hull_edge,
-            hull_edge_width_ratio=args.hull_edge_width_ratio,
-            hull_color_type=args.hull_color_type,
-            pore=args.pore,
-            ring_max_size=args.ring_max_size,
-            ring_min_size=args.ring_min_size,
-            face_planarity=args.face_planarity,
-            pore_color=args.pore_color,
-            pore_opacity=args.pore_opacity,
-            hide_metals=args.hide_metals,
-            bo=args.bo,
             output=args.output,
-            ref=args.ref,
         )
     except (ValueError, FileNotFoundError) as e:
         p.error(str(e))
 
     # --- GIF output ---
     if wants_gif:
-        _bounce_axis = args.gif_bounce[1] if args.gif_bounce is not None else None
-        if args.gif_rot or _bounce_axis:
-            from xyzrender.gif import ROTATION_AXES
-
-            for _flag, _ax in (("--gif-rot", args.gif_rot), ("--gif-bounce axis", _bounce_axis)):
-                if not _ax or _ax in ROTATION_AXES:
-                    continue
-                _test_ax = _ax.lstrip("-")
-                if not (_test_ax.isdigit() and len(_test_ax) >= 3 and mol.cell_data is not None):
-                    p.error(
-                        f"Invalid {_flag} value: {_ax!r} "
-                        f"(valid: {', '.join(ROTATION_AXES)}, or 3-digit hkl for crystal inputs)"
-                    )
-
-        if args.ensemble and args.gif_rot:
-            # Ensemble rotation GIF: use the pre-built ensemble Molecule.
-            mol_or_path = mol
-        else:
-            mol_or_path: str | Molecule = args.input if (has_vibration or args.gif_trj) else mol
-        # Trajectory annotations must not request rotation.
-        _ref_graph = mol.graph if (has_vibration or (args.gif_trj and mol.oriented)) else None
         try:
             render_gif(
-                mol_or_path,
-                config=cfg,
-                mol_color=args.mol_color,
-                highlight=_highlight,
-                cmap=args.cmap,
-                bond_cmap=args.bond_cmap,
-                regions=args.region,
-                gif_rot=args.gif_rot or None,
-                gif_bounce=args.gif_bounce,
-                gif_trj=args.gif_trj,
-                gif_ts=args.gif_ts,
-                gif_vib=args.gif_vib,
-                gif_diffuse=args.gif_diffuse,
+                animation_mol,
+                **common,
+                **motion,
                 diffuse_frames=args.diffuse_frames,
                 diffuse_noise=args.diffuse_noise,
                 diffuse_bonds=args.diffuse_bonds,
-                diffuse_rot=args.diffuse_rot,
                 diffuse_reverse=not args.diffuse_forward,
-                anchor=_anchor_atoms,
+                anchor=args.anchor,
                 output=gif_path,
                 gif_fps=args.gif_fps,
                 rot_frames=args.rot_frames,
-                vib_frames=args.vib_frames,
-                vib_scale=args.vib_scale,
                 vib_label=args.vib_label,
-                hy=hy_spec,
-                no_hy=args.no_hy,
                 ts_frame=args.ts_frame,
-                overlay=args.overlay,
-                overlay_color=args.overlay_color,
-                overlay_config=_overlay_config,
-                auto_align=args.align,  # None = preset default; True/False = explicit override
-                opacity=args.opacity,
-                reference_graph=_ref_graph,
-                annotation_graph=mol.graph if args.gif_trj else None,
                 trj_bonds=args.trj_bonds,
                 var_atoms=args.var_atoms,
                 detect_nci=args.nci_detect,
-                mo=args.mo,
-                dens=args.dens,
-                iso=args.iso,
-                mo_pos_color=args.mo_colors[0] if args.mo_colors else None,
-                mo_neg_color=args.mo_colors[1] if args.mo_colors else None,
-                mo_blur=args.mo_blur,
-                mo_upsample=args.mo_upsample,
-                mo_outline_width=args.mo_outline_width,
-                mo_outline_color=args.mo_outline_color,
-                flat_mo=args.flat_mo,
-                dens_color=args.dens_color,
-                surface_style=args.surface_style,
-                no_cell=args.no_cell,
-                axes=args.axes,
-                axis=args.axis,
-                supercell=_supercell,
-                ghosts=args.ghosts,
-                cell_color=args.cell_color,
-                cell_width=args.cell_width,
-                ghost_opacity=args.ghost_opacity,
-                unwrap=args.unwrap,
-                vector=args.vector,
-                vector_scale=args.vector_scale,
-                glow=args.glow,
-                glow_strength=args.glow_strength,
-                ref=args.ref,
-                hull=_hull_arg,
-                hull_color=args.hull_color,
-                hull_opacity=args.hull_opacity,
-                hull_edge=args.hull_edge,
-                hull_edge_width_ratio=args.hull_edge_width_ratio,
-                hull_color_type=args.hull_color_type,
-                pore=args.pore,
-                ring_max_size=args.ring_max_size,
-                ring_min_size=args.ring_min_size,
-                face_planarity=args.face_planarity,
-                pore_color=args.pore_color,
-                pore_opacity=args.pore_opacity,
-                hide_metals=args.hide_metals,
             )
         except (ValueError, FileNotFoundError) as e:
             p.error(str(e))
