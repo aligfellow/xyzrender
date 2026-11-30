@@ -634,7 +634,7 @@ wheels = [
 
 [[package]]
 name = "graphrc"
-version = "1.3.7"
+version = "1.3.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cclib" },
@@ -644,9 +644,9 @@ dependencies = [
     { name = "numpy", version = "2.4.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "xyzgraph" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a5/3f/f589f6eeea3d5ebc39037ace0e4177dc4102d2c8d89c709401c92c295e11/graphrc-1.3.7.tar.gz", hash = "sha256:0df2fcad1d1150b040e3b982fe98ec430d399b1dcf7e12e32e3fae8b65ead31a", size = 50451, upload-time = "2026-05-20T10:02:54.118Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4f/7a/ced4c32ab624121872d52848388d5e5fb0ee044284618e090323c8ccbd28/graphrc-1.3.8.tar.gz", hash = "sha256:dc5922bae51037cae03b4143b91fb33d3c92d3dd68c5dc6f5c3711ed794ea273", size = 53953, upload-time = "2026-10-12T20:59:29.744Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2c/1b/291dd75b5ed494eb484801f39e6572192d322e6cd3d68fab8a6dde743c48/graphrc-1.3.7-py3-none-any.whl", hash = "sha256:50bebc6880cfb6eb73f1589c20ce40e3906cb0494a90e13986885424033572e3", size = 46021, upload-time = "2026-05-20T10:02:52.414Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/00/199f7bf5e29d27214311dbf4f1127374ee612522dc78587518554f48469a/graphrc-1.3.8-py3-none-any.whl", hash = "sha256:e24023ede572324b18a60cd614681291bf705678a94ed8609498a53ec9159e3c", size = 47505, upload-time = "2026-10-12T20:59:28.241Z" },
 ]
 
 [[package]]
@@ -2215,6 +2215,8 @@ dependencies = [
     { name = "cclib" },
     { name = "graphrc" },
     { name = "ipykernel" },
+    { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pillow" },
@@ -2264,8 +2266,9 @@ requires-dist = [
     { name = "ase", marker = "extra == 'cif'" },
     { name = "cairosvg" },
     { name = "cclib" },
-    { name = "graphrc", specifier = ">=1.3.7" },
+    { name = "graphrc", specifier = ">=1.3.8" },
     { name = "ipykernel", specifier = ">=7.2.0" },
+    { name = "networkx", specifier = ">=3.4.2" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "pillow" },
     { name = "rdkit", marker = "extra == 'all'" },
