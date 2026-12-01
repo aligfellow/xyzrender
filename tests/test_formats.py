@@ -66,6 +66,37 @@ class TestParseMol:
         d = parse_mol(_CAFFEINE_SDF)
         assert d.pbc_cell is None
 
+    def test_v2000_fixed_width_bonds_over_99_atoms(self, tmp_path):
+        import xyzrender
+        from xyzrender.parsers import parse_mol
+
+        lines = [
+            "chain101",
+            "  test",
+            "",
+            "101100  0  0  0  0  0  0  0  0999 V2000",
+        ]
+        for i in range(101):
+            lines.append(f"{i * 1.5:10.4f}{0.0:10.4f}{0.0:10.4f} C   0  0  0  0  0  0  0  0  0  0  0  0")
+        for i in range(1, 101):
+            btype = 2 if i == 100 else 1
+            lines.append(f"{i:3d}{i + 1:3d}{btype:3d}  0  0  0  0")
+        lines.append("M  END")
+
+        mol_path = tmp_path / "chain101.mol"
+        mol_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        d = parse_mol(mol_path)
+        assert len(d.atoms) == 101
+        assert d.bonds is not None
+        assert len(d.bonds) == 100
+        assert d.bonds[-2:] == [(98, 99, 1.0), (99, 100, 2.0)]
+
+        mol = xyzrender.load(mol_path)
+        assert mol.graph.number_of_nodes() == 101
+        assert mol.graph.number_of_edges() == 100
+        assert mol.graph.edges[99, 100]["bond_order"] == 2.0
+
 
 # ---------------------------------------------------------------------------
 # parse_sdf
