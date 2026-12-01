@@ -139,24 +139,11 @@ def _parse_mol_block(lines: list[str]) -> MolData:
     return _parse_mol_v2000(lines, name)
 
 
-def _parse_v2000_bond_line(ln: str) -> tuple[int, int, int] | None:
-    """Parse a V2000 bond line using fixed 3-char columns, with whitespace fallback."""
-    if len(ln) >= 9:
-        try:
-            return int(ln[0:3]) - 1, int(ln[3:6]) - 1, int(ln[6:9])
-        except ValueError:
-            pass
-    parts = ln.split()
-    if len(parts) < 3:
-        return None
-    try:
-        return int(parts[0]) - 1, int(parts[1]) - 1, int(parts[2])
-    except ValueError:
-        return None
-
-
 def _parse_mol_v2000(lines: list[str], name: str) -> MolData:
-    """Parse a V2000 MOL block."""
+    """Parse a V2000 MOL block.
+
+    Bond lines use fixed 3-char columns, with whitespace fallback.
+    """
     # Find the counts line by scanning for the V2000 tag — more robust than
     # assuming fixed index 3, since writers (e.g. rdkit SDWriter) may omit the
     # blank molecule-name line.
@@ -210,10 +197,14 @@ def _parse_mol_v2000(lines: list[str], name: str) -> MolData:
 
     bonds: list[tuple[int, int, float]] = []
     for ln in lines[bond_start : bond_start + n_bonds]:
-        parsed_bond = _parse_v2000_bond_line(ln)
-        if parsed_bond is None:
-            continue
-        a1, a2, btype = parsed_bond
+        try:
+            a1, a2, btype = int(ln[0:3]) - 1, int(ln[3:6]) - 1, int(ln[6:9])
+        except ValueError:
+            parts = ln.split()
+            try:
+                a1, a2, btype = int(parts[0]) - 1, int(parts[1]) - 1, int(parts[2])
+            except (ValueError, IndexError):
+                continue
         bonds.append((a1, a2, _V2000_BOND_ORDER.get(btype, 1.0)))
 
     # Override charges from M  CHG lines (more reliable than atom block codes)
