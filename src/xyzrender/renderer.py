@@ -48,6 +48,7 @@ _REF_SPAN = 6.0  # reference molecular span (Å) for proportional bond/stroke sc
 _REF_CANVAS = 800  # reference canvas size (px) — bond/label widths are defined at this size
 _CENTROID_VDW = 0.5  # VdW radius (Å) for NCI pi-system centroid dummy nodes
 _HULL_EDGE_DARKEN = 0.4  # mild darken of hull edge stroke vs fill color
+_BAND_MAX_BASE_LIGHTNESS = 0.88  # leave room for highlights on near-white atoms
 
 
 def _hull_edge_stroke(fill_hex: str) -> str:
@@ -97,7 +98,15 @@ def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
 
 def _sphere_band_colors(color: Color, cfg: RenderConfig, strength: float, bands: int) -> list[Color]:
     """Shared cartoon palette for circular discs and interlock silhouettes."""
-    _, lightness, saturation = color.to_hls()
+    if strength == 0:
+        return [color] * bands
+    hue, lightness, saturation = color.to_hls()
+    # Reserve highlight headroom in the material itself. The cap fades out
+    # with requested contrast, so zero contrast preserves the original color.
+    limit = 1 - min(1 - _BAND_MAX_BASE_LIGHTNESS, max(0.0, cfg.light_shift_factor * strength))
+    if lightness > limit:
+        color = Color.from_hls(hue, limit, saturation)
+        _, lightness, _ = color.to_hls()
     saturation_weight = min(1.0, max(0.0, (saturation - 0.05) / 0.15))
     shifts = {
         "hue_shift_factor": cfg.hue_shift_factor * saturation_weight,

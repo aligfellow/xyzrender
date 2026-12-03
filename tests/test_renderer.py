@@ -55,6 +55,10 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
         assert all(shade.r == shade.g == shade.b for shade in palette)
         assert [shade.r for shade in palette] == sorted((shade.r for shade in palette), reverse=True)
         assert palette[1].r < 255
+    cfg.atom_gradient_strength = cfg.vdw_gradient_strength = 0
+    cfg.color_overrides = {"C": "#ffff00"}
+    unshaded = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient/{*}stop")
+    assert {stop.attrib["stop-color"] for stop in unshaded} == {"#ffff00"}
 
 
 def test_render_svg_rejects_conflicting_maps():

@@ -11,67 +11,6 @@ import pytest
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
-@pytest.mark.parametrize("regional", [False, True])
-def test_stitch_gif_preserves_opaque_near_white_bands(tmp_path, regional):
-    from io import BytesIO
-
-    from PIL import Image, ImageDraw, ImageSequence
-    from PIL.GifImagePlugin import GifImageFile
-
-    from xyzrender.gif import _stitch_gif
-    from xyzrender.types import RenderConfig, StyleRegion
-
-    frame = Image.new("RGBA", (16, 8), "white")
-    ImageDraw.Draw(frame).rectangle((8, 0, 15, 7), fill=(246, 246, 246, 255))
-    pngs = []
-    frames = [frame, frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)]
-    for image in frames:
-        buffer = BytesIO()
-        image.save(buffer, format="PNG")
-        pngs.append(buffer.getvalue())
-    output = tmp_path / "bands.gif"
-    config = RenderConfig(gradient="bands")
-    if regional:
-        config = RenderConfig(style_regions=[StyleRegion(indices=[0], config=config)])
-    _stitch_gif(pngs, str(output), fps=5, config=config)
-    with Image.open(output) as image:
-        assert isinstance(image, GifImageFile)
-        assert image.n_frames == 2
-        for index, frame in enumerate(ImageSequence.Iterator(image)):
-            decoded = frame.convert("RGBA")
-            expected = [(255, 255, 255, 255), (246, 246, 246, 255)]
-            if index:
-                expected.reverse()
-            assert [decoded.getpixel((1, 1)), decoded.getpixel((9, 1))] == expected
-            assert frame.info["duration"] == 200
-
-    # Ordinary GIFs retain the exact existing Pillow RGBA encoding route.
-    expected = tmp_path / "legacy.gif"
-    frames[0].save(expected, save_all=True, append_images=frames[1:], duration=200, loop=0, disposal=2)
-    ordinary = tmp_path / "ordinary.gif"
-    _stitch_gif(pngs, str(ordinary), fps=5, config=RenderConfig(gradient=True))
-    assert ordinary.read_bytes() == expected.read_bytes()
-
-
-def test_stitch_gif_keeps_transparent_background(tmp_path):
-    from io import BytesIO
-
-    from PIL import Image
-
-    from xyzrender.gif import _stitch_gif
-    from xyzrender.types import RenderConfig
-
-    frame = Image.new("RGBA", (2, 1), "white")
-    frame.putpixel((0, 0), (0, 0, 0, 0))
-    buffer = BytesIO()
-    frame.save(buffer, format="PNG")
-    output = tmp_path / "transparent.gif"
-    _stitch_gif([buffer.getvalue()], str(output), fps=5, config=RenderConfig(gradient="bands"))
-    with Image.open(output) as image:
-        decoded = image.convert("RGBA")
-        assert np.asarray(decoded)[:, :, 3].tolist() == [[0, 255]]
-
-
 def test_trajectory_gif_from_stdin(tmp_path):
     from PIL import Image
 
@@ -115,7 +54,7 @@ def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
         return []
 
     monkeypatch.setattr("xyzrender.gif._render_frames", capture)
-    monkeypatch.setattr("xyzrender.gif._stitch_gif", lambda *args, **kwargs: None)
+    monkeypatch.setattr("xyzrender.gif._stitch_gif", lambda *args: None)
     cfg = RenderConfig(auto_orient=True)
     render_gif(path, gif_trj=True, orient=False, config=cfg, output=tmp_path / "raw.gif")
     for before, after in zip(original, captured["frames"], strict=True):
@@ -1110,24 +1049,30 @@ def _capture_rotation_cfg():
     return patch("xyzrender.gif.render_rotation_gif", side_effect=_spy), captured
 
 
-def test_render_gif_gradient_overrides_preserve_reusable_style(tmp_path):
-    from xyzrender import build_config, render_gif
+@pytest.mark.parametrize("bands", [2, 3])
+def test_banded_hydrogens_remain_shaded_with_existing_gif_encoder(tmp_path, bands):
+    import networkx as nx
+    from PIL import Image
 
-    style = build_config("default", gradient="bands", gradient_bands=2)
-    cm, captured = _capture_rotation_cfg()
-    with cm:
-        render_gif(
-            _tiny_molecule(),
-            config=style,
-            gradient="smooth",
-            gradient_bands=4,
-            gif_rot="y",
-            output=tmp_path / "smooth.gif",
-        )
-    assert captured["cfg"].gradient == "smooth"
-    assert captured["cfg"].gradient_bands == 4
-    assert style.gradient == "bands"
-    assert style.gradient_bands == 2
+    from xyzrender import build_config, render_gif
+    from xyzrender.api import Molecule
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="H", position=(-0.4, 0.0, 0.0))
+    graph.add_node(1, symbol="H", position=(0.4, 0.0, 0.0))
+    cfg = build_config("cartoon", gradient=False, gradient_bands=4, canvas_size=120, fog=False, orient=False)
+    output = tmp_path / "hydrogens.gif"
+    render_gif(
+        Molecule(graph), config=cfg, gradient="bands", gradient_bands=bands, gif_rot="y", rot_frames=4, output=output
+    )
+    with Image.open(output) as image:
+        pixels = np.asarray(image.convert("RGB")).reshape(-1, 3)
+        shades, counts = np.unique(pixels, axis=0, return_counts=True)
+        neutral = (shades[:, 0] == shades[:, 1]) & (shades[:, 1] == shades[:, 2])
+        broad_gray_regions = neutral & (counts > 100) & (shades[:, 0] > 160) & (shades[:, 0] < 245)
+        assert np.count_nonzero(broad_gray_regions) >= bands
+    assert cfg.gradient is False
+    assert cfg.gradient_bands == 4
 
 
 def test_render_gif_rot_applies_vector_color(tmp_path):

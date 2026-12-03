@@ -451,7 +451,7 @@ def render_vibration_gif(
         # graphRC's frames are already a full oscillation cycle — just loop
         logger.info("Rendering vibration GIF (%d frames)", len(frames))
         pngs = _render_frames(ts_graph, frames, config, fixed_ncis=fixed_ncis, frame_label=frame_label)
-        _stitch_gif(pngs, output, fps, config=config)
+        _stitch_gif(pngs, output, fps)
         logger.info("Wrote %s", output)
         return
 
@@ -497,7 +497,7 @@ def render_vibration_gif(
         bounce_degrees=bounce_degrees,
         frame_label=frame_label,
     )
-    _stitch_gif(pngs, output, fps, config=config)
+    _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
 
@@ -675,7 +675,7 @@ def render_rotation_gif(
     for i, n in enumerate(nodes):
         graph.nodes[n]["position"] = tuple(original_pos_array[i].tolist())
 
-    _stitch_gif(pngs, output, fps, config=config)
+    _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
 
@@ -809,7 +809,7 @@ def render_trajectory_gif(
         rotation_axis=axis_vec,
         rotation_sign=axis_sign,
     )
-    _stitch_gif(pngs, output, fps, config=config)
+    _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
 
@@ -865,7 +865,7 @@ def render_diffuse_gif(
     pngs = _render_frames(
         graph, frames, config, rotation_axis=axis_vec, rotation_sign=axis_sign, rotation_degrees=rotation_degrees
     )
-    _stitch_gif(pngs, output, fps, config=config)
+    _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
 
@@ -1281,7 +1281,7 @@ def _render_frames(
     return _parallel_render(worker, enumerate(frames), total)
 
 
-def _stitch_gif(pngs: list[bytes], output: str, fps: int, *, config: RenderConfig | None = None) -> None:
+def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
     """Stitch PNG frames into an animated GIF."""
     try:
         from PIL import Image
@@ -1289,16 +1289,9 @@ def _stitch_gif(pngs: list[bytes], output: str, fps: int, *, config: RenderConfi
         msg = "GIF generation requires Pillow"
         raise ImportError(msg) from None
 
-    banded = config is not None and (
-        config.gradient == "bands" or any(region.config.gradient == "bands" for region in config.style_regions)
-    )
     images = []
     for png_data in pngs:
         img = Image.open(BytesIO(png_data)).convert("RGBA")
-        # Preserve close band colours only where requested. Other frames keep
-        # their existing encoder, including those containing transparency.
-        if banded and img.getchannel("A").getextrema() == (255, 255):
-            img = img.convert("RGB").quantize()
         images.append(img)
 
     duration = int(1000 / fps)

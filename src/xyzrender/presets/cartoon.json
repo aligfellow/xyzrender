@@ -4,6 +4,7 @@
   "hide_bonds": true,
   "bond_orders": false,
   "atom_interlocking": true,
+  "auto_hide_h": false,
   "gradient": "bands",
   "gradient_bands": 3
 }

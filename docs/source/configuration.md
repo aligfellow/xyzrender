@@ -12,7 +12,7 @@ Use `--config` to load a styling preset. Built-in options: `default`, `flat`, `p
 | `pmol` | Ball-and-stick with element-coloured split bonds and tube shading (PyMOL-inspired) |
 | `skeletal` | Skeletal formula diagram — thin bonds, minimal atoms |
 | `bubble` | Space-filling (CPK) — large atoms, no bonds |
-| `cartoon` | Slightly larger bubble-style atoms, interlocking contacts and three colour bands |
+| `cartoon` | Slightly larger bubble-style atoms, all hydrogens, interlocking contacts and three colour bands |
 | `vdw` | True space-filling — atoms at vdW radii, interlocked silhouettes (no gaps at contacts) |
 | `tube` | Tube/stick model — no atoms, thick element-coloured bonds with cylinder shading |
 | `mtube` | Metal tube — tube bonds with black edge stroke; metals auto-highlighted via preset region |
@@ -60,8 +60,10 @@ when a band count is retained. `"bands"` selects hard bands. `gradient_bands`
 defaults to `3` and must be an integer of at least `2`; changing the count
 does not enable banding. Two bands give a broad light highlight disc on the
 base color, and three add a modest outer shadow. Four, five or more bands sample
-the same profile. Near white, the body tone shifts gently toward the shadow
-to leave room for a visible highlight; this applies to any atom color.
+the same profile. Very light base colors are bounded before shading to leave
+room for a visible highlight; this applies to any atom color. The cap fades
+out with the requested lightness contrast, and zero strength preserves the
+original flat color.
 Interlocking spheres use rounded inner bands that follow their visible shape.
 The outer silhouette and atom drawing order are unchanged.
 
@@ -76,7 +78,8 @@ smooth = build_config("default", gradient=True, gradient_bands=2)
 ```
 
 The `cartoon` preset combines three bands with atom scale `6.0`, interlocking
-and no bonds. It is slightly larger than `bubble` (scale `5.5`):
+and no bonds. It shows all hydrogens by default and is slightly larger than
+`bubble` (scale `5.5`); explicit hydrogen options still override the preset:
 
 ```python
 render(mol, config="cartoon")
@@ -94,8 +97,8 @@ shift toward yellow and shadows toward blue through the existing color helpers.
 Hue/saturation shifts fade out for nearly neutral colors, keeping gray and
 white atoms free of colored shadow casts. Lightness contrast still applies.
 Banding applies to primary atom and VdW sphere gradients; bond cylinders keep
-their existing shading. A pure white base retains a white highlight above a
-light-gray body and gray rim; it does not become an unshaded white disc.
+their existing shading. A pure white base uses a light neutral highlight above
+a gray body and rim, keeping the surface visible against a white background.
 A pure black base cannot have a darker shadow. Zero gradient strength is flat.
 
 As with other `build_config` keywords, passing `gradient_bands=None` leaves the
@@ -113,12 +116,6 @@ Opacity and depth-of-field apply
 once to the complete shaded atom, so nested fills do not accumulate alpha.
 Both forms use the same color palette for static and GIF frames; SVG markup
 grows with the band count. SVG and PNG retain the full rendered colors.
-
-Banded GIFs use a higher-fidelity palette for fully opaque frames so that close
-near-white shades remain distinct. This adds encoding time and can increase
-GIF size for the banded style. Ordinary smooth GIFs and frames containing
-transparency keep their existing encoding route. GIF output is still limited
-to 256 colors; subtle colors and partial transparency cannot always be retained.
 
 For CLI use, select `--config cartoon`, or put the mode and count in a custom
 JSON config, for example `{"gradient": "bands", "gradient_bands": 4}`.

@@ -102,24 +102,6 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 | ![mtube](examples/images/mnh_mtube.svg) | ![haptic](examples/images/mnh_haptic.svg) |
 
 
-### Banded gradients
-
-The `cartoon` preset combines slightly larger bubble-style atoms, interlocking contacts and three colour bands. Banded shading also works with other presets:
-
-| Cartoon caffeine | Primary VdW caffeine, three bands |
-|------------------|----------------------------------|
-| ![Cartoon caffeine](examples/images/caffeine_cartoon.svg) | ![Banded VdW caffeine](examples/images/caffeine_vdw_bands.svg) |
-
-```python
-from xyzrender import load, render
-
-mol = load("examples/structures/caffeine.xyz")
-render(mol, config="cartoon")
-render(mol, config="vdw", gradient="bands")
-```
-
-Use `gradient_bands=2`, `4` or more to change the count, or `gradient="smooth"` for smooth shading. See the [gradient configuration guide](https://xyzrender.readthedocs.io/en/latest/configuration.html#smooth-and-banded-sphere-gradients).
-
 ### Style regions
 
 | Tube + ball-stick region | Tube + ball-stick, NCI, vdW |

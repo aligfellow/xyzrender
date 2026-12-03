@@ -96,6 +96,8 @@ def test_kwarg_overrides_preset():
     assert banded.gradient == "bands"
     assert banded.gradient_bands == 3
     assert banded.atom_interlocking is True
+    assert banded.hide_h is False
+    assert build_config("cartoon", no_hy=True).hide_h is True
     assert build_config("cartoon", gradient=True).gradient is True
 
 
