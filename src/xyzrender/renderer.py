@@ -130,6 +130,49 @@ def _point_bounds(points, padding, axis, pivot) -> tuple[np.ndarray, np.ndarray]
     return (centers - radii).min(axis=0), (centers + radii).max(axis=0)
 
 
+def _drawing_bonds(scene: DrawingScene) -> tuple[list[tuple[int, int, BondAppearance]], set[int]]:
+    """Select visible-width edges and their solid endpoints before depth filtering."""
+    bonds = []
+    solid_nodes: set[int] = set()
+    if not scene.config.hide_bonds:
+        for first, second, edge in scene.graph.edges(data=True):
+            appearance = edge[BOND_APPEARANCE]
+            if appearance.width > 0 or appearance.outline_width > 0:
+                bonds.append((min(first, second), max(first, second), appearance))
+                if appearance.style == BondStyle.SOLID:
+                    solid_nodes.update((first, second))
+    return bonds, solid_nodes
+
+
+def _atom_glyph(
+    data, cfg: RenderConfig, ref_scale: float, *, has_solid_bond: bool, interlocked: bool = False
+) -> tuple[float, float, str, bool]:
+    """Resolve a round glyph without changing its physical bond/host radius.
+
+    Radius is in model units; stroke width stays in reference pixels. Bounds
+    include the possible marker even when an interlock polygon may suppress it.
+    """
+    atom = data[ATOM_APPEARANCE]
+    radius, stroke_width, stroke_color = atom.radius, atom.stroke_width, atom.stroke_color
+    gradient = bool(atom.style.gradient) and not atom.style.skeletal_style
+    marker_radius = cfg.bond_width * 0.6 / ref_scale
+    if (
+        radius < marker_radius
+        and cfg.bond_width > 0
+        and not atom.hidden
+        and not atom.style.skeletal_style
+        and not data.get("image", False)
+        and data["symbol"] != "*"
+        and not has_solid_bond
+        and not interlocked
+    ):
+        radius = marker_radius
+        if stroke_width < cfg.bond_outline_width:
+            stroke_width, stroke_color = cfg.bond_outline_width, cfg.bond_outline_color
+        gradient = gradient or cfg.bond_gradient
+    return radius, stroke_width, stroke_color, gradient
+
+
 def scene_bounds(
     scene: DrawingScene,
     *,
@@ -151,7 +194,11 @@ def scene_bounds(
     positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
     atoms = [data[ATOM_APPEARANCE] for _, data in graph.nodes(data=True)]
     ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
-    atom_pad = max(atom.radius + atom.stroke_width / (2 * ref_scale) for atom in atoms)
+    _, solid_nodes = _drawing_bonds(scene)
+    glyphs = (
+        _atom_glyph(data, cfg, ref_scale, has_solid_bond=node in solid_nodes) for node, data in graph.nodes(data=True)
+    )
+    atom_pad = max(radius + stroke / (2 * ref_scale) for radius, stroke, _, _ in glyphs)
     atom_pad = max(
         atom_pad,
         max((atom.vdw_radius + atom.vdw_stroke_width / (2 * ref_scale) for atom in atoms if atom.vdw), default=0.0),
@@ -434,8 +481,6 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     _mesh_sw = max(2.0, 6.0 * scale_ratio)
     _mesh_inner_sw = max(1.5, 3.5 * scale_ratio)
 
-    _atom_sw = np.array([atom.stroke_width for atom in atoms]) * scale_ratio
-
     if _log:
         logger.debug(
             "Render: %d atoms, %d bonds, scale=%.2f, center=(%.2f, %.2f)", n, graph.number_of_edges(), scale, cx, cy
@@ -476,18 +521,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     )
     _cb_svg_w = canvas_w + cb_extra_w
 
-    bonds: list[tuple[int, int, BondAppearance]] = []
-    if not cfg.hide_bonds:
-        for i, j, edge in graph.edges(data=True):
-            appearance = edge[BOND_APPEARANCE]
-            if appearance.width > 0 or appearance.outline_width > 0:
-                bonds.append((min(i, j), max(i, j), appearance))
-
-    _has_solid_bond: set[int] = set()
-    for i, j, attrs in bonds:
-        if attrs.style == BondStyle.SOLID:
-            _has_solid_bond.add(i)
-            _has_solid_bond.add(j)
+    bonds, _has_solid_bond = _drawing_bonds(scene)
 
     hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
     aromatic_rings = [] if cfg.hide_bonds else graph.graph["aromatic_rings"]
@@ -537,7 +571,6 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         )
         svg.append("  </defs>")
 
-    _atom_use_grad = [bool(style.gradient) and not style.skeletal_style for style in atom_styles]
     # Cache definitions only when a circle requests its fill. Interlock
     # polygons use their own position-anchored gradients below.
     atom_material_ids: dict[tuple, str] = {}
@@ -1305,30 +1338,12 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             # interlock polygon (overlaps a neighbour in 2D), the main fill
             # is a <polygon>; otherwise a <circle>.  Glow stays a circle —
             # it's a blurred background, not a hard silhouette.
-            _sw_ai = _atom_sw[ai]
-            _grad_ai = _atom_use_grad[ai]
-            _stroke_atom = atoms[ai].stroke_color
             dof_attr = f' filter="url(#dof{dof_buckets[ai]})"' if cfg.dof else ""
             _poly_xy = _atom_polys[ai] if _atom_polys is not None else None
-            _r_px = radii[ai] * scale
-            # Atoms with only TS/NCI edges (or none) lose position info at
-            # atom_scale=0 — bump to a dot 20% wider than the bond, matching
-            # the bond outline and (if cylinders are shaded) cylinder gradient.
-            _dot_r = (bw / 2) * 1.2
-            if (
-                _r_px < _dot_r
-                and bw > 0
-                and not is_image
-                and symbols[ai] != "*"
-                and ai not in _has_solid_bond
-                and _poly_xy is None
-            ):
-                _r_px = _dot_r
-                if _sw_ai < cfg.bond_outline_width * scale_ratio:
-                    _sw_ai = cfg.bond_outline_width * scale_ratio
-                    _stroke_atom = cfg.bond_outline_color
-                if cfg.bond_gradient:
-                    _grad_ai = True
+            glyph_radius, glyph_stroke, _stroke_atom, _grad_ai = _atom_glyph(
+                graph.nodes[ai], cfg, ref_scale, has_solid_bond=ai in _has_solid_bond, interlocked=_poly_xy is not None
+            )
+            _r_px, _sw_ai = glyph_radius * scale, glyph_stroke * scale_ratio
             if _poly_xy is not None:
                 _pxs = canvas_w / 2 + scale * (_poly_xy[:, 0] - cx)
                 _pys = canvas_h / 2 - scale * (_poly_xy[:, 1] - cy)
@@ -1364,7 +1379,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
                 # interlock polygons (anchored at sphere centre, not the
                 # polygon's bounding box), or tube/wire dot fallbacks promoted
                 # to gradient without cfg.gradient being set.
-                if _poly_xy is not None or not _atom_use_grad[ai]:
+                if _poly_xy is not None or not acfg.gradient:
                     stops = _sphere_gradient_stops(
                         colors[ai],
                         acfg,
