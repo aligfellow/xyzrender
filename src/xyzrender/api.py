@@ -75,7 +75,6 @@ from xyzrender.readers import (
 from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, original_index_map
 from xyzrender.types import (
     _STYLE_SOURCE,
-    ATOM_APPEARANCE,
     EnsembleFrames,
     GIFResult,
     Molecule,
@@ -2415,7 +2414,8 @@ def _prepare_ensemble(
                 model = _molecule_from_source(source, camera=False, volume_compatible=True)
                 model._apply_pose(poses[idx])
                 if len(rows) != len(source.data.atoms):
-                    model = _filter_molecule_atoms(model, only=",".join(str(row + 1) for row in rows))
+                    by_row = {row: node for node, row in model._source().nodes}
+                    model, _ = _select_molecule_nodes(model, [by_row[row] for row in rows])
             conformer_graphs.append(model.graph)
     if nci_types is None or nci_types:
         conformer_graphs = _detect_ensemble_ncis(
@@ -2445,7 +2445,8 @@ def _prepare_ensemble(
 
     # Restore the requested visibility after full-source alignment/chemistry.
     if len(visible_rows) != len(reference._source().nodes):
-        reference = _filter_molecule_atoms(reference, only=",".join(str(row + 1) for row in visible_rows))
+        by_row = {row: node for node, row in reference._source().nodes}
+        reference, _ = _select_molecule_nodes(reference, [by_row[row] for row in visible_rows])
     return reference
 
 
@@ -2509,8 +2510,9 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
         logger.warning("hide_metals=True but no metal atoms found in the molecular graph")
         return mol
 
-    result = _filter_molecule_atoms(mol, exclude="M")
-    old_to_new = {data[ATOM_APPEARANCE].identity: node for node, data in result.graph.nodes(data=True)}
+    result, old_to_new = _select_molecule_nodes(
+        mol, [node for node in mol.graph if node not in metal_ids], retain_conformer_companions=True
+    )
     cfg.annotations = remap_annotations(cfg.annotations, old_to_new)
     cfg.vectors = remap_vector_hosts(cfg.vectors, old_to_new)
 
@@ -2650,9 +2652,11 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
         result.oriented = mol.oriented
         rows = [row for _, row in source.nodes]
         if len(rows) != len(normalized.data.atoms):
+            by_row = {row: node for node, row in result._source().nodes}
+            keep = [by_row[row] for row in rows]
             if any(d.get("symbol") == "*" for _, d in mol.graph.nodes(data=True)):
-                rows.extend(n for n, d in result.graph.nodes(data=True) if d.get("symbol") == "*")
-            result = _filter_molecule_atoms(result, only=",".join(str(row + 1) for row in rows))
+                keep.extend(n for n, d in result.graph.nodes(data=True) if d.get("symbol") == "*")
+            result, _ = _select_molecule_nodes(result, keep)
         result._trajectory_sources = normalized_sources if trajectory_sources else ()
         result._trajectory_reference_idx = mol._trajectory_reference_idx
         return result
@@ -2686,27 +2690,37 @@ def _filter_molecule_atoms(
     then relabeled to contiguous 0-based node IDs because the renderer indexes
     arrays by node ID in a few hot paths.
     """
-    from xyzrender.merge import select_graph
-
     graph = mol.graph
-    node_ids = list(graph.nodes())
-
-    all_nodes = set(node_ids)
     only_indices = _resolve_filter_indices(only, graph) if only is not None else None
     exclude_indices = _resolve_filter_indices(exclude, graph) if exclude is not None else set()
-    unknown = ((only_indices or set()) | exclude_indices) - all_nodes
+    unknown = ((only_indices or set()) | exclude_indices) - graph.nodes
     if unknown:
         examples = ", ".join(str(i + 1) for i in sorted(unknown)[:5])
         msg = f"only/exclude atom filter selected atom(s) outside the molecule: {examples}"
         raise ValueError(msg)
 
-    if only_indices is None:
-        keep = set(node_ids)
-    else:
-        keep = set(only_indices)
+    keep = (set(graph) if only_indices is None else only_indices) - exclude_indices
+    result, _ = _select_molecule_nodes(mol, keep, retain_conformer_companions=only is None)
+    return result
 
-    keep -= exclude_indices
 
+def _select_molecule_nodes(
+    mol: Molecule,
+    keep_nodes: Sequence[int] | set[int],
+    *,
+    retain_conformer_companions: bool = False,
+) -> tuple[Molecule, dict[int, int]]:
+    """Own current-node selection and return the map that actually relabels it.
+
+    Public selectors have already been resolved. Internal source-row requests
+    map through SourceFrame.nodes before this boundary. Exclusion-only filters
+    retain each conformer's independent companions; explicit selections do not.
+    """
+    from xyzrender.merge import select_graph
+
+    graph = mol.graph
+    node_ids = list(graph)
+    keep = set(keep_nodes)
     ordered_keep = [nid for nid in node_ids if nid in keep]
     real_position_order = [nid for nid in node_ids if graph.nodes[nid].get("symbol") != "*"]
     position_index = {nid: idx for idx, nid in enumerate(real_position_order)}
@@ -2725,7 +2739,7 @@ def _filter_molecule_atoms(
             conformer_graphs = []
             for cg in original_ensemble.conformer_graphs:
                 cg_keep = [nid for nid in ordered_keep if nid in cg and cg.nodes[nid].get("symbol") != "*"]
-                if only is None:
+                if retain_conformer_companions:
                     cg_keep.extend(nid for nid, data in cg.nodes(data=True) if data.get("symbol") == "*")
                 fg, frame_map = select_graph(cg, cg_keep)
                 for nid in cg:
@@ -2744,7 +2758,7 @@ def _filter_molecule_atoms(
     result.ensemble = ensemble
     source = mol._source_frame or SourceFrame.from_graph(mol.graph)
     result._source_frame = source.remapped(node_map)
-    return result
+    return result, node_map
 
 
 def _remap_original_atom_index(idx_1based: int, mapping: Mapping[int, int] | None, *, what: str) -> int:

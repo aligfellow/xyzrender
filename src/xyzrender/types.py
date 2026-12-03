@@ -491,7 +491,6 @@ class _SharedAppearance:
 class AtomAppearance(_SharedAppearance):
     """Concrete atom presentation; lengths remain unprojected."""
 
-    identity: int
     style: RenderConfig
     color: Color
     endpoint_hex: str
