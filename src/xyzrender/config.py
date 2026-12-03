@@ -776,7 +776,6 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
             and not any(graph.nodes[neighbor]["symbol"] != "C" for neighbor in graph.neighbors(node))
         )
         data[ATOM_APPEARANCE] = AtomAppearance(
-            node,
             style,
             color,
             endpoint_hex,
