@@ -40,7 +40,7 @@ Most molecular visualisation tools require manual setup: loading files into a GU
 - **Crystal / periodic structures** — unit cell box, ghost atoms, supercells, and crystallographic axis arrows; auto-detected from VASP POSCAR, QE pw.in, SIESTA FDF, ABINIT, CP2K, SHELXL `.res`/`.ins`, CIF, and extXYZ `Lattice=` headers
 - **Multiple output formats** — vector SVG (default), PNG, PDF, and GIF — all from the same command
 
-**Preconfigured but extensible.** Built-in presets (`default`, `flat`, `paton`, `pmol`, `skeletal`, `bubble`, `vdw`, `tube`, `mtube`, `btube`, `wire`, `graph`) cover common use cases. Every setting — colors, radii, bond widths, gradients, fog — can be overridden via CLI flags or a custom JSON config file.
+**Preconfigured but extensible.** Built-in presets (`default`, `flat`, `paton`, `pmol`, `skeletal`, `bubble`, `cartoon`, `vdw`, `tube`, `mtube`, `btube`, `wire`, `graph`) cover common use cases. Every setting — colors, radii, bond widths, gradients, fog — can be overridden via CLI flags or a custom JSON config file.
 
 ```bash
 xyzrender caffeine.xyz                          # SVG with sensible defaults
@@ -101,6 +101,24 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 |--|--|
 | ![mtube](examples/images/mnh_mtube.svg) | ![haptic](examples/images/mnh_haptic.svg) |
 
+
+### Banded gradients
+
+The `cartoon` preset combines slightly larger bubble-style atoms, interlocking contacts and three colour bands. Banded shading also works with other presets:
+
+| Cartoon caffeine | Primary VdW caffeine, three bands |
+|------------------|----------------------------------|
+| ![Cartoon caffeine](examples/images/caffeine_cartoon.svg) | ![Banded VdW caffeine](examples/images/caffeine_vdw_bands.svg) |
+
+```python
+from xyzrender import load, render
+
+mol = load("examples/structures/caffeine.xyz")
+render(mol, config="cartoon")
+render(mol, config="vdw", gradient="bands")
+```
+
+Use `gradient_bands=2`, `4` or more to change the count, or `gradient="smooth"` for smooth shading. See the [gradient configuration guide](https://xyzrender.readthedocs.io/en/latest/configuration.html#smooth-and-banded-sphere-gradients).
 
 ### Style regions
 

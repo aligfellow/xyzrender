@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import networkx as nx
 import numpy as np
@@ -831,7 +831,8 @@ def render(
     nci_width: float | None = None,
     background: str | None = None,
     transparent: bool = False,
-    gradient: bool | None = None,
+    gradient: bool | Literal["smooth", "bands"] | None = None,
+    gradient_bands: int | None = None,
     hue_shift_factor: float | None = None,
     light_shift_factor: float | None = None,
     saturation_shift_factor: float | None = None,
@@ -1164,7 +1165,11 @@ def render(
         # Pre-built RenderConfig — shallow copy so we don't mutate the caller's object.
         # Also detach mutable containers and the nested OverlayConfig (which _apply_overlay
         # mutates) so later field writes can't leak back to the caller's config.
-        cfg = copy.copy(config)
+        cfg = replace(
+            config,
+            gradient=config.gradient if gradient is None else gradient,
+            gradient_bands=config.gradient_bands if gradient_bands is None else gradient_bands,
+        )
         cfg.vectors = list(cfg.vectors)
         cfg.annotations = list(cfg.annotations)
         cfg.overlay = copy.copy(cfg.overlay)
@@ -1195,6 +1200,7 @@ def render(
             background=background,
             transparent=transparent,
             gradient=gradient,
+            gradient_bands=gradient_bands,
             hue_shift_factor=hue_shift_factor,
             light_shift_factor=light_shift_factor,
             saturation_shift_factor=saturation_shift_factor,
@@ -1533,7 +1539,8 @@ def render_gif(
     nci_width: float | None = None,
     background: str | None = None,
     transparent: bool = False,
-    gradient: bool | None = None,
+    gradient: bool | Literal["smooth", "bands"] | None = None,
+    gradient_bands: int | None = None,
     hue_shift_factor: float | None = None,
     light_shift_factor: float | None = None,
     saturation_shift_factor: float | None = None,
@@ -1861,7 +1868,11 @@ def render_gif(
 
     # Resolve config
     if not isinstance(config, str):
-        cfg = copy.copy(config)
+        cfg = replace(
+            config,
+            gradient=config.gradient if gradient is None else gradient,
+            gradient_bands=config.gradient_bands if gradient_bands is None else gradient_bands,
+        )
         cfg.vectors = list(cfg.vectors)
         cfg.annotations = list(cfg.annotations)
         cfg.overlay = copy.copy(cfg.overlay)
@@ -1890,6 +1901,7 @@ def render_gif(
             background=background,
             transparent=transparent,
             gradient=gradient,
+            gradient_bands=gradient_bands,
             hue_shift_factor=hue_shift_factor,
             light_shift_factor=light_shift_factor,
             saturation_shift_factor=saturation_shift_factor,
@@ -2902,18 +2914,19 @@ def _apply_style_regions(
         free = [i for i in indices if i not in seen]
         if not free:
             continue
-        rcfg = copy.copy(cfg)
-        rcfg.style_regions = []
-        rcfg.region_specs = None
         if isinstance(region_def, str):
             overrides = load_config(region_def)
         else:
             overrides = region_def
+        region_values = {}
         for k, v in overrides.items():
-            if hasattr(rcfg, k):
-                setattr(rcfg, k, v)
+            if hasattr(cfg, k):
+                region_values[k] = v
             else:
                 logger.warning("preset region %r: unknown config key %r (ignored)", spec, k)
+        rcfg = replace(cfg, **region_values)
+        rcfg.style_regions = []
+        rcfg.region_specs = None
         cfg.style_regions.append(StyleRegion(indices=free, config=rcfg))
         seen.update(free)
 

@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal
 
 import networkx as nx
 import pytest
@@ -678,6 +679,8 @@ def test_render_nci_bond_color_integration():
 
 def test_render_prebuilt_config_reuse(caffeine, ethanol):
     """Same pre-built config applied to two molecules without mutation."""
+    from xml.etree import ElementTree as ET
+
     cfg = build_config("flat", atom_scale=1.3, gradient=False)
     r1 = render(caffeine, config=cfg)
     r2 = render(ethanol, config=cfg)
@@ -685,6 +688,14 @@ def test_render_prebuilt_config_reuse(caffeine, ethanol):
     assert str(r2).startswith("<svg")
     # Original config is not mutated by render()
     assert cfg.atom_scale == pytest.approx(1.3)
+    modes: list[tuple[bool | Literal["bands", "smooth"], int]] = [("bands", 8), ("smooth", 3), (True, 3), (False, 0)]
+    for mode, stops in modes:
+        svg = render(ethanol, config=cfg, gradient=mode, gradient_bands=4)
+        gradients = ET.fromstring(str(svg)).findall(".//{*}radialGradient")
+        assert bool(gradients) == bool(stops)
+        assert all(len(gradient) == stops for gradient in gradients)
+    assert cfg.gradient is False
+    assert cfg.gradient_bands == 3
 
 
 def test_render_prebuilt_config_with_overlay(caffeine):

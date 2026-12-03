@@ -70,7 +70,11 @@ def compute_interlock_polygons(
     samples: int = 64,
     min_clip_fraction: float = 0.03,
 ) -> list[np.ndarray | None]:
-    """Per-atom (K, 2) silhouette polygons in xy, or ``None`` if no overlap."""
+    """Per-atom convex, nondegenerate (K, 2) xy polygons, or ``None``.
+
+    Retained points are convex-hulled into one boundary per atom; outputs have
+    no holes or disconnected loops. ``None`` uses the caller's circle fallback.
+    """
     n = centers_3d.shape[0]
     out: list[np.ndarray | None] = [None] * n
     if n == 0:

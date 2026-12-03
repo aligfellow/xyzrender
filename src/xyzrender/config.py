@@ -7,6 +7,7 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from xyzrender.colors import resolve_color
 from xyzrender.types import (
@@ -287,7 +288,8 @@ def build_config(
     nci_width: float | None = None,
     background=None,
     transparent: bool = False,
-    gradient=None,
+    gradient: bool | Literal["smooth", "bands"] | None = None,
+    gradient_bands: int | None = None,
     hue_shift_factor=None,
     light_shift_factor=None,
     saturation_shift_factor=None,
@@ -379,6 +381,7 @@ def build_config(
         ("nci_width", nci_width),
         ("background", background),
         ("gradient", gradient),
+        ("gradient_bands", gradient_bands),
         ("hue_shift_factor", hue_shift_factor),
         ("light_shift_factor", light_shift_factor),
         ("saturation_shift_factor", saturation_shift_factor),

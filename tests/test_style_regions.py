@@ -422,13 +422,18 @@ class TestStyleRegions:
         left_cols = [col for x1, x2, col in segs if abs(x1 - min_x) < 1e-6 or abs(x2 - min_x) < 1e-6]
         assert "#1111ff" in left_cols
 
-    def test_preset_region_creates_style_region(self):
+    def test_preset_region_creates_style_region(self, ethanol):
         """Preset with 'regions' key should load region_specs on config."""
         from xyzrender.config import build_config
 
         cfg = build_config("mtube")
         assert cfg.region_specs is not None
         assert "M" in cfg.region_specs
+        for overrides in ({"gradient": "unknown"}, {"gradient": "bands", "gradient_bands": 0}):
+            cfg = build_config("default")
+            cfg.region_specs = {"all": overrides}
+            with pytest.raises(ValueError, match="gradient"):
+                render(ethanol, config=cfg)
 
     def test_user_region_overrides_preset_region(self):
         """User region wins over preset region for overlapping atoms."""

@@ -1,0 +1,9 @@
+{
+  "atom_scale": 6.0,
+  "atom_stroke_width": 5,
+  "hide_bonds": true,
+  "bond_orders": false,
+  "atom_interlocking": true,
+  "gradient": "bands",
+  "gradient_bands": 3
+}

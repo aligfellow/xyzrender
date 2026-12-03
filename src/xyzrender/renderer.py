@@ -95,15 +95,190 @@ def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
     return hydrogen_indices
 
 
-def _sphere_gradient_def(gid: str, xi: float, yi: float, r_px: float, stops: list[tuple[str, str]]) -> str:
-    """User-space radial gradient centred on the projected sphere, focal upper-left."""
-    stops_xml = "".join(f'<stop offset="{off}" stop-color="{col}"/>' for off, col in stops)
-    return (
-        f'<defs><radialGradient id="{gid}" gradientUnits="userSpaceOnUse" '
-        f'cx="{round(xi)}" cy="{round(yi)}" r="{round(r_px * 1.32)}" '
-        f'fx="{round(xi - r_px * 0.34)}" fy="{round(yi - r_px * 0.34)}">'
-        f"{stops_xml}</radialGradient></defs>"
-    )
+def _sphere_band_colors(color: Color, cfg: RenderConfig, strength: float, bands: int) -> list[Color]:
+    """Shared cartoon palette for circular discs and interlock silhouettes."""
+    _, lightness, saturation = color.to_hls()
+    saturation_weight = min(1.0, max(0.0, (saturation - 0.05) / 0.15))
+    shifts = {
+        "hue_shift_factor": cfg.hue_shift_factor * saturation_weight,
+        "light_shift_factor": cfg.light_shift_factor,
+        "saturation_shift_factor": cfg.saturation_shift_factor * saturation_weight,
+    }
+    hi = color.lighten(strength=strength * 2.0, **shifts)
+    lo = color.darken(strength=strength * 0.20, **shifts)
+    # Near white, reserve a lighter highlight by shading the body toward lo.
+    # This depends on tonal headroom, not the atom's element or output format.
+    shadow_room = lightness - lo.to_hls()[1]
+    highlight_room = hi.to_hls()[1] - lightness
+    balance = max(0.0, (shadow_room - highlight_room) / (2 * shadow_room)) if shadow_room > 0 else 0.0
+    middle = color.blend(lo, balance)
+    if bands == 2:
+        return [hi, middle]
+    base_index = bands // 2
+    return [
+        hi.blend(middle, index / base_index)
+        if index <= base_index
+        else middle.blend(lo, (index - base_index) / (bands - 1 - base_index))
+        for index in range(bands)
+    ]
+
+
+def _sphere_gradient_stops(
+    color: Color,
+    cfg: RenderConfig,
+    strength: float,
+    *,
+    vdw: bool = False,
+    user_space: bool = False,
+    fog_color: Color | None = None,
+    fog_factor: float = 0.0,
+) -> str:
+    """Use one relative highlight/shadow profile for every sphere gradient.
+
+    Smooth stops preserve the existing atom/VdW styles. Cartoon boundaries use
+    equally spaced disc radii; their shared radial geometry is emitted by
+    _sphere_gradient_def. Neutral colors retain neutral highlights/shadows.
+    """
+    bands = cfg.gradient_bands
+    end = "1" if user_space else "100%"
+    if cfg.gradient != "bands":
+        if vdw:
+            lo = color.darken(
+                strength=strength,
+                hue_shift_factor=cfg.hue_shift_factor,
+                light_shift_factor=cfg.light_shift_factor,
+                saturation_shift_factor=cfg.saturation_shift_factor,
+            )
+            stops = [("0%", color), (end, lo)]
+        else:
+            hi, me, lo = get_gradient_colors(color, cfg, strength=strength)
+            stops = [("0%", hi), (".4" if user_space else "40%", me), (end, lo)]
+    else:
+        palette = _sphere_band_colors(color, cfg, strength, bands)
+        stops = [("0%", palette[0])]
+        for index in range(bands - 1):
+            offset = f"{(index + 1) / bands:.9g}"
+            stops.extend(((offset, palette[index]), (offset, palette[index + 1])))
+        stops.append((end, palette[-1]))
+    xml = []
+    for offset, shade in stops:
+        hex_color = blend_fog(shade.hex, fog_color, fog_factor) if fog_color is not None else shade.hex
+        xml.append(f'<stop offset="{offset}" stop-color="{hex_color}"/>')
+    return "".join(xml)
+
+
+def _sphere_gradient_def(
+    gid: str,
+    stops: str,
+    *,
+    sphere: tuple[float, float, float] | None = None,
+    cartoon: bool = False,
+) -> str:
+    """Anchor bands to the original sphere, including clipped silhouettes.
+
+    With focus C-.30R and radius R, the radial coordinate f describes a disc
+    of radius fR centred at C-.30R(1-f), matching the cheap nested-disc view.
+    Smooth styles retain their established geometry and serialization.
+    """
+    if sphere is None:
+        geometry = (
+            'cx=".5" cy=".5" fx=".35" fy=".35" r=".5"' if cartoon else 'cx=".5" cy=".5" fx=".33" fy=".33" r=".66"'
+        )
+        return f'<radialGradient id="{gid}" {geometry}>{stops}</radialGradient>'
+    xi, yi, radius = sphere
+    if cartoon:
+        geometry = (
+            f'cx="{xi:.3f}" cy="{yi:.3f}" r="{radius:.3f}" fx="{xi - radius * 0.30:.3f}" fy="{yi - radius * 0.30:.3f}"'
+        )
+    else:
+        geometry = (
+            f'cx="{round(xi)}" cy="{round(yi)}" r="{round(radius * 1.32)}" '
+            f'fx="{round(xi - radius * 0.34)}" fy="{round(yi - radius * 0.34)}"'
+        )
+    return f'<defs><radialGradient id="{gid}" gradientUnits="userSpaceOnUse" {geometry}>{stops}</radialGradient></defs>'
+
+
+def _cartoon_polygon_svg(
+    points: np.ndarray,
+    radius: float,
+    palette: list[Color],
+    *,
+    stroke_attr: str = "",
+    group_attr: str = "",
+    fog_color: Color | None = None,
+    fog_factor: float = 0.0,
+) -> str:
+    """Shade a convex interlock polygon with rounded, lightward-scaled bands.
+
+    The interlock producer guarantees a convex, nondegenerate boundary.
+    Quadratic curves through edge midpoints round the inner contours. Their
+    midpoint polygon supplies an interior anchor, keeping scaled curves nested
+    without clipping or general insets. Opacity and DOF apply once to the whole
+    material, and the original outer silhouette has the only stroke.
+    """
+    # Cosmetic detail is independent of the denser shared visibility boundary.
+    controls = points
+    if len(points) > 12:
+        closed = np.vstack((points, points[:1]))
+        boundary_edges = np.diff(closed, axis=0)
+        lengths = np.linalg.norm(boundary_edges, axis=1)
+        perimeter = np.r_[0, np.cumsum(lengths)]
+        # Sample from a centroid ray so a change of first hull vertex cannot
+        # shift the phase of the rounded contours during rotation.
+        local_boundary = points - points[0]
+        following_boundary = closed[1:] - points[0]
+        cross_boundary = (
+            local_boundary[:, 0] * following_boundary[:, 1] - local_boundary[:, 1] * following_boundary[:, 0]
+        )
+        centroid = points[0] + ((local_boundary + following_boundary) * cross_boundary[:, None]).sum(axis=0) / (
+            3 * cross_boundary.sum()
+        )
+        fraction = np.divide(
+            centroid[1] - points[:, 1],
+            boundary_edges[:, 1],
+            out=np.zeros(len(points)),
+            where=boundary_edges[:, 1] != 0,
+        )
+        crossing = (boundary_edges[:, 1] != 0) & (fraction >= 0) & (fraction <= 1)
+        x = points[:, 0] + fraction * boundary_edges[:, 0]
+        edge = int(np.argmin(np.where(crossing, x, np.inf)))
+        origin = perimeter[edge] + fraction[edge] * lengths[edge]
+        samples = (origin + np.linspace(0, perimeter[-1], 12, endpoint=False)) % perimeter[-1]
+        controls = np.column_stack([np.interp(samples, perimeter, closed[:, axis]) for axis in (0, 1)])
+    # Work relative to one vertex to avoid cancellation in the area centroid.
+    midpoints = (controls + np.roll(controls, -1, axis=0)) / 2
+    local = midpoints - midpoints[0]
+    following = np.roll(local, -1, axis=0)
+    cross = local[:, 0] * following[:, 1] - local[:, 1] * following[:, 0]
+    area = cross.sum()
+    center = ((local + following) * cross[:, None]).sum(axis=0) / (3 * area)
+    direction = np.array([-0.30 * radius, -0.30 * radius])
+    edges = following - local
+    distances = np.sign(area) * (edges[:, 0] * (center[1] - local[:, 1]) - edges[:, 1] * (center[0] - local[:, 0]))
+    rates = np.sign(area) * (edges[:, 0] * direction[1] - edges[:, 1] * direction[0])
+    limits = np.divide(distances, -rates, out=np.full_like(rates, np.inf), where=rates < 0)
+    # Retain the usual offset unless it gets too close to a fragment's edge.
+    anchor = midpoints[0] + center + direction * min(1.0, 0.8 * float(limits.min()))
+    svg = [f"<g{group_attr}>"]
+    outer_coords = " ".join(f"{x:.3f},{y:.3f}" for x, y in points)
+    for index, shade in enumerate(reversed(palette)):
+        fraction = (len(palette) - index) / len(palette)
+        fill = blend_fog(shade.hex, fog_color, fog_factor) if fog_color is not None else shade.hex
+        if index == 0:
+            svg.append(f'<polygon points="{outer_coords}" fill="{fill}"/>')
+        else:
+            band = anchor + fraction * (midpoints - anchor)
+            control = anchor + fraction * (controls[0] - anchor)
+            # At each midpoint, SVG's reflected T control is the next vertex.
+            path = f"M{band[-1, 0]:.3f},{band[-1, 1]:.3f} Q{control[0]:.3f},{control[1]:.3f} "
+            path += f"{band[0, 0]:.3f},{band[0, 1]:.3f} "
+            path += " ".join(f"T{x:.3f},{y:.3f}" for x, y in band[1:])
+            svg.append(f'<path d="{path} Z" fill="{fill}"/>')
+    if stroke_attr:
+        # Stroke last: narrow fragments must not let inner bands cover it.
+        svg.append(f'<polygon points="{outer_coords}" fill="none"{stroke_attr}/>')
+    svg.append("</g>")
+    return "".join(svg)
 
 
 class _BondAttrs(NamedTuple):
@@ -599,11 +774,11 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     # Per-atom gradient and skeletal flags (style-region aware)
     _atom_use_grad: list[bool] | None = None
     if _acfg is not None:
-        _atom_use_grad = [_acfg[ai].gradient and not _acfg[ai].skeletal_style for ai in range(n)]
+        _atom_use_grad = [bool(_acfg[ai].gradient) and not _acfg[ai].skeletal_style for ai in range(n)]
         use_grad = any(_atom_use_grad)
         any_skeletal = any(_acfg[ai].skeletal_style for ai in range(n))
     else:
-        use_grad = cfg.gradient and not cfg.skeletal_style
+        use_grad = bool(cfg.gradient) and not cfg.skeletal_style
         any_skeletal = cfg.skeletal_style
     if any_skeletal:
         from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
@@ -626,19 +801,14 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 if _atom_use_grad is not None and not _atom_use_grad[ai]:
                     continue
                 acfg = _acfg[ai] if _acfg is not None else cfg
-                hi, me, lo = get_gradient_colors(colors[ai], acfg, strength=acfg.atom_gradient_strength)
                 t = fog_f[ai]
-                hi, me, lo = (Color.from_str(blend_fog(c.hex, fog_col, t)) for c in (hi, me, lo))
+                stops = _sphere_gradient_stops(
+                    colors[ai], acfg, acfg.atom_gradient_strength, fog_color=fog_col, fog_factor=t
+                )
                 _stroke_src = struct_stroke_colors[ai] or acfg.atom_stroke_color
                 _base_stroke = colors[ai].hex if _stroke_src == "atom" else _stroke_src
                 atom_fog_stroke[ai] = blend_fog(_base_stroke, fog_col, fog_f[ai])
-                svg.append(
-                    f'    <radialGradient id="g{ai}" cx=".5" cy=".5" fx=".33" fy=".33" r=".66">'
-                    f'<stop offset="0%" stop-color="{hi.hex}"/>'
-                    f'<stop offset="40%" stop-color="{me.hex}"/>'
-                    f'<stop offset="100%" stop-color="{lo.hex}"/>'
-                    f"</radialGradient>"
-                )
+                svg.append("    " + _sphere_gradient_def(f"g{ai}", stops, cartoon=acfg.gradient == "bands"))
         else:
             # Shared gradient defs keyed by (atomic_number, colour_hex, shift_factors).
             # Default CPK: one def per element. Overlay/ensemble/cmap: one per
@@ -659,6 +829,8 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                     acfg.light_shift_factor,
                     acfg.saturation_shift_factor,
                     acfg.atom_gradient_strength,
+                    acfg.gradient,
+                    acfg.gradient_bands,
                 )
                 if key in seen or ai in hidden:
                     continue
@@ -666,14 +838,8 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 if _acfg is not None:
                     gid += f"_{id(acfg) & 0xFFFF:04x}"
                 seen[key] = gid
-                hi, me, lo = get_gradient_colors(colors[ai], acfg, strength=acfg.atom_gradient_strength)
-                svg.append(
-                    f'    <radialGradient id="g{gid}" cx=".5" cy=".5" fx=".33" fy=".33" r=".66">'
-                    f'<stop offset="0%" stop-color="{hi.hex}"/>'
-                    f'<stop offset="40%" stop-color="{me.hex}"/>'
-                    f'<stop offset="100%" stop-color="{lo.hex}"/>'
-                    f"</radialGradient>"
-                )
+                stops = _sphere_gradient_stops(colors[ai], acfg, acfg.atom_gradient_strength)
+                svg.append("    " + _sphere_gradient_def(f"g{gid}", stops, cartoon=acfg.gradient == "bands"))
         svg.append("  </defs>")
 
     # VdW surface defs
@@ -688,18 +854,8 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             an = a_nums[ai]
             if an not in seen_vdw:
                 seen_vdw.add(an)
-                hi = colors[ai]  # true atom color at center
-                lo = colors[ai].darken(
-                    strength=cfg.vdw_gradient_strength,
-                    hue_shift_factor=cfg.hue_shift_factor,
-                    light_shift_factor=cfg.light_shift_factor,
-                    saturation_shift_factor=cfg.saturation_shift_factor,
-                )
-                svg.append(
-                    f'    <radialGradient id="vg{an}" cx=".5" cy=".5" fx=".33" fy=".33" r=".66">'
-                    f'<stop offset="0%" stop-color="{hi.hex}"/><stop offset="100%" stop-color="{lo.hex}"/>'
-                    f"</radialGradient>"
-                )
+                stops = _sphere_gradient_stops(colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True)
+                svg.append("    " + _sphere_gradient_def(f"vg{an}", stops, cartoon=cfg.gradient == "bands"))
         svg.append("  </defs>")
 
     # --- Convex hull facets (low-alpha plane behind molecule) ---
@@ -1682,20 +1838,38 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                     f'  <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{_r_px:.1f}" '
                     f'fill="{_glow_fill}" filter="url(#glow)"{op_attr_atom}/>'
                 )
-            if _grad_ai:
+            if _grad_ai and acfg.gradient == "bands" and _poly_xy is not None:
+                fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if cfg.fog else _stroke_atom
+                svg.append(
+                    "  "
+                    + _cartoon_polygon_svg(
+                        np.column_stack((_pxs, _pys)),
+                        _r_px,
+                        _sphere_band_colors(colors[ai], acfg, acfg.atom_gradient_strength, acfg.gradient_bands),
+                        stroke_attr=f' stroke="{fs_atom}" stroke-width="{_sw_ai:.1f}"' if _sw_ai > 0 else "",
+                        group_attr=op_attr_atom + dof_attr,
+                        fog_color=fog_col if cfg.fog else None,
+                        fog_factor=fog_f[ai] if cfg.fog else 0.0,
+                    )
+                )
+            elif _grad_ai:
                 # Inline gradient def when no shared def exists for this atom:
                 # interlock polygons (anchored at sphere centre, not the
                 # polygon's bounding box), or tube/wire dot fallbacks promoted
                 # to gradient without cfg.gradient being set.
                 if _poly_xy is not None or not use_grad:
-                    hi, me, lo = get_gradient_colors(colors[ai], acfg, strength=acfg.atom_gradient_strength)
-                    if cfg.fog:
-                        t = fog_f[ai]
-                        hi, me, lo = (Color.from_str(blend_fog(c.hex, fog_col, t)) for c in (hi, me, lo))
+                    stops = _sphere_gradient_stops(
+                        colors[ai],
+                        acfg,
+                        acfg.atom_gradient_strength,
+                        user_space=True,
+                        fog_color=fog_col if cfg.fog else None,
+                        fog_factor=fog_f[ai] if cfg.fog else 0.0,
+                    )
                     grad_id = f"p{ai}"
                     svg.append(
                         "  "
-                        + _sphere_gradient_def(grad_id, xi, yi, _r_px, [("0%", hi.hex), (".4", me.hex), ("1", lo.hex)])
+                        + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, _r_px), cartoon=acfg.gradient == "bands")
                     )
                     fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if use_per_atom_grad else _stroke_atom
                 elif use_per_atom_grad:
@@ -1859,24 +2033,31 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             if poly is not None:
                 xi, yi = _proj(pos[ai], scale, cx, cy, canvas_w, canvas_h)
                 vr = raw_vdw_sphere[ai] * cfg.vdw_scale * scale
-                lo = colors[ai].darken(
-                    strength=cfg.vdw_gradient_strength,
-                    hue_shift_factor=cfg.hue_shift_factor,
-                    light_shift_factor=cfg.light_shift_factor,
-                    saturation_shift_factor=cfg.saturation_shift_factor,
-                )
-                gid = f"vgi{next(_vdw_grad_counter)}"
-                svg.append("    " + _sphere_gradient_def(gid, xi, yi, vr, [("0%", colors[ai].hex), ("1", lo.hex)]))
                 xs = canvas_w / 2 + scale * (poly[:, 0] - cx)
                 ys = canvas_h / 2 - scale * (poly[:, 1] - cy)
-                pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
-                svg.append(f'    <polygon points="{pts}" fill="url(#{gid})"{stroke_attr}/>')
+                if cfg.gradient == "bands":
+                    svg.append(
+                        "    "
+                        + _cartoon_polygon_svg(
+                            np.column_stack((xs, ys)),
+                            vr,
+                            _sphere_band_colors(colors[ai], cfg, cfg.vdw_gradient_strength, cfg.gradient_bands),
+                            stroke_attr=stroke_attr,
+                        )
+                    )
+                else:
+                    stops = _sphere_gradient_stops(
+                        colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True, user_space=True
+                    )
+                    gid = f"vgi{next(_vdw_grad_counter)}"
+                    svg.append("    " + _sphere_gradient_def(gid, stops, sphere=(xi, yi, vr)))
+                    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
+                    svg.append(f'    <polygon points="{pts}" fill="url(#{gid})"{stroke_attr}/>')
             else:
                 vr = raw_vdw_sphere[ai] * cfg.vdw_scale * scale
                 xi, yi = _proj(pos[ai], scale, cx, cy, canvas_w, canvas_h)
-                svg.append(
-                    f'    <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{vr:.1f}" fill="url(#vg{a_nums[ai]})"{stroke_attr}/>'
-                )
+                fill = f"url(#vg{a_nums[ai]})"
+                svg.append(f'    <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{vr:.1f}" fill="{fill}"{stroke_attr}/>')
         svg.append("  </g>")
 
     # --- Annotations (bond/angle/dihedral/custom labels, always on top) ---
