@@ -88,16 +88,26 @@ def test_projection_requires_integer_row_ids_independent_of_insertion_order():
 
 
 @pytest.mark.parametrize(
-    ("local_style", "edge", "primitive"),
+    ("global_style", "local_style", "edge", "primitive"),
     [
-        ({"atom_stroke_width": 100}, {}, "circle"),
-        ({"bond_width": 0, "bond_outline_width": 80}, {}, "line"),
-        *[({"bond_width": 100, "bond_outline_width": 80}, {"bond_order": order}, "line") for order in (1, 1.5, 2, 3)],
-        ({}, {"TS": True, "bond_width_override": 100, "bond_outline_width_override": 80}, "line"),
-        ({}, {"NCI": True, "bond_width_override": 100, "bond_outline_width_override": 80}, "line"),
+        ({}, {"atom_stroke_width": 100}, {}, "circle"),
+        ({}, {"bond_width": 0, "bond_outline_width": 80}, {}, "line"),
+        *[
+            ({}, {"bond_width": 100, "bond_outline_width": 80}, {"bond_order": order}, "line")
+            for order in (1, 1.5, 2, 3)
+        ],
+        ({}, {}, {"TS": True, "bond_width_override": 100, "bond_outline_width_override": 80}, "line"),
+        ({}, {}, {"NCI": True, "bond_width_override": 100, "bond_outline_width_override": 80}, "line"),
+        pytest.param(
+            {"atom_scale": 0, "atom_stroke_width": 0, "bond_width": 50, "bond_outline_width": 3},
+            {},
+            None,
+            "circle",
+            id="fallback-marker",
+        ),
     ],
 )
-def test_fitting_and_paint_use_bound_widths(local_style, edge, primitive):
+def test_fitting_and_paint_use_bound_widths(global_style, local_style, edge, primitive):
     from dataclasses import replace
     from xml.etree import ElementTree as ET
 
@@ -109,10 +119,14 @@ def test_fitting_and_paint_use_bound_widths(local_style, edge, primitive):
     graph = nx.Graph()
     graph.add_node(0, symbol="C", position=(-2.0, 0.0, 0.0))
     graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
-    graph.add_edge(0, 1, bond_order=1.0)
-    graph[0][1].update(edge)
-    config = RenderConfig(
-        auto_orient=False, gradient=False, fog=False, bond_width=0, bond_orders=True, ts_width=30, nci_width=40
+    if edge is not None:
+        graph.add_edge(0, 1, bond_order=1.0)
+        graph[0][1].update(edge)
+    config = replace(
+        RenderConfig(
+            auto_orient=False, gradient=False, fog=False, bond_width=0, bond_orders=True, ts_width=30, nci_width=40
+        ),
+        **global_style,
     )
     config.style_regions = [StyleRegion([0, 1], replace(config, **local_style))]
     root = ET.fromstring(render_svg(graph, config))
