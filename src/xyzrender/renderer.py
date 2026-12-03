@@ -1306,7 +1306,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
 
         # Phase 1 — outlines first; atom disc next will mask the central join.
         for aj_int, battrs, geometry, fill_phase in _outgoing_bonds:
-            if fill_phase == "fill":
+            if fill_phase == "fill" and battrs.outline_color and battrs.outline_width > 0:
                 add_bond(ai, aj_int, battrs, geometry, phase="outline")
 
         xi, yi = _px[ai], _py[ai]
