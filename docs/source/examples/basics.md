@@ -35,8 +35,8 @@ The `tube` and `wire` presets hide atom circles and colour each bond by its endp
 
 The `cartoon` preset combines slightly larger bubble-style atoms, interlocking contacts and three colour bands, with all hydrogens shown by default. Banded shading also works with other presets:
 
-| Cartoon caffeine | Primary VdW caffeine, three bands |
-|------------------|----------------------------------|
+| Cartoon caffeine | `vdw` + `gradient="bands"` |
+|------------------|----------------------------|
 | ![Cartoon caffeine](../../../examples/images/caffeine_cartoon.svg) | ![Banded VdW caffeine](../../../examples/images/caffeine_vdw_bands.svg) |
 
 ```python
