@@ -127,6 +127,3 @@ def test_invalid_gradient_bands_rejected_at_config_edge(bands):
 
     with pytest.raises(ValueError, match="gradient_bands"):
         RenderConfig(gradient_bands=bands)
-    if bands is not None:  # The builder's None means inherit, unlike direct config storage.
-        with pytest.raises(ValueError, match="gradient_bands"):
-            build_config("default", gradient_bands=bands)

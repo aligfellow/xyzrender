@@ -44,81 +44,29 @@ xyzrender caffeine.xyz --config default --no-fog
 
 ## Smooth and banded sphere gradients
 
-Select the shading mode with `gradient`; set its band count separately:
+Use `gradient="smooth"` (or `True`) for smooth shading, `"bands"` for hard colour
+bands, or `False` for flat primary atoms. `gradient_bands` defaults to `3` and accepts
+integers of at least `2`; setting the count alone does not enable banding.
 
 ```python
 from xyzrender import render
 
-render(mol, gradient="bands")                    # Three bands by default.
-render(mol, gradient="bands", gradient_bands=2)  # Highlight and body.
-render(mol, gradient="smooth")                   # Smooth shading.
-render(mol, gradient=False)                      # Flat primary atoms.
-```
-
-`True` is the compatible spelling of `"smooth"`; both render smoothly even
-when a band count is retained. `"bands"` selects hard bands. `gradient_bands`
-defaults to `3` and must be an integer of at least `2`; changing the count
-does not enable banding. Two bands give a broad light highlight disc on the
-base color, and three add a modest outer shadow. Four, five or more bands sample
-the same profile. Very light base colors are bounded before shading to leave
-room for a visible highlight; this applies to any atom color. The cap fades
-out with the requested lightness contrast, and zero strength preserves the
-original flat color.
-Interlocking spheres use rounded inner bands that follow their visible shape.
-The outer silhouette and atom drawing order are unchanged.
-
-```python
-from xyzrender import build_config, render
-
-three_bands = build_config("default", gradient="bands")
-render(mol, config=three_bands)
-two_bands = build_config("default", gradient="bands", gradient_bands=2)
-render(mol, config=two_bands)
-smooth = build_config("default", gradient=True, gradient_bands=2)
-```
-
-The `cartoon` preset combines three bands with atom scale `6.0`, interlocking
-and no bonds. It shows all hydrogens by default and is slightly larger than
-`bubble` (scale `5.5`); explicit hydrogen options still override the preset:
-
-```python
-render(mol, config="cartoon")
+render(mol, config="cartoon")                    # Three bands, all hydrogens.
 render(mol, config="vdw", gradient="bands")
+render(mol, gradient="bands", gradient_bands=2)  # Highlight and body.
+render(mol, gradient="smooth")
 ```
 
-Banding is a gradient option that composes with existing presets; it does not
-change atom size or other geometry settings. For example,
-`build_config("vdw", gradient="bands")` bands a space-filling style.
-A custom preset or region config can set `"gradient": "bands"` and
-`"gradient_bands": 2`.
-Existing gradient strength
-and hue/lightness/saturation settings still control the colors: highlights
-shift toward yellow and shadows toward blue through the existing color helpers.
-Hue/saturation shifts fade out for nearly neutral colors, keeping gray and
-white atoms free of colored shadow casts. Lightness contrast still applies.
-Banding applies to primary atom and VdW sphere gradients; bond cylinders keep
-their existing shading. A pure white base uses a light neutral highlight above
-a gray body and rim, keeping the surface visible against a white background.
-A pure black base cannot have a darker shadow. Zero gradient strength is flat.
+Two bands give a highlight and body; three add an outer shadow. Higher counts
+sample the same profile. Existing gradient strength and hue/lightness/saturation
+settings control the colours. Neutral colours stay neutral, and very pale bases
+are shaded enough to retain a visible highlight. Zero strength preserves the
+original colour. Interlocking spheres use rounded bands within their silhouette.
 
-As with other `build_config` keywords, passing `gradient_bands=None` leaves the
-preset count unchanged. A stored `RenderConfig.gradient_bands` always contains
-an integer of at least two; use `gradient=True` or `"smooth"` to return to
-smooth shading while retaining that count.
-Regions apply the setting to their primary atom spheres. The separate VdW
-overlay uses the scene-level gradient mode and band count, with its existing
-`vdw_gradient_strength`. Primary VdW uses the ordinary atom shading fields.
-
-Circular SVG bands use adjacent stops with the same offset and retain shared
-sphere materials. Interlocked cartoon shapes use a polygon for the outer fill
-and compact quadratic paths for inner bands, with one final outer outline.
-Opacity and depth-of-field apply
-once to the complete shaded atom, so nested fills do not accumulate alpha.
-Both forms use the same color palette for static and GIF frames; SVG markup
-grows with the band count. SVG and PNG retain the full rendered colors.
-
-For CLI use, select `--config cartoon`, or put the mode and count in a custom
-JSON config, for example `{"gradient": "bands", "gradient_bands": 4}`.
+Presets and style regions accept both settings. Regions control primary atoms;
+the VdW overlay uses the scene's gradient settings and `vdw_gradient_strength`.
+Bond shading is independent. For CLI use, select `--config cartoon` or use a
+JSON config such as `{"gradient": "bands", "gradient_bands": 4}`.
 
 ## Custom presets (JSON)
 

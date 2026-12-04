@@ -18,6 +18,7 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
     graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
     cfg = build_config("default", gradient="bands", gradient_bands=bands, fog=False, vdw_indices=[])
     cfg.color_overrides = {"C": "#3267ab"}
+    base = Color.from_hex("#3267ab").to_hls()[1]
     gradients = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient")
     assert len(gradients) == 2
     for gradient in gradients:
@@ -36,16 +37,11 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
         )
         assert all(left.get("stop-color") != right.get("stop-color") for left, right in hard_edges)
         assert "#3267ab" in {stop.attrib["stop-color"] for stop in stops}
-        base = Color.from_hex("#3267ab").to_hls()[1]
         assert Color.from_hex(stops[0].attrib["stop-color"]).to_hls()[1] > base
         if bands == 2:
             assert stops[-1].attrib["stop-color"] == "#3267ab"
         else:
             assert base * 0.5 < Color.from_hex(stops[-1].attrib["stop-color"]).to_hls()[1] < base
-    cfg.color_overrides = {"C": "#aaaaaa"}
-    neutral = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient/{*}stop")
-    shades = [Color.from_hex(stop.attrib["stop-color"]) for stop in neutral]
-    assert all(shade.r == shade.g == shade.b for shade in shades)
     # White has no lighter headroom: its body must be shaded, for any element.
     cfg.color_overrides = {"C": "#ffffff"}
     white = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient")

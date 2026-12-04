@@ -96,13 +96,13 @@ def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
     return hydrogen_indices
 
 
-def _sphere_band_colors(color: Color, cfg: RenderConfig, strength: float, bands: int) -> list[Color]:
-    """Shared cartoon palette for circular discs and interlock silhouettes."""
+def _sphere_band_colors(color: Color, cfg: RenderConfig, strength: float) -> list[Color]:
+    """Return the shared band palette for circles and interlock silhouettes."""
+    bands = cfg.gradient_bands
     if strength == 0:
         return [color] * bands
     hue, lightness, saturation = color.to_hls()
-    # Reserve highlight headroom in the material itself. The cap fades out
-    # with requested contrast, so zero contrast preserves the original color.
+    # Reserve highlight headroom on pale bases, scaled by the requested contrast.
     limit = 1 - min(1 - _BAND_MAX_BASE_LIGHTNESS, max(0.0, cfg.light_shift_factor * strength))
     if lightness > limit:
         color = Color.from_hls(hue, limit, saturation)
@@ -115,8 +115,7 @@ def _sphere_band_colors(color: Color, cfg: RenderConfig, strength: float, bands:
     }
     hi = color.lighten(strength=strength * 2.0, **shifts)
     lo = color.darken(strength=strength * 0.20, **shifts)
-    # Near white, reserve a lighter highlight by shading the body toward lo.
-    # This depends on tonal headroom, not the atom's element or output format.
+    # Balance the body toward shadow when the highlight has less tonal room.
     shadow_room = lightness - lo.to_hls()[1]
     highlight_room = hi.to_hls()[1] - lightness
     balance = max(0.0, (shadow_room - highlight_room) / (2 * shadow_room)) if shadow_room > 0 else 0.0
@@ -142,33 +141,27 @@ def _sphere_gradient_stops(
     fog_color: Color | None = None,
     fog_factor: float = 0.0,
 ) -> str:
-    """Use one relative highlight/shadow profile for every sphere gradient.
-
-    Smooth stops preserve the existing atom/VdW styles. Cartoon boundaries use
-    equally spaced disc radii; their shared radial geometry is emitted by
-    _sphere_gradient_def. Neutral colors retain neutral highlights/shadows.
-    """
-    bands = cfg.gradient_bands
+    """Serialize sphere shading stops with optional fog."""
     end = "1" if user_space else "100%"
-    if cfg.gradient != "bands":
-        if vdw:
-            lo = color.darken(
-                strength=strength,
-                hue_shift_factor=cfg.hue_shift_factor,
-                light_shift_factor=cfg.light_shift_factor,
-                saturation_shift_factor=cfg.saturation_shift_factor,
-            )
-            stops = [("0%", color), (end, lo)]
-        else:
-            hi, me, lo = get_gradient_colors(color, cfg, strength=strength)
-            stops = [("0%", hi), (".4" if user_space else "40%", me), (end, lo)]
-    else:
-        palette = _sphere_band_colors(color, cfg, strength, bands)
+    if cfg.gradient == "bands":
+        bands = cfg.gradient_bands
+        palette = _sphere_band_colors(color, cfg, strength)
         stops = [("0%", palette[0])]
         for index in range(bands - 1):
             offset = f"{(index + 1) / bands:.9g}"
             stops.extend(((offset, palette[index]), (offset, palette[index + 1])))
         stops.append((end, palette[-1]))
+    elif vdw:
+        lo = color.darken(
+            strength=strength,
+            hue_shift_factor=cfg.hue_shift_factor,
+            light_shift_factor=cfg.light_shift_factor,
+            saturation_shift_factor=cfg.saturation_shift_factor,
+        )
+        stops = [("0%", color), (end, lo)]
+    else:
+        hi, me, lo = get_gradient_colors(color, cfg, strength=strength)
+        stops = [("0%", hi), (".4" if user_space else "40%", me), (end, lo)]
     xml = []
     for offset, shade in stops:
         hex_color = blend_fog(shade.hex, fog_color, fog_factor) if fog_color is not None else shade.hex
@@ -181,33 +174,21 @@ def _sphere_gradient_def(
     stops: str,
     *,
     sphere: tuple[float, float, float] | None = None,
-    cartoon: bool = False,
+    banded: bool = False,
 ) -> str:
-    """Anchor bands to the original sphere, including clipped silhouettes.
-
-    With focus C-.30R and radius R, the radial coordinate f describes a disc
-    of radius fR centred at C-.30R(1-f), matching the cheap nested-disc view.
-    Smooth styles retain their established geometry and serialization.
-    """
+    """Define a shared circle gradient or a smooth fill anchored to a sphere."""
     if sphere is None:
-        geometry = (
-            'cx=".5" cy=".5" fx=".35" fy=".35" r=".5"' if cartoon else 'cx=".5" cy=".5" fx=".33" fy=".33" r=".66"'
-        )
+        geometry = 'cx=".5" cy=".5" fx=".35" fy=".35" r=".5"' if banded else 'cx=".5" cy=".5" fx=".33" fy=".33" r=".66"'
         return f'<radialGradient id="{gid}" {geometry}>{stops}</radialGradient>'
     xi, yi, radius = sphere
-    if cartoon:
-        geometry = (
-            f'cx="{xi:.3f}" cy="{yi:.3f}" r="{radius:.3f}" fx="{xi - radius * 0.30:.3f}" fy="{yi - radius * 0.30:.3f}"'
-        )
-    else:
-        geometry = (
-            f'cx="{round(xi)}" cy="{round(yi)}" r="{round(radius * 1.32)}" '
-            f'fx="{round(xi - radius * 0.34)}" fy="{round(yi - radius * 0.34)}"'
-        )
+    geometry = (
+        f'cx="{round(xi)}" cy="{round(yi)}" r="{round(radius * 1.32)}" '
+        f'fx="{round(xi - radius * 0.34)}" fy="{round(yi - radius * 0.34)}"'
+    )
     return f'<defs><radialGradient id="{gid}" gradientUnits="userSpaceOnUse" {geometry}>{stops}</radialGradient></defs>'
 
 
-def _cartoon_polygon_svg(
+def _banded_polygon_svg(
     points: np.ndarray,
     radius: float,
     palette: list[Color],
@@ -217,15 +198,7 @@ def _cartoon_polygon_svg(
     fog_color: Color | None = None,
     fog_factor: float = 0.0,
 ) -> str:
-    """Shade a convex interlock polygon with rounded, lightward-scaled bands.
-
-    The interlock producer guarantees a convex, nondegenerate boundary.
-    Quadratic curves through edge midpoints round the inner contours. Their
-    midpoint polygon supplies an interior anchor, keeping scaled curves nested
-    without clipping or general insets. Opacity and DOF apply once to the whole
-    material, and the original outer silhouette has the only stroke.
-    """
-    # Cosmetic detail is independent of the denser shared visibility boundary.
+    """Shade a convex interlock boundary with nested rounded bands."""
     controls = points
     if len(points) > 12:
         closed = np.vstack((points, points[:1]))
@@ -817,7 +790,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 _stroke_src = struct_stroke_colors[ai] or acfg.atom_stroke_color
                 _base_stroke = colors[ai].hex if _stroke_src == "atom" else _stroke_src
                 atom_fog_stroke[ai] = blend_fog(_base_stroke, fog_col, fog_f[ai])
-                svg.append("    " + _sphere_gradient_def(f"g{ai}", stops, cartoon=acfg.gradient == "bands"))
+                svg.append("    " + _sphere_gradient_def(f"g{ai}", stops, banded=acfg.gradient == "bands"))
         else:
             # Shared gradient defs keyed by (atomic_number, colour_hex, shift_factors).
             # Default CPK: one def per element. Overlay/ensemble/cmap: one per
@@ -848,7 +821,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                     gid += f"_{id(acfg) & 0xFFFF:04x}"
                 seen[key] = gid
                 stops = _sphere_gradient_stops(colors[ai], acfg, acfg.atom_gradient_strength)
-                svg.append("    " + _sphere_gradient_def(f"g{gid}", stops, cartoon=acfg.gradient == "bands"))
+                svg.append("    " + _sphere_gradient_def(f"g{gid}", stops, banded=acfg.gradient == "bands"))
         svg.append("  </defs>")
 
     # VdW surface defs
@@ -864,7 +837,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
             if an not in seen_vdw:
                 seen_vdw.add(an)
                 stops = _sphere_gradient_stops(colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True)
-                svg.append("    " + _sphere_gradient_def(f"vg{an}", stops, cartoon=cfg.gradient == "bands"))
+                svg.append("    " + _sphere_gradient_def(f"vg{an}", stops, banded=cfg.gradient == "bands"))
         svg.append("  </defs>")
 
     # --- Convex hull facets (low-alpha plane behind molecule) ---
@@ -1851,10 +1824,10 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if cfg.fog else _stroke_atom
                 svg.append(
                     "  "
-                    + _cartoon_polygon_svg(
+                    + _banded_polygon_svg(
                         np.column_stack((_pxs, _pys)),
                         _r_px,
-                        _sphere_band_colors(colors[ai], acfg, acfg.atom_gradient_strength, acfg.gradient_bands),
+                        _sphere_band_colors(colors[ai], acfg, acfg.atom_gradient_strength),
                         stroke_attr=f' stroke="{fs_atom}" stroke-width="{_sw_ai:.1f}"' if _sw_ai > 0 else "",
                         group_attr=op_attr_atom + dof_attr,
                         fog_color=fog_col if cfg.fog else None,
@@ -1876,10 +1849,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                         fog_factor=fog_f[ai] if cfg.fog else 0.0,
                     )
                     grad_id = f"p{ai}"
-                    svg.append(
-                        "  "
-                        + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, _r_px), cartoon=acfg.gradient == "bands")
-                    )
+                    svg.append("  " + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, _r_px)))
                     fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if use_per_atom_grad else _stroke_atom
                 elif use_per_atom_grad:
                     grad_id = f"g{ai}"
@@ -2047,10 +2017,10 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                 if cfg.gradient == "bands":
                     svg.append(
                         "    "
-                        + _cartoon_polygon_svg(
+                        + _banded_polygon_svg(
                             np.column_stack((xs, ys)),
                             vr,
-                            _sphere_band_colors(colors[ai], cfg, cfg.vdw_gradient_strength, cfg.gradient_bands),
+                            _sphere_band_colors(colors[ai], cfg, cfg.vdw_gradient_strength),
                             stroke_attr=stroke_attr,
                         )
                     )
