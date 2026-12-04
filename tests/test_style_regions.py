@@ -12,7 +12,7 @@ import pytest
 
 from xyzrender import load, render
 from xyzrender.colors import Color, get_color, resolve_color
-from xyzrender.types import RenderConfig, StyleRegion
+from xyzrender.types import OverlayConfig, RenderConfig, StyleRegion
 from xyzrender.utils import parse_atom_indices
 
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
@@ -422,8 +422,8 @@ class TestStyleRegions:
         left_cols = [col for x1, x2, col in segs if abs(x1 - min_x) < 1e-6 or abs(x2 - min_x) < 1e-6]
         assert "#1111ff" in left_cols
 
-    def test_preset_region_creates_style_region(self, ethanol):
-        """Preset with 'regions' key should load region_specs on config."""
+    def test_region_configs_load_and_validate(self, ethanol):
+        """Presets load region specs; every public style route validates its config."""
         from xyzrender.config import build_config
 
         cfg = build_config("mtube")
@@ -434,6 +434,15 @@ class TestStyleRegions:
             cfg.region_specs = {"all": overrides}
             with pytest.raises(ValueError, match="gradient"):
                 render(ethanol, config=cfg)
+        bad = RenderConfig(gradient_bands=1)
+        with pytest.raises(ValueError, match="gradient_bands"):
+            render(ethanol, regions=[("all", bad)])
+        cfg = build_config("default")
+        cfg.style_regions = [StyleRegion(indices=[0], config=bad)]
+        with pytest.raises(ValueError, match="gradient_bands"):
+            render(ethanol, config=cfg)
+        with pytest.raises(ValueError, match="gradient_bands"):
+            render(ethanol, overlay=ethanol, overlay_config=OverlayConfig(config=bad))
 
     def test_user_region_overrides_preset_region(self):
         """User region wins over preset region for overlapping atoms."""

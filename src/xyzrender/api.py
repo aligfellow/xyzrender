@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 from xyzrender.cmap import validate_cmap_selection
 from xyzrender.colors import resolve_color
-from xyzrender.config import SurfaceOverrides
+from xyzrender.config import SurfaceOverrides, validate_gradient
 from xyzrender.types import GIFResult, OverlayConfig, RenderConfig, SVGResult
 from xyzrender.utils import parse_atom_indices
 
@@ -1170,6 +1170,7 @@ def render(
             gradient=config.gradient if gradient is None else gradient,
             gradient_bands=config.gradient_bands if gradient_bands is None else gradient_bands,
         )
+        validate_gradient(cfg)
         cfg.vectors = list(cfg.vectors)
         cfg.annotations = list(cfg.annotations)
         cfg.overlay = copy.copy(cfg.overlay)
@@ -1873,6 +1874,7 @@ def render_gif(
             gradient=config.gradient if gradient is None else gradient,
             gradient_bands=config.gradient_bands if gradient_bands is None else gradient_bands,
         )
+        validate_gradient(cfg)
         cfg.vectors = list(cfg.vectors)
         cfg.annotations = list(cfg.annotations)
         cfg.overlay = copy.copy(cfg.overlay)
@@ -2914,21 +2916,23 @@ def _apply_style_regions(
         free = [i for i in indices if i not in seen]
         if not free:
             continue
+        rcfg = copy.copy(cfg)
+        rcfg.style_regions = []
+        rcfg.region_specs = None
         if isinstance(region_def, str):
             overrides = load_config(region_def)
         else:
             overrides = region_def
-        region_values = {}
         for k, v in overrides.items():
-            if hasattr(cfg, k):
-                region_values[k] = v
+            if hasattr(rcfg, k):
+                setattr(rcfg, k, v)
             else:
                 logger.warning("preset region %r: unknown config key %r (ignored)", spec, k)
-        rcfg = replace(cfg, **region_values)
-        rcfg.style_regions = []
-        rcfg.region_specs = None
         cfg.style_regions.append(StyleRegion(indices=free, config=rcfg))
         seen.update(free)
+
+    for region in cfg.style_regions:
+        validate_gradient(region.config)
 
 
 def _apply_render_overlays(
@@ -3333,6 +3337,7 @@ def _apply_overlay(
     if cfg.overlay.config is not None:
         from xyzrender.types import StyleRegion
 
+        validate_gradient(cfg.overlay.config)
         mol2_nodes = [nid for nid, d in merged.nodes(data=True) if d.get("molecule_index", 0) == 1]
         cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=cfg.overlay.config)]
 

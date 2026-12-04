@@ -696,6 +696,9 @@ def test_render_prebuilt_config_reuse(caffeine, ethanol):
         assert all(len(gradient) == stops for gradient in gradients)
     assert cfg.gradient is False
     assert cfg.gradient_bands == 3
+    cfg.gradient_bands = 1
+    with pytest.raises(ValueError, match="gradient_bands"):
+        render(ethanol, config=cfg)
 
 
 def test_render_prebuilt_config_with_overlay(caffeine):

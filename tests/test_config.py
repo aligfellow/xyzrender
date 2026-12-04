@@ -121,9 +121,17 @@ def test_build_config_returns_render_config():
     assert isinstance(cfg, RenderConfig)
 
 
-@pytest.mark.parametrize("bands", [None, 0, 1, True, 2.5, "3"])
-def test_invalid_gradient_bands_rejected_at_config_edge(bands):
-    from xyzrender.types import RenderConfig
-
-    with pytest.raises(ValueError, match="gradient_bands"):
-        RenderConfig(gradient_bands=bands)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("gradient", "band"),
+        ("gradient_bands", 0),
+        ("gradient_bands", 1),
+        ("gradient_bands", True),
+        ("gradient_bands", 2.5),
+        ("gradient_bands", "3"),
+    ],
+)
+def test_invalid_gradient_settings_rejected_at_config_edge(field, value):
+    with pytest.raises(ValueError, match="gradient"):
+        build_config("default", **{field: value})

@@ -431,13 +431,6 @@ class RenderConfig:
     # Preset-defined regions: {"M": "flat"} or {"M": {"atom_scale": 4.0}} resolved at render time
     region_specs: dict[str, str | dict] | None = None
 
-    def __post_init__(self) -> None:
-        """Validate the sphere-style request once when constructing a config."""
-        if not isinstance(self.gradient, bool) and self.gradient not in ("smooth", "bands"):
-            raise ValueError('gradient must be False, True, "smooth", or "bands"')
-        if isinstance(self.gradient_bands, bool) or not isinstance(self.gradient_bands, int) or self.gradient_bands < 2:
-            raise ValueError("gradient_bands must be an integer of at least 2")
-
 
 @dataclass
 class StyleRegion:

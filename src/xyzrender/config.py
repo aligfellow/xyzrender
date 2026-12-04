@@ -138,6 +138,14 @@ def _coerce_dash(v) -> tuple[float, float] | None:
     raise ValueError(f"dash spec must be 'length,gap' string or (length, gap) tuple, got {v!r}")
 
 
+def validate_gradient(cfg: RenderConfig) -> None:
+    """Validate gradient settings at configuration input boundaries."""
+    if not isinstance(cfg.gradient, bool) and cfg.gradient not in ("smooth", "bands"):
+        raise ValueError('gradient must be False, True, "smooth", or "bands"')
+    if isinstance(cfg.gradient_bands, bool) or not isinstance(cfg.gradient_bands, int) or cfg.gradient_bands < 2:
+        raise ValueError("gradient_bands must be an integer of at least 2")
+
+
 def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
     """Merge config dict with CLI overrides into a RenderConfig.
 
@@ -242,7 +250,9 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
         msg = f"Invalid surface_style: {merged['surface_style']!r} (must be 'solid', 'mesh', 'contour', or 'dot')"
         raise ValueError(msg)
 
-    return RenderConfig(**merged)
+    cfg = RenderConfig(**merged)
+    validate_gradient(cfg)
+    return cfg
 
 
 def apply_hydrogen_flags(cfg: RenderConfig, *, hy: bool | list[int] | None, no_hy: bool = False) -> None:

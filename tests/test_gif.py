@@ -1073,6 +1073,10 @@ def test_banded_hydrogens_remain_shaded_with_existing_gif_encoder(tmp_path, band
         assert np.count_nonzero(broad_gray_regions) >= bands
     assert cfg.gradient is False
     assert cfg.gradient_bands == 4
+    cfg.gradient_bands = 1
+    with pytest.raises(ValueError, match="gradient_bands"):
+        render_gif(Molecule(graph), config=cfg, gif_rot="y", output=tmp_path / "invalid.gif")
+    assert not (tmp_path / "invalid.gif").exists()
 
 
 def test_render_gif_rot_applies_vector_color(tmp_path):
