@@ -23,6 +23,7 @@ from xyzrender.colors import (
     bond_color_from_atom,
     fog_alpha,
     fog_target,
+    get_band_colors,
     get_color,
     get_gradient_colors,
     resolve_color,
@@ -48,7 +49,6 @@ _REF_SPAN = 6.0  # reference molecular span (Å) for proportional bond/stroke sc
 _REF_CANVAS = 800  # reference canvas size (px) — bond/label widths are defined at this size
 _CENTROID_VDW = 0.5  # VdW radius (Å) for NCI pi-system centroid dummy nodes
 _HULL_EDGE_DARKEN = 0.4  # mild darken of hull edge stroke vs fill color
-_BAND_MAX_BASE_LIGHTNESS = 0.88  # leave room for highlights on near-white atoms
 
 
 def _hull_edge_stroke(fill_hex: str) -> str:
@@ -96,41 +96,6 @@ def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
     return hydrogen_indices
 
 
-def _sphere_band_colors(color: Color, cfg: RenderConfig, strength: float) -> list[Color]:
-    """Return the shared band palette for circles and interlock silhouettes."""
-    bands = cfg.gradient_bands
-    if strength == 0:
-        return [color] * bands
-    hue, lightness, saturation = color.to_hls()
-    # Reserve highlight headroom on pale bases, scaled by the requested contrast.
-    limit = 1 - min(1 - _BAND_MAX_BASE_LIGHTNESS, max(0.0, cfg.light_shift_factor * strength))
-    if lightness > limit:
-        color = Color.from_hls(hue, limit, saturation)
-        _, lightness, _ = color.to_hls()
-    saturation_weight = min(1.0, max(0.0, (saturation - 0.05) / 0.15))
-    shifts = {
-        "hue_shift_factor": cfg.hue_shift_factor * saturation_weight,
-        "light_shift_factor": cfg.light_shift_factor,
-        "saturation_shift_factor": cfg.saturation_shift_factor * saturation_weight,
-    }
-    hi = color.lighten(strength=strength * 2.0, **shifts)
-    lo = color.darken(strength=strength * 0.20, **shifts)
-    # Balance the body toward shadow when the highlight has less tonal room.
-    shadow_room = lightness - lo.to_hls()[1]
-    highlight_room = hi.to_hls()[1] - lightness
-    balance = max(0.0, (shadow_room - highlight_room) / (2 * shadow_room)) if shadow_room > 0 else 0.0
-    middle = color.blend(lo, balance)
-    if bands == 2:
-        return [hi, middle]
-    base_index = bands // 2
-    return [
-        hi.blend(middle, index / base_index)
-        if index <= base_index
-        else middle.blend(lo, (index - base_index) / (bands - 1 - base_index))
-        for index in range(bands)
-    ]
-
-
 def _sphere_gradient_stops(
     color: Color,
     cfg: RenderConfig,
@@ -145,7 +110,7 @@ def _sphere_gradient_stops(
     end = "1" if user_space else "100%"
     if cfg.gradient == "bands":
         bands = cfg.gradient_bands
-        palette = _sphere_band_colors(color, cfg, strength)
+        palette = get_band_colors(color, cfg, strength)
         stops = [("0%", palette[0])]
         for index in range(bands - 1):
             offset = f"{(index + 1) / bands:.9g}"
@@ -1827,7 +1792,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                     + _banded_polygon_svg(
                         np.column_stack((_pxs, _pys)),
                         _r_px,
-                        _sphere_band_colors(colors[ai], acfg, acfg.atom_gradient_strength),
+                        get_band_colors(colors[ai], acfg, acfg.atom_gradient_strength),
                         stroke_attr=f' stroke="{fs_atom}" stroke-width="{_sw_ai:.1f}"' if _sw_ai > 0 else "",
                         group_attr=op_attr_atom + dof_attr,
                         fog_color=fog_col if cfg.fog else None,
@@ -2020,7 +1985,7 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
                         + _banded_polygon_svg(
                             np.column_stack((xs, ys)),
                             vr,
-                            _sphere_band_colors(colors[ai], cfg, cfg.vdw_gradient_strength),
+                            get_band_colors(colors[ai], cfg, cfg.vdw_gradient_strength),
                             stroke_attr=stroke_attr,
                         )
                     )

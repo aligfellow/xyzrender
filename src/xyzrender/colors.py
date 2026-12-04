@@ -254,6 +254,44 @@ def get_gradient_colors(
     )
 
 
+_BAND_MAX_BASE_LIGHTNESS = 0.88  # leave room for highlights on near-white atoms
+
+
+def get_band_colors(color: Color, cfg: RenderConfig, strength: float) -> list[Color]:
+    """Compute a light-to-dark palette for banded sphere shading."""
+    bands = cfg.gradient_bands
+    if strength == 0:
+        return [color] * bands
+    hue, lightness, saturation = color.to_hls()
+    # Reserve highlight headroom on pale bases, scaled by the requested contrast.
+    limit = 1 - min(1 - _BAND_MAX_BASE_LIGHTNESS, max(0.0, cfg.light_shift_factor * strength))
+    if lightness > limit:
+        color = Color.from_hls(hue, limit, saturation)
+        _, lightness, _ = color.to_hls()
+    saturation_weight = min(1.0, max(0.0, (saturation - 0.05) / 0.15))
+    shifts = {
+        "hue_shift_factor": cfg.hue_shift_factor * saturation_weight,
+        "light_shift_factor": cfg.light_shift_factor,
+        "saturation_shift_factor": cfg.saturation_shift_factor * saturation_weight,
+    }
+    hi = color.lighten(strength=strength * 2.0, **shifts)
+    lo = color.darken(strength=strength * 0.20, **shifts)
+    # Balance the body toward shadow when the highlight has less tonal room.
+    shadow_room = lightness - lo.to_hls()[1]
+    highlight_room = hi.to_hls()[1] - lightness
+    balance = max(0.0, (shadow_room - highlight_room) / (2 * shadow_room)) if shadow_room > 0 else 0.0
+    middle = color.blend(lo, balance)
+    if bands == 2:
+        return [hi, middle]
+    base_index = bands // 2
+    return [
+        hi.blend(middle, index / base_index)
+        if index <= base_index
+        else middle.blend(lo, (index - base_index) / (bands - 1 - base_index))
+        for index in range(bands)
+    ]
+
+
 _FOG_NEAR = 1.0  # Å of depth before fog kicks in
 _MAX_FOG = 0.70  # deepest primitives keep at least 30% of their own colour
 _FOG_MIN_DELTA_E = 10.0  # ...and never come within this much CIELAB ΔE of the background
