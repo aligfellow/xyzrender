@@ -97,6 +97,10 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 |--|--|--|--|
 | ![wire](examples/images/caffeine_wire.svg) | ![graph](examples/images/caffeine_graph.svg) | ![mtube](examples/images/caffeine_mtube.svg) | ![vdw](examples/images/caffeine_vdw.svg) |
 
+| Cartoon | Banded VdW |
+|---------|------------|
+| ![Cartoon caffeine](examples/images/caffeine_cartoon.svg) | ![Banded VdW caffeine](examples/images/caffeine_vdw_bands.svg) |
+
 | MTube + `unbond pi` | `haptic` |
 |--|--|
 | ![mtube](examples/images/mnh_mtube.svg) | ![haptic](examples/images/mnh_haptic.svg) |
