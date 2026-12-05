@@ -11,14 +11,12 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
     import networkx as nx
 
     from xyzrender import build_config
-    from xyzrender.colors import Color
     from xyzrender.renderer import render_svg
 
     graph = nx.Graph()
     graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
     cfg = build_config("default", gradient="bands", gradient_bands=bands, fog=False, vdw_indices=[])
     cfg.color_overrides = {"C": "#3267ab"}
-    base = Color.from_hex("#3267ab").to_hls()[1]
     gradients = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient")
     assert len(gradients) == 2
     for gradient in gradients:
@@ -36,25 +34,6 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
             [step / bands for step in range(1, bands)]
         )
         assert all(left.get("stop-color") != right.get("stop-color") for left, right in hard_edges)
-        assert "#3267ab" in {stop.attrib["stop-color"] for stop in stops}
-        assert Color.from_hex(stops[0].attrib["stop-color"]).to_hls()[1] > base
-        if bands == 2:
-            assert stops[-1].attrib["stop-color"] == "#3267ab"
-        else:
-            assert base * 0.5 < Color.from_hex(stops[-1].attrib["stop-color"]).to_hls()[1] < base
-    # White has no lighter headroom: its body must be shaded, for any element.
-    cfg.color_overrides = {"C": "#ffffff"}
-    white = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient")
-    for gradient in white:
-        palette = [Color.from_hex(stop.attrib["stop-color"]) for stop in list(gradient)[::2]]
-        assert len(set(palette)) == bands
-        assert all(shade.r == shade.g == shade.b for shade in palette)
-        assert [shade.r for shade in palette] == sorted((shade.r for shade in palette), reverse=True)
-        assert palette[1].r < 255
-    cfg.atom_gradient_strength = cfg.vdw_gradient_strength = 0
-    cfg.color_overrides = {"C": "#ffff00"}
-    unshaded = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient/{*}stop")
-    assert {stop.attrib["stop-color"] for stop in unshaded} == {"#ffff00"}
 
 
 def test_render_svg_rejects_conflicting_maps():

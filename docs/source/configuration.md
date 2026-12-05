@@ -57,8 +57,8 @@ render(mol, gradient="bands", gradient_bands=2)  # Highlight and body.
 render(mol, gradient="smooth")
 ```
 
-Two bands give a highlight and body; three add an outer shadow. Higher counts
-sample the same profile. Existing gradient strength and hue/lightness/saturation
+Bands sample a profile with a bright highlight and a soft shadow. Higher counts
+sample the same profile more finely. Existing gradient strength and hue/lightness/saturation
 settings control the colours. Neutral colours stay neutral, and very pale bases
 are shaded enough to retain a visible highlight. Zero strength preserves the
 original colour. Interlocking spheres use rounded bands within their silhouette.

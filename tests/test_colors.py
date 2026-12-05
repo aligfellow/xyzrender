@@ -1,6 +1,7 @@
 """Tests for color blending logic."""
 
 import numpy as np
+import pytest
 
 from xyzrender.colors import (
     _FOG_MIN_DELTA_E,
@@ -10,8 +11,10 @@ from xyzrender.colors import (
     delta_e,
     fog_alpha,
     fog_target,
+    get_band_colors,
     palette_color,
 )
+from xyzrender.types import RenderConfig
 
 WHITE = Color(255, 255, 255)
 BLACK = Color(0, 0, 0)
@@ -20,6 +23,23 @@ BLACK = Color(0, 0, 0)
 def _plain_lerp(hex_c: str, fog: Color, alpha: float) -> str:
     """What blend_fog would return with no legibility floor."""
     return Color.from_str(hex_c).blend(fog, alpha).hex
+
+
+@pytest.mark.parametrize("bands", [2, 3, 4, 5])
+def test_band_colors_preserve_contrast_and_flat_colors(bands):
+    cfg = RenderConfig(gradient_bands=bands)
+    for color in (Color.from_hex("#3267ab"), WHITE):
+        palette = get_band_colors(color, cfg, 1.0)
+        lightness = [shade.to_hls()[1] for shade in palette]
+        assert len(set(palette)) == bands
+        assert lightness == sorted(lightness, reverse=True)
+        if color == WHITE:
+            assert all(shade.r == shade.g == shade.b < 255 for shade in palette)
+        else:
+            assert lightness[0] > color.to_hls()[1] > lightness[-1]
+        assert get_band_colors(color, cfg, 0) == [color] * bands
+    yellow = Color(255, 255, 0)
+    assert get_band_colors(yellow, cfg, 0) == [yellow] * bands
 
 
 def test_fog_alpha_ramp():
