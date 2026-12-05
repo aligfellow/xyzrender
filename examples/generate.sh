@@ -16,7 +16,14 @@ xyzrender "$DIR/caffeine.xyz" --config graph -o "$IMG/caffeine_graph.svg"
 xyzrender "$DIR/caffeine.xyz" --config paton -o "$IMG/caffeine_paton.svg"
 xyzrender "$DIR/caffeine.xyz" --config skeletal -o "$IMG/caffeine_skeletal.svg"
 xyzrender "$DIR/caffeine.xyz" --config bubble --hy -o "$IMG/caffeine_bubble.svg"
+xyzrender "$DIR/caffeine.xyz" --config cartoon -o "$IMG/caffeine_cartoon.svg"
 xyzrender "$DIR/caffeine.xyz" --config vdw -o "$IMG/caffeine_vdw.svg"
+python - "$DIR/caffeine.xyz" "$IMG/caffeine_vdw_bands.svg" <<'PY'
+import sys
+from xyzrender import load, render
+
+render(load(sys.argv[1]), config="vdw", gradient="bands", output=sys.argv[2])
+PY
 xyzrender "$DIR/caffeine.xyz" --config tube -o "$IMG/caffeine_tube.svg"
 xyzrender "$DIR/caffeine.xyz" --config wire -o "$IMG/caffeine_wire.svg"
 xyzrender "$DIR/caffeine.xyz" --config pmol -o "$IMG/caffeine_pmol.svg"
