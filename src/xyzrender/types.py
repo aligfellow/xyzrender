@@ -471,7 +471,6 @@ class ViewPolicy:
 
     real_atoms: bool = True
     ts_priority: bool = False
-    respect_oriented: bool = False
     min_nodes: int = 1
 
 

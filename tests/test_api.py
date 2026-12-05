@@ -984,24 +984,6 @@ def test_periodic_constraints_cover_region_styles():
 
 
 # ---------------------------------------------------------------------------
-# render() — orient flag
-# ---------------------------------------------------------------------------
-
-
-def test_render_orient_false(caffeine):
-    result = render(caffeine, orient=False)
-    assert str(result).startswith("<svg")
-
-
-def test_render_mol_oriented_flag_suppresses_pca():
-    """mol.oriented=True disables PCA without explicit orient=False."""
-    mol = load(STRUCTURES / "caffeine.xyz")
-    mol.oriented = True
-    result = render(mol)
-    assert str(result).startswith("<svg")
-
-
-# ---------------------------------------------------------------------------
 # render() — annotations
 # ---------------------------------------------------------------------------
 

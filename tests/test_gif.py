@@ -139,6 +139,13 @@ def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
         center = positions.mean(axis=0)
         np.testing.assert_allclose(after["positions"], (positions - center) @ rotation.T + center, atol=1e-10)
 
+    render_gif(path, gif_trj=True, orient=True, output=tmp_path / "automatic.gif")
+    automatic = np.array([frame["positions"] for frame in captured["frames"]])
+    before = np.array([data["position"] for _, data in mol.graph.nodes(data=True)])
+    render_gif(mol, gif_trj=True, orient=True, output=tmp_path / "new-automatic.gif")
+    np.testing.assert_allclose([frame["positions"] for frame in captured["frames"]], automatic, atol=1e-10)
+    np.testing.assert_array_equal([data["position"] for _, data in mol.graph.nodes(data=True)], before)
+
 
 # ---------------------------------------------------------------------------
 # _rotation_axis — unit tests (no I/O)
@@ -1496,7 +1503,7 @@ def test_rotation_preserves_molecule_data(tmp_path, monkeypatch, from_path):
         scene.config.cell_data.lattice[:] = 9.0
 
     monkeypatch.setattr(gif, "_render_rotation_gif", render)
-    monkeypatch.setattr(api, "load", lambda _, *, unwrap=False: mol)
+    monkeypatch.setattr(api, "load", lambda _, **_options: mol)
     api.render_gif(source if from_path else mol, gif_rot=True, ghosts=False, output=tmp_path / "path.gif")
 
     assert captured["graph"] is not mol.graph
@@ -1601,7 +1608,7 @@ def test_vibration_reference_file_roundtrip(tmp_path, normal_mode):
             gif_ts=not normal_mode,
             ref=reference_path,
             reference_graph=graph,
-            orient=False,
+            orient=True,
             output=tmp_path / "second.gif",
         )
         loaded = worker.call_args.kwargs["mol"].graph
