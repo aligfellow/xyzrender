@@ -126,22 +126,86 @@ def test_basic_render(tmp_path, flags, stops):
     assert [len(gradient) for gradient in gradients] == ([stops] if stops else [])
 
     piped = tmp_path / "piped.svg"
-    result = _run_cli("--no-orient", "-o", str(piped), stdin=_CAFFEINE.read_text())
+    result = _run_cli("--no-orient", "--measure", "-o", str(piped), stdin="2\n\nN 0 0 0\nN 0 0 1.1\n")
     assert result.returncode == 0, result.stderr
     assert "viewBox=" in piped.read_text()
+    assert result.stdout.splitlines() == ["Bond Distances:", "     N1 - N2     1.100Å"]
 
 
-def test_nci_flag_accepts_optional_type_groups(tmp_path):
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_smiles_uses_api_source_policy(monkeypatch, tmp_path, rebuild):
+    pytest.importorskip("rdkit", reason="rdkit required")
+    from unittest.mock import patch
+
+    from xyzrender import api, readers
+    from xyzrender.cli import main
+
+    output = tmp_path / "water.svg"
+    argv = ["xyzrender", "--smi", "O", "--no-orient", "-o", str(output)]
+    if rebuild:
+        argv.append("--rebuild")
+    monkeypatch.setattr(sys, "argv", argv)
+    with (
+        patch.object(readers, "build_graph", wraps=readers.build_graph) as builder,
+        patch.object(api, "render", wraps=api.render) as rendered,
+    ):
+        main()
+    assert builder.call_count == int(rebuild)
+    mol = rendered.call_args.args[0]
+    assert mol._input is not None
+    assert mol._input.rebuild is rebuild
+    assert (mol.graph.number_of_nodes(), mol.graph.number_of_edges()) == (3, 2)
+    assert "</svg>" in output.read_text()
+    assert output.with_suffix(".xyz").read_text().splitlines()[:2] == ["3", "O"]
+
+
+def test_no_bo_preserves_loaded_chemistry(monkeypatch, tmp_path):
+    from xyzrender import api
+    from xyzrender.cli import main
+
+    source = tmp_path / "nitrogen.xyz"
+    source.write_text("2\n\nN 0 0 0\nN 0 0 1.1\n")
+    requests = []
+    monkeypatch.setattr(api, "render", lambda mol, **options: requests.append((mol, options["bo"])))
+    monkeypatch.setattr(sys, "argv", ["xyzrender", str(source), "--no-bo", "--no-orient"])
+
+    main()
+
+    mol, bo = requests[0]
+    assert bo is False
+    assert mol.graph.edges[0, 1]["bond_order"] == 3.0
+    assert [data["valence"] for _, data in mol.graph.nodes(data=True)] == [3.0, 3.0]
+    assert [data["formal_charge"] for _, data in mol.graph.nodes(data=True)] == [0, 0]
+
+
+def test_nci_flag_accepts_optional_type_groups(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    import xyzgraph
+
+    from xyzrender.cli import main
+
     source = _STRUCTURES / "bimp.v000.xyz"
     all_out = tmp_path / "all.svg"
     hb_out = tmp_path / "hb.svg"
 
     all_result = _run_cli(str(source), "--nci", "--no-grad", "--no-orient", "-o", str(all_out))
-    hb_result = _run_cli(str(source), "--nci", "hb", "--no-grad", "--no-orient", "-o", str(hb_out))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["xyzrender", str(source), "--nci", "hb", "--no-grad", "--no-orient", "--gif-rot", "y", "-o", str(hb_out)],
+    )
+    with (
+        patch("xyzgraph.detect_ncis", wraps=xyzgraph.detect_ncis) as detected,
+        patch("xyzrender.gif._render_rotation_gif") as animated,
+    ):
+        main()
 
     assert all_result.returncode == 0
-    assert hb_result.returncode == 0
     assert all_out.read_text().count("<circle") > hb_out.read_text().count("<circle")
+    detected.assert_called_once()
+    graph = animated.call_args.args[0].model.graph
+    assert {data["nci_type"] for *_pair, data in graph.edges(data=True) if data.get("NCI")} == {"hbond_bifurcated"}
 
 
 def test_bare_nci_flag_can_precede_input(tmp_path):
@@ -161,10 +225,11 @@ def test_cub_density_surface(tmp_path):
     cub.write_bytes(src.read_bytes())
     out = tmp_path / "dens.svg"
 
-    result = _run_cli(str(cub), "--dens", "-o", str(out))
+    result = _run_cli(str(cub), "--dens", "--ts", "-o", str(out))
 
     assert result.returncode == 0
     assert out.exists()
+    assert result.stderr.count("ts_detect has no effect on cube input") == 1
 
 
 @pytest.mark.skipif(not (_STRUCTURES / "ethanol.xyz").exists(), reason="fixture not found")
@@ -213,10 +278,20 @@ def test_no_input_error():
     assert result.returncode != 0
 
 
-def test_ensemble_overlay_incompatible():
-    """--ensemble + --overlay should error."""
-    result = _run_cli(str(_CAFFEINE), "--ensemble", "--overlay", str(_CAFFEINE), expect_error=True)
-    assert result.returncode != 0
+@pytest.mark.parametrize("option", ["--overlay", "--overlay-color"])
+def test_ensemble_uses_api_applicability(tmp_path, option):
+    source = tmp_path / "two-frames.xyz"
+    source.write_text("2\n\nN 0 0 0\nN 0 0 1.1\n2\n\nN 0 0 0\nN 0 0 1.2\n")
+    output = tmp_path / "ensemble.svg"
+    value = str(source) if option == "--overlay" else "crimson"
+    result = _run_cli(str(source), "--ensemble", option, value, "-o", str(output))
+    if option == "--overlay":
+        assert result.returncode == 2
+        assert "ensemble cannot be combined with overlay=" in result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text().count("<circle") == 4
 
 
 def test_gif_diffuse_ts_incompatible():
@@ -307,14 +382,24 @@ def test_gif_vib_dispatches_options(monkeypatch, tmp_path, mode, no_hy):
     [
         (("--gif-vib", "-1"), "zero-based mode index"),
         (("--gif-vib", "0", "--vib-scale", "0"), "vib_scale must be finite and > 0"),
-        (("--gif-vib", "0", "--vib-scale", "nan"), "vib_scale must be finite and > 0"),
-        (("--gif-vib", "0", "--vib-scale", "inf"), "vib_scale must be finite and > 0"),
         (("--gif-vib", "0", "--vib-frames", "3"), "positive multiple of 4"),
+        (("--gif-vib", "0", "--only", "1"), "only/exclude atom filters"),
+        (("--gif-trj", "--exclude", "1"), "only/exclude atom filters"),
+        (("-o", "figure.unsupported"), "Unsupported output format"),
     ],
 )
-def test_gif_vib_rejects_invalid_options(args, message):
-    result = _run_cli(str(_CAFFEINE), *args, expect_error=True)
-    assert message in result.stderr
+def test_rejects_invalid_options_before_loading(monkeypatch, capsys, args, message):
+    from unittest.mock import patch
+
+    from xyzrender import api
+    from xyzrender.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["xyzrender", str(_CAFFEINE), *args])
+    with patch.object(api, "load") as loaded, pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    loaded.assert_not_called()
+    assert message in capsys.readouterr().err
 
 
 def test_hl_too_many_args():

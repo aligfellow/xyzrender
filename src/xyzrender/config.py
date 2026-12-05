@@ -1,4 +1,4 @@
-"""Configuration loading for xyzrender."""
+"""Configuration loading and concrete appearance binding for xyzrender."""
 
 from __future__ import annotations
 
@@ -35,10 +35,6 @@ from xyzrender.types import (
 
 if TYPE_CHECKING:
     from typing import Any
-
-
-ATOM_RADIUS_SCALE = 0.075
-_CENTROID_VDW = 0.5
 
 
 @dataclass(frozen=True)
@@ -543,6 +539,10 @@ def build_surface_params(
         )
 
     return mo_params, dens_params, esp_params, nci_params
+
+
+ATOM_RADIUS_SCALE = 0.075
+_CENTROID_VDW = 0.5
 
 
 def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:

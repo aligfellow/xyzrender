@@ -10,8 +10,6 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_EXTENSIONS = {"svg", "png", "pdf", "tiff", "tif"}
-
 
 def _basename(input_path: str | None, from_stdin: bool) -> str:
     """Derive output basename from input file or fallback for stdin."""
@@ -1019,19 +1017,14 @@ def main() -> None:
         p.error("No input file provided. Pass a file path, --smi, or pipe via stdin.")
     if args.input and not Path(args.input).is_file():
         p.error(f"No such file or directory: {args.input!r}")
-    if args.nci_detect:
-        from xyzrender.nci_filter import resolve_nci_types
-
-        try:
-            resolve_nci_types(args.nci_detect)
-        except ValueError as exc:
-            p.error(str(exc))
-
     from xyzrender import configure_logging
     from xyzrender.api import (
+        _load_overlay,
         _needs_ts_detection,
+        _output_converter,
         _resolve_gif_motion,
         load,
+        measure,
         orient,
         render,
         render_gif,
@@ -1090,13 +1083,10 @@ def main() -> None:
     if not args.output:
         args.output = f"{base}.svg"
 
-    static_ext = args.output.rsplit(".", 1)[-1].lower()
-    if static_ext not in _SUPPORTED_EXTENSIONS:
-        supported = ", ".join("." + e for e in sorted(_SUPPORTED_EXTENSIONS))
-        p.error(f"Unsupported static output format: .{static_ext} (use {supported})")
-
-    has_vibration = args.gif_ts or args.gif_vib is not None
-    wants_gif = has_vibration or args.gif_rot or args.gif_trj or args.gif_diffuse or args.gif_bounce is not None
+    try:
+        _output_converter(Path(args.output))
+    except ValueError as exc:
+        p.error(str(exc))
 
     motion: dict[str, Any] = {
         "gif_rot": args.gif_rot or None,
@@ -1110,34 +1100,17 @@ def main() -> None:
         "diffuse_rot": args.diffuse_rot,
     }
     try:
-        _resolve_gif_motion(**motion)
+        _, _, _, has_vibration = _resolve_gif_motion(**motion, has_filter=bool(args.only or args.exclude))
     except ValueError as exc:
         p.error(str(exc))
 
-    is_cube = args.input and args.input.endswith((".cube", ".cub"))
+    wants_gif = has_vibration or args.gif_rot or args.gif_trj or args.gif_diffuse or args.gif_bounce is not None
 
-    # Ensemble overlay is only defined for multi-frame XYZ / QM trajectories
-    if args.ensemble and not args.input:
-        p.error("--ensemble requires an input trajectory file")
-    if args.ensemble and (args.overlay or args.overlay_color):
-        p.error("--ensemble cannot be combined with --overlay / --overlay-color")
-    if args.ensemble and (has_vibration or args.gif_trj):
-        p.error("--ensemble cannot be combined with vibration modes or --gif-trj (use gif_rot only)")
-    if args.ensemble and from_stdin:
-        p.error("--ensemble cannot be used with stdin input")
-    # Validate --smi / --rebuild usage
+    # Validate --smi usage
     if args.smi and args.input:
         p.error("--smi cannot be combined with a positional input file")
-    if has_vibration and not args.input:
-        p.error("vibration modes require a file input")
-    if args.rebuild and args.smi:
-        logger.warning("--rebuild has no effect on SMILES input (rdkit bonds are always used)")
 
-    # Supercell repetition counts (validated fully after loading so we can
-    # ensure the input actually has a unit cell / lattice).
     _supercell = tuple(args.supercell) if args.supercell is not None else (1, 1, 1)
-    if any(v < 1 for v in _supercell):
-        p.error(f"--supercell values must be >= 1 (got {_supercell})")
 
     if wants_gif:
         gif_path = args.gif_output or f"{base}.gif"
@@ -1151,68 +1124,50 @@ def main() -> None:
         manual_pairs=_ts_bonds,
         configured_pairs=definition.get("ts_bonds", ()),
     )
-    if is_cube and needs_ts:
-        logger.warning(
-            "--ts/--gif-ts has no effect with cube files (single geometry, no frequency data). "
-            "Use --ts-bond to manually specify TS bonds."
+
+    source_options: dict[str, Any] = {
+        "charge": args.charge,
+        "multiplicity": args.multiplicity,
+        "kekule": args.kekule,
+        "rebuild": args.rebuild,
+        "mol_frame": args.mol_frame,
+        "ts_frame": args.ts_frame,
+        "nci_detect": args.nci_detect,
+        "cell": args.cell,
+        "bohr": True if args.bohr else None,
+        "camera": args.orient is None,
+        "ensemble": args.ensemble,
+        "trajectory": args.gif_trj,
+        "var_atoms": args.var_atoms,
+        "unwrap": args.unwrap,
+        "align_atoms": args.align_atoms,
+        "ensemble_color": args.ensemble_color,
+        "ensemble_opacity": args.opacity,
+        "auto_align": args.align,
+    }
+    source_options = {key: value for key, value in source_options.items() if value is not None}
+    try:
+        mol = load(
+            args.smi or (sys.stdin if from_stdin else args.input),
+            smiles=bool(args.smi),
+            **source_options,
+            ts_detect=needs_ts if args.gif_vib is None else False,
+            vibration_mode=(args.gif_vib if args.gif_vib is not None else 0) if has_vibration else None,
+            vibration_frames=args.vib_frames if has_vibration else None,
         )
+        animation_mol = mol
+        if args.gif_vib is not None and needs_ts:
+            # Explicit static TS analysis and a normal mode are distinct
+            # source requests; each uses the same API-owned load policy.
+            mol = load(args.input, **source_options, ts_detect=True)
+    except ValueError as e:
+        p.error(str(e))
 
     if args.smi:
-        mol = load(
-            args.smi,
-            smiles=True,
-            charge=args.charge,
-            multiplicity=args.multiplicity,
-            kekule=args.kekule,
-            nci_detect=args.nci_detect,
-            unwrap=args.unwrap,
-        )
         xyz_path = Path(args.output).with_suffix(".xyz")
         mol.to_xyz(xyz_path, title=args.smi)
         logger.info("3D geometry written to %s", xyz_path)
-    elif not args.input and not from_stdin:
-        p.error("No input file and stdin is a terminal")
-    else:
-        source_options: dict[str, Any] = {
-            "charge": args.charge,
-            "multiplicity": args.multiplicity,
-            "kekule": args.kekule,
-            "rebuild": args.rebuild,
-            "mol_frame": args.mol_frame,
-            "ts_frame": args.ts_frame,
-            "nci_detect": args.nci_detect,
-            "cell": args.cell,
-            "quick": args.bo is False,
-            "bohr": True if args.bohr else None,
-            "camera": args.orient is None,
-            "ensemble": args.ensemble,
-            "trajectory": args.gif_trj,
-            "var_atoms": args.var_atoms,
-            "unwrap": args.unwrap,
-            "align_atoms": args.align_atoms,
-            "ensemble_color": args.ensemble_color,
-            "ensemble_opacity": args.opacity,
-            "auto_align": args.align,
-        }
-        source_options = {key: value for key, value in source_options.items() if value is not None}
-        try:
-            mol = load(
-                sys.stdin if from_stdin else args.input,
-                **source_options,
-                ts_detect=needs_ts if args.gif_vib is None else False,
-                vibration_mode=(args.gif_vib if args.gif_vib is not None else 0) if has_vibration else None,
-                vibration_frames=args.vib_frames if has_vibration else None,
-            )
-            animation_mol = mol
-            if args.gif_vib is not None and needs_ts:
-                # Explicit static TS analysis and a normal mode are distinct
-                # source requests; each uses the same API-owned load policy.
-                mol = load(args.input, **source_options, ts_detect=True)
-        except ValueError as e:
-            p.error(str(e))
 
-    if (args.only or args.exclude) and (has_vibration or args.gif_trj):
-        p.error("--only/--exclude are not supported with vibration modes or --gif-trj")
     if args.only or args.exclude:
         from xyzrender.api import _filter_molecule_atoms
 
@@ -1248,14 +1203,10 @@ def main() -> None:
 
     # Pre-load overlay once so render() + render_gif() don't each load it from disk.
     if args.overlay and isinstance(args.overlay, str):
-        _ov_charge = mol.graph.graph.get("total_charge", 0)
-        _ov_mult = mol.graph.graph.get("multiplicity")
-        args.overlay = load(
-            args.overlay,
-            charge=_ov_charge,
-            multiplicity=_ov_mult,
-            ts_detect=args.overlay_ts,
-        )
+        try:
+            args.overlay = _load_overlay(mol, args.overlay, ts_detect=args.overlay_ts)
+        except (ValueError, FileNotFoundError) as exc:
+            p.error(str(exc))
 
     overlay_overrides = {}
     if args.overlay_ts_bond is not None:
@@ -1285,14 +1236,14 @@ def main() -> None:
 
     # --- Measurements (terminal output only) ---
     if args.measure is not None:
-        from xyzrender.measure import print_measurements
+        from xyzrender.measure import _measurement_modes, _print_measurement_results
 
         modes = args.measure if args.measure else ["all"]
         valid_modes = {"all", "d", "a", "t", "tor", "dih"}
         for m in modes:
             if m.lower() not in valid_modes:
                 p.error(f"--measure: unknown type {m!r} (valid: d, a, t, or omit for all)")
-        print_measurements(mol.graph, modes)
+        _print_measurement_results(mol.graph, measure(mol, modes=_measurement_modes(modes)))
 
     _stereo: bool | list[str] = False
     if args.stereo is not None:
@@ -1323,19 +1274,6 @@ def main() -> None:
             orient(mol, also=_also, viewer=args.viewer)
             if not mol.oriented:
                 sys.exit(1)
-
-    # Validate supercell usage: allowed for any input that has a valid lattice.
-    if _supercell != (1, 1, 1):
-        if mol.cell_data is None:
-            p.error("--supercell requires an input with a unit cell (lattice).")
-        lat = getattr(mol.cell_data, "lattice", None)
-        if lat is None:
-            p.error("--supercell requires an input with a unit cell (lattice).")
-        import numpy as np
-
-        lat = np.array(lat, dtype=float)
-        if lat.shape != (3, 3) or np.allclose(lat, 0.0):
-            p.error("--supercell requires a non-zero 3x3 lattice matrix.")
 
     # Convert lexical numbers; selectors remain unresolved API requests.
     _opacity_specs: list[tuple[str | list[int], float]] | None = None
@@ -1489,7 +1427,6 @@ def main() -> None:
                 ts_frame=args.ts_frame,
                 trj_bonds=args.trj_bonds,
                 var_atoms=args.var_atoms,
-                detect_nci=args.nci_detect,
             )
         except (ValueError, FileNotFoundError) as e:
             p.error(str(e))

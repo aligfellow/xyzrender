@@ -24,8 +24,6 @@ from xyzrender.utils import RigidTransform
 if TYPE_CHECKING:
     import networkx as nx
 
-    from xyzrender.types import EnsembleFrames
-
 
 def align(
     frames: list[dict],
@@ -94,30 +92,6 @@ def _alignment_poses(
         else:
             poses.append(RigidTransform.fit(pos, ref_pos))
     return poses
-
-
-def _move_ensemble(
-    ensemble: EnsembleFrames,
-    pose: RigidTransform,
-    reference_graph: nx.Graph,
-) -> EnsembleFrames:
-    """Move owned frame geometry while the caller moves its reference once.
-
-    Canonical sources remain shared. Non-reference graphs, including centroid
-    companions and cell metadata, receive this same known rigid motion.
-    """
-    result = copy.copy(ensemble)
-    result.positions = pose.points(ensemble.positions)
-    if ensemble.conformer_graphs is not None:
-        result.conformer_graphs = []
-        for idx, graph in enumerate(ensemble.conformer_graphs):
-            if idx == ensemble.reference_idx:
-                result.conformer_graphs.append(reference_graph)
-            else:
-                owned_graph = copy.deepcopy(graph)
-                pose.apply(owned_graph)
-                result.conformer_graphs.append(owned_graph)
-    return result
 
 
 def merge_graphs(
