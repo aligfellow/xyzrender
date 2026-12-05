@@ -15,7 +15,8 @@ import numpy as np
 
 from xyzrender.export import svg_to_png_bytes
 from xyzrender.renderer import render_svg
-from xyzrender.utils import kabsch_rotation, pca_matrix
+from xyzrender.utils import RigidTransform, kabsch_rotation, pca_matrix
+from xyzrender.utils import axis_angle_matrix as _axis_angle_matrix
 
 logger = logging.getLogger(__name__)
 
@@ -114,10 +115,9 @@ def _orient_frames(frames: list[dict], vt: np.ndarray, center: np.ndarray | None
     for frame in frames:
         pos = np.array(frame["positions"])
         frame_center = pos.mean(axis=0) if center is None else center
-        centered = pos - frame_center
         new_frame = {
             "symbols": frame["symbols"],
-            "positions": (centered @ vt.T).tolist(),
+            "positions": RigidTransform(vt, frame_center, np.zeros(3)).points(pos).tolist(),
         }
         if "graph" in frame:
             new_frame["graph"] = frame["graph"]
@@ -139,19 +139,7 @@ def _orient_graph(graph, vt: np.ndarray, cell_data=None, center: np.ndarray | No
     nodes = list(graph.nodes())
     pos = np.array([graph.nodes[n]["position"] for n in nodes])
     centroid = pos.mean(axis=0) if center is None else center
-    rotated = (pos - centroid) @ vt.T
-    for i, nid in enumerate(nodes):
-        graph.nodes[nid]["position"] = tuple(rotated[i].tolist())
-    if "lattice" in graph.graph:
-        lat = np.array(graph.graph["lattice"], dtype=float)
-        new_lat = lat @ vt.T
-        graph.graph["lattice"] = new_lat
-        origin = np.array(graph.graph.get("lattice_origin", np.zeros(3)), dtype=float)
-        new_origin = vt @ (origin - centroid)  # new centroid = 0 (Option A)
-        graph.graph["lattice_origin"] = new_origin
-        if cell_data is not None:
-            cell_data.lattice = new_lat
-            cell_data.cell_origin = new_origin
+    RigidTransform(vt, centroid, np.zeros(3)).apply(graph, cell_data, positions=pos)
 
 
 if TYPE_CHECKING:
@@ -535,35 +523,26 @@ def render_rotation_gif(
         _pca_pos = np.array([graph.nodes[n]["position"] for n in nodes])
         _pca_centroid = _pca_pos.mean(axis=0)
         _pca_vt = pca_matrix(_pca_pos)
-        _orient_graph(graph, _pca_vt, config.cell_data)
+        RigidTransform(_pca_vt, _pca_centroid, np.zeros(3)).apply(graph, config.cell_data, positions=_pca_pos)
         if config.vectors:
-            import copy as _cp
-
-            config = _cp.copy(config)
-            _o = np.array([va.origin for va in config.vectors])
-            _d = np.array([va.vector for va in config.vectors])
-            new_vecs = []
-            for va, o, d in zip(
-                config.vectors,
-                (_pca_vt @ (_o - _pca_centroid).T).T,
-                (_pca_vt @ _d.T).T,
-                strict=True,
-            ):
-                nv = _cp.copy(va)
-                nv.origin = o
-                nv.vector = d
-                new_vecs.append(nv)
-            config.vectors = new_vecs
-        # MO surfaces use a -30° x-axis tilt (same as Molecule.orient(tilt_degrees=-30.0))
-        # so the GIF starting frame matches the static render orientation.
+            config = _transform_vectors_in_cfg(
+                config,
+                RigidTransform(_pca_vt, _pca_centroid, np.zeros(3)),
+                np.array([va.origin for va in config.vectors]),
+                np.array([va.vector for va in config.vectors]),
+            )
+        # Match the static MO tilt, applying it to attached geometry too.
         if mo_params is not None:
-            theta = np.radians(-30.0)
-            c, s = np.cos(theta), np.sin(theta)
-            rx = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
-            _pos = np.array([graph.nodes[n]["position"] for n in nodes])
-            _tilted = _pos @ rx.T  # centroid ≈ 0 after _orient_graph, so no translation needed
-            for i, nid in enumerate(nodes):
-                graph.nodes[nid]["position"] = tuple(_tilted[i].tolist())
+            rx = _axis_angle_matrix(np.array([1.0, 0.0, 0.0]), -30.0)
+            tilt = RigidTransform(rx, np.zeros(3), np.zeros(3))
+            tilt.apply(graph, config.cell_data)
+            if config.vectors:
+                config = _transform_vectors_in_cfg(
+                    config,
+                    tilt,
+                    np.array([va.origin for va in config.vectors]),
+                    np.array([va.vector for va in config.vectors]),
+                )
 
     # Set up the cell origin (0,0,0) so it rotates it around
     # the molecular centre of mass, not around the origin.
@@ -582,15 +561,6 @@ def render_rotation_gif(
     axis_vec, axis_sign = _rotation_axis(axis, lattice=_lattice)
     frame = {"positions": original_pos_array.tolist(), "symbols": [graph.nodes[n]["symbol"] for n in nodes]}
     rot_cfg = _fixed_viewport([frame], config, rotation_axis=axis_vec)
-
-    # Save original crystal state so we can recompute the rotated box each frame.
-    _orig_lattice: np.ndarray | None = None
-    _orig_cell_origin: np.ndarray | None = None
-    _atom_centroid: np.ndarray | None = None
-    if rot_cfg.cell_data is not None:
-        _orig_lattice = rot_cfg.cell_data.lattice.copy()
-        _orig_cell_origin = rot_cfg.cell_data.cell_origin.copy()
-        _atom_centroid = original_pos_array.mean(axis=0)
 
     # Expand viewport if density surface extends beyond atoms
     if dens_params is not None and dens_cube is not None:
@@ -626,7 +596,6 @@ def render_rotation_gif(
     # Save pre-rotation vector data so each frame applies a fresh rotation (no drift).
     _gif_vec_origins = np.array([va.origin for va in rot_cfg.vectors]) if rot_cfg.vectors else np.full((0, 3), np.nan)
     _gif_vec_dirs = np.array([va.vector for va in rot_cfg.vectors]) if rot_cfg.vectors else np.full((0, 3), np.nan)
-    _gif_vec_centroid = original_pos_array.mean(axis=0) if rot_cfg.vectors else np.full(3, np.nan)
 
     # Pre-populate surface caches with cube-invariant data (lobes, grid positions,
     # bounding radius) so workers only do the per-frame Kabsch rotation.
@@ -649,10 +618,6 @@ def render_rotation_gif(
         rot_cfg=rot_cfg,
         vec_origins=_gif_vec_origins,
         vec_dirs=_gif_vec_dirs,
-        vec_centroid=_gif_vec_centroid,
-        orig_lattice=_orig_lattice,
-        orig_cell_origin=_orig_cell_origin,
-        atom_centroid=_atom_centroid,
         mo_params=mo_params,
         mo_cube=mo_cube,
         dens_params=dens_params,
@@ -940,23 +905,13 @@ def _fixed_viewport(
     return cfg
 
 
-def _axis_angle_matrix(axis: np.ndarray, angle_deg: float) -> np.ndarray:
-    """Rodrigues rotation matrix for *axis* (unit vector) and *angle_deg* (degrees)."""
-    theta = np.radians(angle_deg)
-    k = axis / np.linalg.norm(axis)
-    c, s = np.cos(theta), np.sin(theta)
-    kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-    return c * np.eye(3) + s * kx + (1 - c) * np.outer(k, k)
-
-
-def _rotate_vectors_in_cfg(
+def _transform_vectors_in_cfg(
     cfg: "RenderConfig",
-    rot: np.ndarray,
-    centroid: np.ndarray,
+    pose: RigidTransform,
     src_origins: np.ndarray,
     src_dirs: np.ndarray,
 ) -> "RenderConfig":
-    """Return a shallow copy of *cfg* with vector arrows rotated by *rot* around *centroid*.
+    """Return a shallow copy of *cfg* with vector arrows in the given pose.
 
     Uses *src_origins* / *src_dirs* as the reference un-rotated coordinates so
     the function can be called from a loop without accumulating floating-point
@@ -965,8 +920,8 @@ def _rotate_vectors_in_cfg(
     import copy
 
     new_cfg = copy.copy(cfg)
-    new_origins = centroid + (rot @ (src_origins - centroid).T).T
-    new_dirs = (rot @ src_dirs.T).T
+    new_origins = pose.points(src_origins)
+    new_dirs = pose.directions(src_dirs)
     new_vecs = []
     for va, o, d in zip(cfg.vectors, new_origins, new_dirs, strict=True):
         nv = copy.copy(va)
@@ -1000,7 +955,7 @@ def _rotate_frames(frames: list[dict], rot: np.ndarray) -> list[dict]:
     for frame in frames:
         pos = np.array(frame["positions"])
         centroid = pos.mean(axis=0)
-        pos_rotated = (rot @ (pos - centroid).T).T + centroid
+        pos_rotated = RigidTransform(rot, centroid, centroid).points(pos)
         new_frame = {
             "symbols": frame["symbols"],
             "positions": pos_rotated,
@@ -1024,10 +979,6 @@ class RotationFrameContext:
     rot_cfg: "RenderConfig"
     vec_origins: np.ndarray
     vec_dirs: np.ndarray
-    vec_centroid: np.ndarray
-    orig_lattice: np.ndarray | None
-    orig_cell_origin: np.ndarray | None
-    atom_centroid: np.ndarray | None
     mo_params: "MOParams | None"
     mo_cube: "CubeData | None"
     dens_params: "DensParams | None"
@@ -1058,26 +1009,23 @@ def _render_rot_frame(
     rot_mat = _axis_angle_matrix(ctx.axis_vec, total_angle)
 
     centroid = original_pos_array.mean(axis=0)
-    rotated = (rot_mat @ (original_pos_array - centroid).T).T + centroid
-    for i, n in enumerate(nodes):
-        graph.nodes[n]["position"] = tuple(rotated[i].tolist())
-
+    pose = RigidTransform(rot_mat, centroid, centroid)
     frame_cfg = copy.copy(ctx.rot_cfg)
-
-    if ctx.rot_cfg.vectors:
-        frame_cfg = _rotate_vectors_in_cfg(ctx.rot_cfg, rot_mat, ctx.vec_centroid, ctx.vec_origins, ctx.vec_dirs)
-
-    if ctx.rot_cfg.cell_data is not None and ctx.orig_lattice is not None:
-        assert ctx.orig_cell_origin is not None
-        assert ctx.atom_centroid is not None
+    if ctx.rot_cfg.cell_data is not None:
         frame_cfg.cell_data = copy.deepcopy(ctx.rot_cfg.cell_data)
-        frame_cfg.cell_data.lattice = ctx.orig_lattice @ rot_mat.T
-        frame_cfg.cell_data.cell_origin = rot_mat @ (ctx.orig_cell_origin - ctx.atom_centroid) + ctx.atom_centroid
+    pose.apply(graph, frame_cfg.cell_data, positions=original_pos_array)
+    if ctx.rot_cfg.vectors:
+        frame_cfg.vectors = _transform_vectors_in_cfg(
+            ctx.rot_cfg,
+            pose,
+            ctx.vec_origins,
+            ctx.vec_dirs,
+        ).vectors
 
     # Rotate pore centroids with the molecule.
     if frame_cfg.pore_centroids:
         _pc = np.array(frame_cfg.pore_centroids)
-        _pc_rot = (rot_mat @ (_pc - centroid).T).T + centroid
+        _pc_rot = pose.points(_pc)
         frame_cfg.pore_centroids = [(float(c[0]), float(c[1]), float(c[2])) for c in _pc_rot]
 
     if ctx.mo_params is not None and ctx.mo_cube is not None:
@@ -1197,7 +1145,9 @@ def _render_traj_frame(
         rot_mat = _axis_angle_matrix(rotation_axis, angle_deg)
         apply_axis_angle_rotation(render_graph, rotation_axis, angle_deg, center=_rg_centroid)
         if config.vectors:
-            frame_config = _rotate_vectors_in_cfg(config, rot_mat, _rg_centroid, rf_vec_origins, rf_vec_dirs)
+            frame_config = _transform_vectors_in_cfg(
+                config, RigidTransform(rot_mat, _rg_centroid, _rg_centroid), rf_vec_origins, rf_vec_dirs
+            )
 
     svg = render_svg(render_graph, frame_config, _log=False)
     # Fit viewBox aspect so wide SVGs (e.g. molecule + colorbar) are not cropped.

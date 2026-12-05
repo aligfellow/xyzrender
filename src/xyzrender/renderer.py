@@ -40,7 +40,7 @@ from xyzrender.hull import (
 from xyzrender.interlock import compute_interlock_polygons
 from xyzrender.mo import mo_lobe_svg_items
 from xyzrender.types import BondStyle, RenderConfig
-from xyzrender.utils import pca_orient
+from xyzrender.utils import pca_transform
 
 logger = logging.getLogger(__name__)
 
@@ -280,35 +280,15 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
         # Exclude NCI centroid dummy nodes from PCA fitting
         atom_mask = np.array([s != "*" for s in symbols])
         fit_mask = atom_mask if not atom_mask.all() else None
-        # Always capture rotation matrix when pore centroids or vectors need transforming.
-        _pca_rot: np.ndarray | None = None
-        _pca_centroid: np.ndarray | None = None
+        pose = pca_transform(pos, ts_pairs or None, fit_mask=fit_mask)
+        pos = pose.points(pos)
         if cfg.vectors:
-            _fit = pos[fit_mask] if fit_mask is not None else pos
-            _pca_centroid = _fit.mean(axis=0)
-            pos, _pca_rot = pca_orient(pos, ts_pairs or None, fit_mask=fit_mask, return_matrix=True)
-            _vec_origins = (_vec_origins - _pca_centroid) @ _pca_rot.T
-            _vec_dirs = _vec_dirs @ _pca_rot.T
-            logger.debug("render_svg PCA centroid: %s", _pca_centroid)
-            for _vi, _vo in enumerate(_vec_origins):
-                logger.debug("  vector[%d] origin after PCA: %s (should be ~0 for COM origins)", _vi, _vo)
-            if cfg.cell_data is not None:
-                cfg.cell_data.lattice = (_pca_rot @ cfg.cell_data.lattice.T).T
-                cfg.cell_data.cell_origin = _pca_rot @ (cfg.cell_data.cell_origin - _pca_centroid)
-        elif cfg.cell_data is not None or cfg.pore_centroids:
-            _fit = pos[fit_mask] if fit_mask is not None else pos
-            _pca_centroid = _fit.mean(axis=0)
-            pos, _pca_rot = pca_orient(pos, ts_pairs, fit_mask=fit_mask, return_matrix=True)
-            if cfg.cell_data is not None:
-                cfg.cell_data.lattice = (_pca_rot @ cfg.cell_data.lattice.T).T
-                cfg.cell_data.cell_origin = _pca_rot @ (cfg.cell_data.cell_origin - _pca_centroid)
-        else:
-            pos = pca_orient(pos, ts_pairs or None, fit_mask=fit_mask)
-
-        # Transform pore centroids with the same PCA rotation.
-        if cfg.pore_centroids and _pca_rot is not None and _pca_centroid is not None:
-            _rotated = [_pca_rot @ (np.array(c) - _pca_centroid) for c in cfg.pore_centroids]
-            cfg.pore_centroids = [(float(r[0]), float(r[1]), float(r[2])) for r in _rotated]
+            _vec_origins = pose.points(_vec_origins)
+            _vec_dirs = pose.directions(_vec_dirs)
+        if cfg.cell_data is not None:
+            pose.apply_cell(cfg.cell_data)
+        if cfg.pore_centroids:
+            cfg.pore_centroids = [tuple(point) for point in pose.points(np.array(cfg.pore_centroids))]
 
     raw_vdw = np.array(
         [_CENTROID_VDW if s == "*" else DATA.vdw.get(s, 1.5) * (cfg.h_scale if s == "H" else 1.0) for s in symbols]

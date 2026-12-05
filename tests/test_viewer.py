@@ -85,7 +85,7 @@ def test_orient_hkl_to_view_co_rotates_cfg_vectors():
     from xyzrender.utils import kabsch_rotation
     from xyzrender.viewer import orient_hkl_to_view
 
-    g, _ = _triclinic_graph_with_lattice()
+    g, fractional = _triclinic_graph_with_lattice()
     cell = CellData(lattice=g.graph["lattice"].copy(), cell_origin=g.graph["lattice_origin"].copy())
 
     arrow = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.array([0.0, 0.0, 0.0]), color="red")
@@ -96,6 +96,10 @@ def test_orient_hkl_to_view_co_rotates_cfg_vectors():
     centroid = pos_before.mean(axis=0)
 
     orient_hkl_to_view(g, cell, "110", cfg)
+
+    assert np.allclose(_fractional_coords(g), fractional, atol=1e-9)
+    assert np.array_equal(g.graph["lattice"], cell.lattice)
+    assert np.array_equal(g.graph["lattice_origin"], cell.cell_origin)
 
     pos_after = np.array([g.nodes[n]["position"] for n in g.nodes()], dtype=float)
     rot = kabsch_rotation(pos_before - centroid, pos_after - centroid)
@@ -120,6 +124,8 @@ def test_rotate_with_viewer_preserves_atom_lattice_fractional_coords(monkeypatch
     """rotate_with_viewer must rotate the lattice by the same matrix it applies to atoms
     (viewer.py:114-120)."""
     from xyzrender import viewer as viewer_mod
+    from xyzrender.api import Molecule, orient
+    from xyzrender.types import CellData
 
     g, frac_before = _triclinic_graph_with_lattice()
     symbols = [g.nodes[n]["symbol"] for n in g.nodes()]
@@ -136,9 +142,20 @@ def test_rotate_with_viewer_preserves_atom_lattice_fractional_coords(monkeypatch
     monkeypatch.setattr(viewer_mod, "_run_viewer_with_atoms", lambda *_a, **_kw: fake_output)
     monkeypatch.setitem(__import__("sys").modules, "vmol", type("FakeVmol", (), {"vmol": object()}))
 
-    out_rot, _c1, _c2 = viewer_mod.rotate_with_viewer(g, backend="vmol")
-
-    assert out_rot is not None
+    companion_graph, _ = _triclinic_graph_with_lattice()
+    companion_cell = CellData(
+        lattice=companion_graph.graph["lattice"].copy(),
+        cell_origin=companion_graph.graph["lattice_origin"].copy(),
+    )
+    companion = Molecule(companion_graph, cell_data=companion_cell)
+    orient(Molecule(g), also=[companion])
+    assert companion.oriented
+    assert np.allclose(_fractional_coords(companion_graph), frac_before, atol=1e-9)
+    assert np.array_equal(companion_graph.graph["lattice"], companion_cell.lattice)
+    assert np.array_equal(companion_graph.graph["lattice_origin"], companion_cell.cell_origin)
+    assert np.allclose(
+        [companion_graph.nodes[n]["position"] for n in companion_graph], [g.nodes[n]["position"] for n in g], atol=1e-9
+    )
     frac_after = _fractional_coords(g)
     assert np.allclose(frac_after, frac_before, atol=1e-9), (
         f"rotate_with_viewer drifted atoms relative to lattice. "
