@@ -3360,7 +3360,7 @@ def _apply_overlay(
 
         nodes_before = list(g2.nodes())
         keep_0idx = resolve_atom_indices(",".join(cfg.overlay.show), g2)
-        keep_mask = [idx in keep_0idx for idx in range(len(nodes_before))]
+        keep_mask = [node in keep_0idx for node in nodes_before]
         aligned2 = aligned2[keep_mask]
         drop = [nid for idx, nid in enumerate(nodes_before) if not keep_mask[idx]]
         g2.remove_nodes_from(drop)
