@@ -2,7 +2,7 @@
 
 ## Built-in presets
 
-Use `--config` to load a styling preset. Built-in options: `default`, `flat`, `paton`, `pmol`, `skeletal`, `bubble`, `vdw`, `tube`, `mtube`, `btube`, `wire`, `graph`.
+Use `--config` to load a styling preset. Built-in options: `default`, `flat`, `paton`, `pmol`, `skeletal`, `bubble`, `cartoon`, `vdw`, `tube`, `mtube`, `btube`, `wire`, `graph`.
 
 | Preset | Description |
 |--------|-------------|
@@ -12,6 +12,7 @@ Use `--config` to load a styling preset. Built-in options: `default`, `flat`, `p
 | `pmol` | Ball-and-stick with element-coloured split bonds and tube shading (PyMOL-inspired) |
 | `skeletal` | Skeletal formula diagram — thin bonds, minimal atoms |
 | `bubble` | Space-filling (CPK) — large atoms, no bonds |
+| `cartoon` | Slightly larger bubble-style atoms, all hydrogens, interlocking contacts and three colour bands |
 | `vdw` | True space-filling — atoms at vdW radii, interlocked silhouettes (no gaps at contacts) |
 | `tube` | Tube/stick model — no atoms, thick element-coloured bonds with cylinder shading |
 | `mtube` | Metal tube — tube bonds with black edge stroke; metals auto-highlighted via preset region |
@@ -25,6 +26,7 @@ xyzrender caffeine.xyz --config paton
 xyzrender caffeine.xyz --config pmol
 xyzrender caffeine.xyz --config skeletal
 xyzrender caffeine.xyz --config bubble --hy
+xyzrender caffeine.xyz --config cartoon
 xyzrender caffeine.xyz --config vdw
 xyzrender caffeine.xyz --config tube
 xyzrender caffeine.xyz --config mtube
@@ -39,6 +41,32 @@ CLI flags override preset values:
 xyzrender caffeine.xyz --config paton --bo   # paton preset but with bond orders on
 xyzrender caffeine.xyz --config default --no-fog
 ```
+
+## Smooth and banded sphere gradients
+
+Use `gradient="smooth"` (or `True`) for smooth shading, `"bands"` for hard colour
+bands, or `False` for flat primary atoms. `gradient_bands` defaults to `3` and accepts
+integers of at least `2`; setting the count alone does not enable banding.
+
+```python
+from xyzrender import render
+
+render(mol, config="cartoon")                    # Three bands, all hydrogens.
+render(mol, config="vdw", gradient="bands")
+render(mol, gradient="bands", gradient_bands=2)  # Highlight and body.
+render(mol, gradient="smooth")
+```
+
+Bands sample a profile with a bright highlight and a soft shadow. Higher counts
+sample the same profile more finely. Existing gradient strength and hue/lightness/saturation
+settings control the colours. Neutral colours stay neutral, and very pale bases
+are shaded enough to retain a visible highlight. Zero strength preserves the
+original colour. Interlocking spheres use rounded bands within their silhouette.
+
+Presets and style regions accept both settings. Regions control primary atoms;
+the VdW overlay uses the scene's gradient settings and `vdw_gradient_strength`.
+Bond shading is independent. For CLI use, select `--config cartoon` or use a
+JSON config such as `{"gradient": "bands", "gradient_bands": 4}`.
 
 ## Custom presets (JSON)
 

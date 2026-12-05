@@ -229,29 +229,55 @@ def get_color(atomic_number: int, overrides: dict[str, str] | None = None) -> Co
 
 
 def get_gradient_colors(
-    color: Color, config: RenderConfig | None = None, strength: float = 1.0
+    color: Color, config: RenderConfig | None = None, strength: float = 1.0, *, chroma_weight: float = 1.0
 ) -> tuple[Color, Color, Color]:
     """Compute gradient triplet from a base color: (lighter center, base, darker edge).
 
     *strength* scales the lighten/darken shift (see ``atom_gradient_strength``,
     ``bond_gradient_strength``, ``vdw_gradient_strength``).
+    *chroma_weight* scales hue/saturation shifts without changing lightness.
     """
     cfg = config or RenderConfig()
+    shifts = {
+        "hue_shift_factor": cfg.hue_shift_factor * chroma_weight,
+        "light_shift_factor": cfg.light_shift_factor,
+        "saturation_shift_factor": cfg.saturation_shift_factor * chroma_weight,
+    }
     return (
-        color.lighten(
-            strength=strength,
-            hue_shift_factor=cfg.hue_shift_factor,
-            light_shift_factor=cfg.light_shift_factor,
-            saturation_shift_factor=cfg.saturation_shift_factor,
-        ),
+        color.lighten(strength=strength, **shifts),
         color,
-        color.darken(
-            strength=strength,
-            hue_shift_factor=cfg.hue_shift_factor,
-            light_shift_factor=cfg.light_shift_factor,
-            saturation_shift_factor=cfg.saturation_shift_factor,
-        ),
+        color.darken(strength=strength, **shifts),
     )
+
+
+_BAND_MAX_BASE_LIGHTNESS = 0.88  # leave room for highlights on near-white atoms
+_BAND_MAX_HIGHLIGHT_LIGHTNESS = 0.98
+
+
+def get_band_colors(color: Color, cfg: RenderConfig, strength: float) -> list[Color]:
+    """Sample a light-focused profile using the shared warm/cool colour shifts."""
+    bands = cfg.gradient_bands
+    if strength == 0:
+        return [color] * bands
+    hue, lightness, saturation = color.to_hls()
+    # Reserve highlight headroom on pale bases, scaled by the requested contrast.
+    contrast = max(0.0, cfg.light_shift_factor * strength)
+    limit = 1 - min(1 - _BAND_MAX_BASE_LIGHTNESS, contrast)
+    if lightness > limit:
+        color = Color.from_hls(hue, limit, saturation)
+        _, lightness, _ = color.to_hls()
+    saturation_weight = min(1.0, max(0.0, (saturation - 0.05) / 0.15))
+    hi, _, lo = get_gradient_colors(color, cfg, strength, chroma_weight=saturation_weight)
+    # Lift lightness without amplifying the warm hue/saturation shifts.
+    hi_hue, hi_lightness, hi_saturation = hi.to_hls()
+    ceiling = 1 - min(1 - _BAND_MAX_HIGHLIGHT_LIGHTNESS, contrast)
+    hi = Color.from_hls(hi_hue, min(ceiling, max(hi_lightness, lightness + 1.5 * contrast)), hi_saturation)
+    lo = color.blend(lo, 0.30)
+    shades = []
+    for index in range(bands):
+        t = (index + 0.5) / bands
+        shades.append(hi.blend(color, t / 0.4) if t <= 0.4 else color.blend(lo, (t - 0.4) / 0.6))
+    return shades
 
 
 _FOG_NEAR = 1.0  # Å of depth before fog kicks in

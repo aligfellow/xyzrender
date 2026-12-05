@@ -1049,6 +1049,36 @@ def _capture_rotation_cfg():
     return patch("xyzrender.gif.render_rotation_gif", side_effect=_spy), captured
 
 
+@pytest.mark.parametrize("bands", [2, 3])
+def test_banded_hydrogens_remain_shaded_with_existing_gif_encoder(tmp_path, bands):
+    import networkx as nx
+    from PIL import Image
+
+    from xyzrender import build_config, render_gif
+    from xyzrender.api import Molecule
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="H", position=(-0.4, 0.0, 0.0))
+    graph.add_node(1, symbol="H", position=(0.4, 0.0, 0.0))
+    cfg = build_config("cartoon", gradient=False, gradient_bands=4, canvas_size=120, fog=False, orient=False)
+    output = tmp_path / "hydrogens.gif"
+    render_gif(
+        Molecule(graph), config=cfg, gradient="bands", gradient_bands=bands, gif_rot="y", rot_frames=4, output=output
+    )
+    with Image.open(output) as image:
+        pixels = np.asarray(image.convert("RGB")).reshape(-1, 3)
+        shades, counts = np.unique(pixels, axis=0, return_counts=True)
+        neutral = (shades[:, 0] == shades[:, 1]) & (shades[:, 1] == shades[:, 2])
+        broad_gray_regions = neutral & (counts > 100) & (shades[:, 0] > 160) & (shades[:, 0] < 245)
+        assert np.count_nonzero(broad_gray_regions) >= bands
+    assert cfg.gradient is False
+    assert cfg.gradient_bands == 4
+    cfg.gradient_bands = 1
+    with pytest.raises(ValueError, match="gradient_bands"):
+        render_gif(Molecule(graph), config=cfg, gif_rot="y", output=tmp_path / "invalid.gif")
+    assert not (tmp_path / "invalid.gif").exists()
+
+
 def test_render_gif_rot_applies_vector_color(tmp_path):
     """--vector-color must reach the rotation renderer's config."""
     from xyzrender.api import render_gif

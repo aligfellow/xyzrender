@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -270,7 +270,8 @@ class RenderConfig:
     bond_gradient_strength: float = 0.3  # lighten/darken strength for bond shading (cf. vdw_gradient_strength)
     bond_outline_color: str = "#000000"  # stroke colour drawn behind bonds
     bond_outline_width: float = 0.0  # absolute px; 0 = off, visible border = this value on each side
-    gradient: bool = False
+    gradient: bool | Literal["smooth", "bands"] = False  # True is the existing smooth shading
+    gradient_bands: int = 3  # number of shades when gradient="bands"
     atom_gradient_strength: float = 1.0  # atom gradient intensity
     hue_shift_factor: float = 0.2
     light_shift_factor: float = 0.2

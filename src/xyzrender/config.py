@@ -7,6 +7,7 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from xyzrender.colors import resolve_color
 from xyzrender.types import (
@@ -137,6 +138,14 @@ def _coerce_dash(v) -> tuple[float, float] | None:
     raise ValueError(f"dash spec must be 'length,gap' string or (length, gap) tuple, got {v!r}")
 
 
+def validate_gradient(cfg: RenderConfig) -> None:
+    """Validate gradient settings at configuration input boundaries."""
+    if not isinstance(cfg.gradient, bool) and cfg.gradient not in ("smooth", "bands"):
+        raise ValueError('gradient must be False, True, "smooth", or "bands"')
+    if isinstance(cfg.gradient_bands, bool) or not isinstance(cfg.gradient_bands, int) or cfg.gradient_bands < 2:
+        raise ValueError("gradient_bands must be an integer of at least 2")
+
+
 def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
     """Merge config dict with CLI overrides into a RenderConfig.
 
@@ -241,7 +250,9 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
         msg = f"Invalid surface_style: {merged['surface_style']!r} (must be 'solid', 'mesh', 'contour', or 'dot')"
         raise ValueError(msg)
 
-    return RenderConfig(**merged)
+    cfg = RenderConfig(**merged)
+    validate_gradient(cfg)
+    return cfg
 
 
 def apply_hydrogen_flags(cfg: RenderConfig, *, hy: bool | list[int] | None, no_hy: bool = False) -> None:
@@ -287,7 +298,8 @@ def build_config(
     nci_width: float | None = None,
     background=None,
     transparent: bool = False,
-    gradient=None,
+    gradient: bool | Literal["smooth", "bands"] | None = None,
+    gradient_bands: int | None = None,
     hue_shift_factor=None,
     light_shift_factor=None,
     saturation_shift_factor=None,
@@ -379,6 +391,7 @@ def build_config(
         ("nci_width", nci_width),
         ("background", background),
         ("gradient", gradient),
+        ("gradient_bands", gradient_bands),
         ("hue_shift_factor", hue_shift_factor),
         ("light_shift_factor", light_shift_factor),
         ("saturation_shift_factor", saturation_shift_factor),

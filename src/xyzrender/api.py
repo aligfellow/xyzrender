@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import networkx as nx
 import numpy as np
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 from xyzrender.cmap import validate_cmap_selection
 from xyzrender.colors import resolve_color
-from xyzrender.config import SurfaceOverrides
+from xyzrender.config import SurfaceOverrides, validate_gradient
 from xyzrender.types import GIFResult, OverlayConfig, RenderConfig, SVGResult
 from xyzrender.utils import parse_atom_indices
 
@@ -831,7 +831,8 @@ def render(
     nci_width: float | None = None,
     background: str | None = None,
     transparent: bool = False,
-    gradient: bool | None = None,
+    gradient: bool | Literal["smooth", "bands"] | None = None,
+    gradient_bands: int | None = None,
     hue_shift_factor: float | None = None,
     light_shift_factor: float | None = None,
     saturation_shift_factor: float | None = None,
@@ -1164,7 +1165,12 @@ def render(
         # Pre-built RenderConfig — shallow copy so we don't mutate the caller's object.
         # Also detach mutable containers and the nested OverlayConfig (which _apply_overlay
         # mutates) so later field writes can't leak back to the caller's config.
-        cfg = copy.copy(config)
+        cfg = replace(
+            config,
+            gradient=config.gradient if gradient is None else gradient,
+            gradient_bands=config.gradient_bands if gradient_bands is None else gradient_bands,
+        )
+        validate_gradient(cfg)
         cfg.vectors = list(cfg.vectors)
         cfg.annotations = list(cfg.annotations)
         cfg.overlay = copy.copy(cfg.overlay)
@@ -1195,6 +1201,7 @@ def render(
             background=background,
             transparent=transparent,
             gradient=gradient,
+            gradient_bands=gradient_bands,
             hue_shift_factor=hue_shift_factor,
             light_shift_factor=light_shift_factor,
             saturation_shift_factor=saturation_shift_factor,
@@ -1533,7 +1540,8 @@ def render_gif(
     nci_width: float | None = None,
     background: str | None = None,
     transparent: bool = False,
-    gradient: bool | None = None,
+    gradient: bool | Literal["smooth", "bands"] | None = None,
+    gradient_bands: int | None = None,
     hue_shift_factor: float | None = None,
     light_shift_factor: float | None = None,
     saturation_shift_factor: float | None = None,
@@ -1861,7 +1869,12 @@ def render_gif(
 
     # Resolve config
     if not isinstance(config, str):
-        cfg = copy.copy(config)
+        cfg = replace(
+            config,
+            gradient=config.gradient if gradient is None else gradient,
+            gradient_bands=config.gradient_bands if gradient_bands is None else gradient_bands,
+        )
+        validate_gradient(cfg)
         cfg.vectors = list(cfg.vectors)
         cfg.annotations = list(cfg.annotations)
         cfg.overlay = copy.copy(cfg.overlay)
@@ -1890,6 +1903,7 @@ def render_gif(
             background=background,
             transparent=transparent,
             gradient=gradient,
+            gradient_bands=gradient_bands,
             hue_shift_factor=hue_shift_factor,
             light_shift_factor=light_shift_factor,
             saturation_shift_factor=saturation_shift_factor,
@@ -2917,6 +2931,9 @@ def _apply_style_regions(
         cfg.style_regions.append(StyleRegion(indices=free, config=rcfg))
         seen.update(free)
 
+    for region in cfg.style_regions:
+        validate_gradient(region.config)
+
 
 def _apply_render_overlays(
     cfg: "RenderConfig",
@@ -3320,6 +3337,7 @@ def _apply_overlay(
     if cfg.overlay.config is not None:
         from xyzrender.types import StyleRegion
 
+        validate_gradient(cfg.overlay.config)
         mol2_nodes = [nid for nid, d in merged.nodes(data=True) if d.get("molecule_index", 0) == 1]
         cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=cfg.overlay.config)]
 

@@ -31,6 +31,24 @@ The `pmol` preset is a PyMOL-inspired style that keeps atoms visible and adds sp
 
 The `tube` and `wire` presets hide atom circles and colour each bond by its endpoint atoms, with a cylinder shading gradient for a 3D look. The `tube` preset uses thick bonds; `wire` uses thin bonds.
 
+## Banded gradients
+
+The `cartoon` preset combines slightly larger bubble-style atoms, interlocking contacts and three colour bands, with all hydrogens shown by default. Banded shading also works with other presets:
+
+| Cartoon caffeine | vdW + `gradient="bands"` |
+|------------------|----------------------------|
+| ![Cartoon caffeine](../../../examples/images/caffeine_cartoon.svg) | ![Banded VdW caffeine](../../../examples/images/caffeine_vdw_bands.svg) |
+
+```python
+from xyzrender import load, render
+
+mol = load("examples/structures/caffeine.xyz")
+render(mol, config="cartoon")
+render(mol, config="vdw", gradient="bands")
+```
+
+Use `gradient_bands=2`, `4` or more to change the count, or `gradient="smooth"` for smooth shading. See the [gradient configuration guide](../configuration.md#smooth-and-banded-sphere-gradients).
+
 ## Metal tube
 
 The `mtube` preset is designed for metal complexes: non-metals render as tube-only, while metals are highlighted via a preset-defined region. Combines well with `--unbond pi` to remove pi-coordination clutter.
