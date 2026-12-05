@@ -153,9 +153,11 @@ def test_render_rotation_gif(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_orient_frames_preserves_extra_keys():
-    """_orient_frames must keep graph / bond_opacities / hull_opacity_factor."""
-    from xyzrender.gif import _orient_frames
+@pytest.mark.parametrize("recenter", [False, True])
+def test_transform_frames_preserves_extra_keys(recenter):
+    """View policy preserves source identity, companions and known pose."""
+    from xyzrender.gif import _transform_frames
+    from xyzrender.utils import RigidTransform
 
     frame = {
         "symbols": ["C", "H"],
@@ -163,28 +165,18 @@ def test_orient_frames_preserves_extra_keys():
         "graph": object(),
         "bond_opacities": {(0, 1): 0.5},
         "hull_opacity_factor": 0.8,
+        "_source": object(),
+        "_pose": RigidTransform(np.eye(3), np.zeros(3), np.array([0, 0, 2])),
     }
-    out = _orient_frames([frame], np.eye(3))
+    out = _transform_frames([frame], np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]), recenter=recenter)
     assert out[0]["graph"] is frame["graph"]
     assert out[0]["bond_opacities"] == {(0, 1): 0.5}
     assert out[0]["hull_opacity_factor"] == 0.8
-
-
-def test_rotate_frames_preserves_extra_keys():
-    """_rotate_frames must keep graph / bond_opacities / hull_opacity_factor."""
-    from xyzrender.gif import _rotate_frames
-
-    frame = {
-        "symbols": ["C", "H"],
-        "positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
-        "graph": object(),
-        "bond_opacities": {(0, 1): 0.5},
-        "hull_opacity_factor": 0.8,
-    }
-    out = _rotate_frames([frame], np.eye(3))
-    assert out[0]["graph"] is frame["graph"]
-    assert out[0]["bond_opacities"] == {(0, 1): 0.5}
-    assert out[0]["hull_opacity_factor"] == 0.8
+    assert out[0]["_source"] is frame["_source"]
+    np.testing.assert_allclose(
+        out[0]["positions"], [[0 if recenter else 0.5, -0.5, 0], [0 if recenter else 0.5, 0.5, 0]]
+    )
+    np.testing.assert_allclose(out[0]["_pose"].points(np.array(frame["positions"]) - [0, 0, 2]), out[0]["positions"])
 
 
 # ---------------------------------------------------------------------------
@@ -1201,12 +1193,16 @@ def test_render_gif_loads_once(tmp_path, mode, renderer):
     source.write_text("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n" * 2)
     with (
         patch(f"xyzrender.gif.{renderer}") as mock_render,
-        patch("xyzrender.readers.load_molecule", wraps=readers.load_molecule) as mock_load,
+        patch("xyzrender.readers._iter_xyz_sources", wraps=readers._iter_xyz_sources) as mock_parse,
+        patch("xyzrender.readers.build_graph", wraps=readers.build_graph) as mock_build,
     ):
         render_gif(source, **mode, output=tmp_path / "path.gif")
 
     mock_render.assert_called_once()
-    assert mock_load.call_count == 1
+    mock_parse.assert_called_once()
+    mock_build.assert_called_once()
+    assert mock_build.call_args.kwargs["charge"] == -1
+    assert mock_build.call_args.kwargs["multiplicity"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1321,18 +1317,28 @@ def test_render_gif_rot_accepts_align_atoms_kwarg(tmp_path):
 
 @pytest.mark.parametrize("var_atoms", [False, True])
 def test_trajectory_gif_preserves_electronic_state(tmp_path, monkeypatch, var_atoms):
+    from unittest.mock import patch
+
     from xyzrender import gif, render_gif
 
     source = tmp_path / "charged.xyz"
-    source.write_text("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n" * 2)
+    source.write_text("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n1\ncharge=0 multiplicity=2\nCl 1 2 3\n")
     captured = {}
+    render_trajectory = gif.render_trajectory_gif
     monkeypatch.setattr(gif, "render_trajectory_gif", lambda **kwargs: captured.update(kwargs))
 
-    render_gif(source, gif_trj=True, trj_bonds=True, var_atoms=var_atoms, output=tmp_path / "path.gif")
+    render_gif(source, gif_trj=True, var_atoms=var_atoms, output=tmp_path / "path.gif")
 
-    assert captured["charge"] == -1
-    assert captured["multiplicity"] == 1
-    assert captured["trj_bonds"] is True
+    sources = [frame["_source"] for frame in captured["frames"]]
+    assert [(item.charge, item.multiplicity) for item in sources] == [(-1, 1), (0, 2)]
+    assert [item.data.atoms for item in sources] == [[("Cl", (0.0, 0.0, 0.0))], [("Cl", (1.0, 2.0, 3.0))]]
+    with patch("xyzrender.gif._render_frames", return_value=[]) as worker, patch("xyzrender.gif._stitch_gif"):
+        render_trajectory(**captured)
+    frames = worker.call_args.args[1]
+    assert [(frame["graph"].graph["total_charge"], frame["graph"].graph["multiplicity"]) for frame in frames] == [
+        (-1, 1),
+        (0, 2),
+    ]
 
 
 @pytest.mark.parametrize("from_path", [False, True], ids=["molecule", "path"])
@@ -1459,25 +1465,30 @@ def test_vibration_reference_file_roundtrip(tmp_path, normal_mode):
 
 @pytest.mark.parametrize("axis_name", ["x", "y", "z", "xy", "xz", "yz", "yx", "zx", "zy"])
 @pytest.mark.parametrize("fixed_pivot", [False, True])
-def test_rotating_camera_contains_every_atom_orbit(axis_name, fixed_pivot):
-    """Contain the actual rotation for cardinal/diagonal axes and both pivot policies."""
+def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
+    """Visible cell corners follow the atom pivot for either rotation policy."""
+    from itertools import product
+
     from xyzrender.gif import _axis_angle_matrix, _fixed_viewport, _rotation_axis
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import CellData, RenderConfig
 
     frames = [
         {"symbols": ["C", "C"], "positions": [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]]},
         {"symbols": ["C", "C"], "positions": [[-9.0, 1.0, 2.0], [12.0, -1.0, -1.0]]},
     ]
+    cell = CellData(np.diag([4.0, 7.0, 3.0]), np.array([22.0, 10.0, -4.0]))
+    corners = cell.cell_origin + np.array(list(product((0, 1), repeat=3))) @ cell.lattice
     axis, _sign = _rotation_axis(axis_name)
     reference = frames[0] if fixed_pivot else None
-    cfg = _fixed_viewport(frames, RenderConfig(), rotation_axis=axis, reference_frame=reference)
+    cfg = _fixed_viewport(frames, RenderConfig(cell_data=cell), rotation_axis=axis, reference_frame=reference)
     assert cfg.fixed_span is not None
     assert cfg.fixed_center is not None
     for frame in frames:
         positions = np.asarray(frame["positions"])
         pivot = np.asarray(reference["positions"]).mean(axis=0) if reference else positions.mean(axis=0)
+        bound = np.vstack((positions, corners))
         for angle in range(0, 360, 5):
-            rotated = (positions - pivot) @ _axis_angle_matrix(axis, angle).T + pivot
+            rotated = (bound - pivot) @ _axis_angle_matrix(axis, angle).T + pivot
             extent = np.abs(rotated[:, :2] - cfg.fixed_center).max()
             assert extent < cfg.fixed_span / 2
 

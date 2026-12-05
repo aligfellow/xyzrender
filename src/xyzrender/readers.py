@@ -9,17 +9,21 @@ from __future__ import annotations
 import logging
 import re
 import sys
+from dataclasses import replace
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
-from xyzgraph import DATA, build_graph, read_xyz_file, read_xyz_frames
+from xyzgraph import DATA, build_graph
 
-from xyzrender.types import CellData
+from xyzrender.types import CellData, SourceInput
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     import networkx as nx
 
     from xyzrender.cube import CubeData
@@ -36,24 +40,17 @@ def _is_vasp_file(path: str) -> bool:
     return p.suffix.lower() == ".vasp" or p.stem.upper() in {"POSCAR", "CONTCAR"}
 
 
-def _build_crystal_graph(atoms: list, lattice, *, charge: int = 0, multiplicity=None, kekule: bool = False) -> tuple:
-    """Build graph + CellData from atoms and lattice (shared by periodic parsers)."""
-    graph = build_graph(atoms, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=True)
-    graph.graph["lattice"] = lattice
-    graph.graph["lattice_origin"] = np.zeros(3)
-    return graph, CellData(lattice=lattice)
-
-
-def _load_qm_input(
+def _read_qm_input(
     path: str,
     *,
     charge: int = 0,
     multiplicity=None,
     kekule: bool = False,
+    rebuild: bool = False,
     quick: bool = False,
     bohr: bool | None = None,
-) -> tuple:
-    """Load a QM input file, detecting periodic formats automatically.
+) -> SourceInput:
+    """Parse a QM input file and resolve its chemistry and periodic policies.
 
     Dispatch order (extension-first to avoid unnecessary file reads):
 
@@ -69,6 +66,7 @@ def _load_qm_input(
         parse_qm_input,
         parse_siesta_fdf,
     )
+    from xyzrender.parsers import MolData
 
     p = path
     ext = Path(p).suffix.lower()
@@ -99,43 +97,158 @@ def _load_qm_input(
         elif first_tokens & {"&force_eval", "&cell", "&coord"}:
             detected = "cp2k"
 
+    atoms = None
+    lattice = None
+    file_charge, file_mult = charge, multiplicity
     # --- Try detected periodic parser (fall through to generic sniffer on failure) ---
     if detected is not None:
         try:
             if detected == "qe":
                 atoms, lattice, file_charge = parse_qe_input(p)
-                c = charge if charge != 0 else file_charge
-                return _build_crystal_graph(atoms, lattice, charge=c, multiplicity=multiplicity, kekule=kekule)
             elif detected == "siesta":
                 atoms, lattice = parse_siesta_fdf(p)
-                return _build_crystal_graph(atoms, lattice, charge=charge, multiplicity=multiplicity, kekule=kekule)
             elif detected == "abinit":
                 atoms, lattice = parse_abinit_input(p)
-                return _build_crystal_graph(atoms, lattice, charge=charge, multiplicity=multiplicity, kekule=kekule)
         except (ValueError, IndexError, KeyError):
             logger.debug("%s parser failed on %s, falling back to generic sniffer", detected, p)
 
-    # --- Generic sniffer (Gaussian, ORCA, NWChem, Q-Chem, Psi4, etc.) ---
-    atoms, file_charge, file_mult = parse_qm_input(p, bohr=bohr)
+    if atoms is None:
+        # Gaussian, ORCA, NWChem, Q-Chem, Psi4, and periodic-parser fallback.
+        atoms, file_charge, file_mult = parse_qm_input(p, bohr=bohr)
+        # CP2K coordinates come from the generic parser; keep its quick policy.
+        if detected == "cp2k":
+            lattice = parse_cp2k_cell(p)
+    else:
+        quick = True
     c = charge if charge != 0 else file_charge
     m = multiplicity if multiplicity is not None else file_mult
-    graph = build_graph(atoms, charge=c, multiplicity=m, kekule=kekule, quick=quick)
-    crystal = None
-
-    # CP2K: coords already extracted by sniffer; check for a cell block too
-    if detected == "cp2k":
-        _cell = parse_cp2k_cell(p)
-        if _cell is not None:
-            graph.graph["lattice"] = _cell
-            graph.graph["lattice_origin"] = np.zeros(3)
-            crystal = CellData(lattice=_cell)
-
-    return graph, crystal
+    return SourceInput(
+        MolData(atoms, bonds=None, charge=file_charge or 0, pbc_cell=lattice),
+        charge=c,
+        multiplicity=m,
+        kekule=kekule,
+        rebuild=rebuild,
+        quick=quick,
+        cell_data=CellData(lattice=lattice) if lattice is not None else None,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Public readers
 # ---------------------------------------------------------------------------
+
+
+def _read_cube_source(
+    path: str | Path,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+) -> tuple[SourceInput, CubeData]:
+    """Parse cube content, including explicit load_cube calls with any suffix."""
+    from xyzrender.cube import parse_cube
+    from xyzrender.parsers import MolData
+
+    cube = parse_cube(path)
+    return SourceInput(
+        MolData(cube.atoms, bonds=None),
+        charge=charge,
+        multiplicity=multiplicity,
+        kekule=kekule,
+        rebuild=rebuild,
+        quick=quick,
+    ), cube
+
+
+def read_source(
+    path: str | Path,
+    frame: int = 0,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+    bohr: bool | None = None,
+) -> tuple[SourceInput, CubeData | None]:
+    """Parse Angstrom source data and resolve intent before graph construction.
+
+    Format-specific defaults belong here. The returned input retains file
+    connectivity, colors, camera, and original cell geometry; graph construction
+    consumes it without changing that parsed source.
+    """
+    import xyzrender.parsers as fmt
+
+    p = str(path)
+    logger.info("Loading %s", p)
+    cell_data = None
+    resolved_charge: int | None = charge
+
+    if Path(p).suffix.lower() in {".cube", ".cub"}:
+        return _read_cube_source(p, charge, multiplicity, kekule, rebuild, quick)
+    elif p.endswith(".xyz"):
+        # Ordinary XYZ loading deliberately selects the first source only.
+        with open(p) as f:
+            return next(
+                _iter_xyz_sources(
+                    f, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
+                )
+            ), None
+    elif p.endswith((".mol", ".sdf", ".mol2", ".pdb", ".cjson")):
+        data = fmt.parse(p, frame=frame)
+        resolved_charge = charge if charge != 0 else data.charge
+        if data.pbc_cell is not None:
+            quick = quick or p.endswith((".pdb", ".cjson"))
+            origin = np.zeros(3)
+            if p.endswith(".pdb"):
+                # PDB Cartesian coordinates need not be near the cell origin.
+                centroid = np.array([pos for _, pos in data.atoms], dtype=float).mean(axis=0)
+                origin = centroid - 0.5 * data.pbc_cell.sum(axis=0)
+            cell_data = CellData(data.pbc_cell, origin)
+    elif p.endswith(".smi"):
+        smi = Path(p).read_text(encoding="utf-8").splitlines()[0].strip()
+        data = fmt.parse_smiles(smi, kekule=kekule)
+        resolved_charge = charge if charge != 0 else data.charge
+    elif p.endswith((".cif", ".res", ".ins")):
+        data = fmt.parse_cif(p) if p.endswith(".cif") else fmt.parse_shelxl(p)
+        assert data.pbc_cell is not None
+        cell_data = CellData(data.pbc_cell)
+        quick = True
+    elif _is_vasp_file(p):
+        from xyzrender.inputs import parse_poscar
+
+        atoms, lattice = parse_poscar(p)
+        data = fmt.MolData(atoms, bonds=None, pbc_cell=lattice)
+        cell_data = CellData(lattice)
+        quick = True
+    elif p.endswith(tuple(_INPUT_EXTS)):
+        return _read_qm_input(
+            p, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick, bohr=bohr
+        ), None
+    else:
+        # Unknown extension: try cclib, then the established input fallback.
+        try:
+            return _read_qm_sources(
+                p, frame=-1, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
+            )[0], None
+        except (ValueError, AttributeError, ImportError):
+            from xyzrender.inputs import parse_qm_input
+
+            atoms, file_charge, file_mult = parse_qm_input(p)
+        data = fmt.MolData(atoms, bonds=None, charge=file_charge or 0)
+        resolved_charge = charge if charge != 0 else file_charge
+        if multiplicity is None:
+            multiplicity = file_mult
+
+    return SourceInput(
+        data,
+        charge=resolved_charge,
+        multiplicity=multiplicity,
+        kekule=kekule,
+        rebuild=rebuild,
+        quick=quick,
+        cell_data=cell_data,
+    ), None
 
 
 def load_molecule(
@@ -186,151 +299,11 @@ def load_molecule(
     crystal : CellData or None
         Periodic lattice data for crystal structures, or ``None``.
     """
-    import xyzrender.parsers as fmt
-
-    p = str(path)
-    logger.info("Loading %s", p)
-    crystal: CellData | None = None
-
-    if p.endswith((".cube", ".cub")):
-        graph, _cube = load_cube(p, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=quick)
-    elif p.endswith(".xyz"):
-        # Parse charge/mult from extXYZ comment line as defaults
-        _xyz_charge, _xyz_mult = charge, multiplicity
-        try:
-            with open(p) as _f:
-                _f.readline()
-                _comment = _f.readline()
-            _fc, _fm = _parse_extxyz_charge_mult(_comment)
-            if _xyz_charge == 0 and _fc is not None:
-                _xyz_charge = _fc
-            if _xyz_mult is None and _fm is not None:
-                _xyz_mult = _fm
-        except OSError:
-            _comment = ""
-        graph = build_graph(
-            read_xyz_file(p),
-            charge=_xyz_charge,
-            multiplicity=_xyz_mult,
-            kekule=kekule,
-            quick=quick,
-        )
-        try:
-            _lattice = _parse_extxyz_lattice(_comment)
-            if _lattice is not None:
-                graph.graph["lattice"] = _lattice
-                logger.debug("extXYZ Lattice parsed:\n%s", _lattice)
-                _origin = _parse_extxyz_origin(_comment)
-                if _origin is not None:
-                    graph.graph["lattice_origin"] = _origin
-        except OSError:
-            pass
-    elif p.endswith((".mol", ".sdf", ".mol2")):
-        data = fmt.parse(p, frame=frame)
-        graph = graph_from_moldata(
-            data,
-            charge=charge,
-            multiplicity=multiplicity,
-            kekule=kekule,
-            rebuild=rebuild,
-            quick=quick,
-        )
-    elif p.endswith(".pdb"):
-        data = fmt.parse_pdb(p)
-        # PDB with periodic cell → bond orders will always be suppressed
-        _pdb_quick = quick or data.pbc_cell is not None
-        graph = graph_from_moldata(
-            data,
-            charge=charge,
-            multiplicity=multiplicity,
-            kekule=kekule,
-            rebuild=rebuild,
-            quick=_pdb_quick,
-        )
-        if data.pbc_cell is not None:
-            # Position cell so it's centred on the molecular centroid.
-            # PDB atoms are in Cartesian coords and needn't be near the origin,
-            # so without this adjustment the cell box appears disconnected.
-            centroid = np.array([pos for _, pos in data.atoms], dtype=float).mean(axis=0)
-            cell_origin = centroid - 0.5 * data.pbc_cell.sum(axis=0)
-            graph.graph["lattice"] = data.pbc_cell
-            graph.graph["lattice_origin"] = cell_origin
-            crystal = CellData(lattice=data.pbc_cell, cell_origin=cell_origin)
-    elif p.endswith(".cjson"):
-        data = fmt.parse_cjson(p, frame=frame)
-        # A CJSON unit cell means bond orders will be suppressed at render time.
-        graph = graph_from_moldata(
-            data,
-            charge=charge,
-            multiplicity=multiplicity,
-            kekule=kekule,
-            rebuild=rebuild,
-            quick=quick or data.pbc_cell is not None,
-        )
-        if data.pbc_cell is not None:
-            # CJSON coordinates are referenced to a cell origin at (0, 0, 0).
-            graph.graph["lattice"] = data.pbc_cell
-            graph.graph["lattice_origin"] = np.zeros(3)
-            crystal = CellData(lattice=data.pbc_cell)
-        if data.camera is not None:
-            # Consumed by api.load(), which rotates the molecule into the
-            # saved view and marks it oriented.
-            graph.graph["camera_rotation"] = data.camera.rotation
-            if data.camera.perspective:
-                logger.info("CJSON camera is perspective; xyzrender renders orthographically")
-    elif p.endswith(".smi"):
-        smi = Path(p).read_text(encoding="utf-8").splitlines()[0].strip()
-        data = fmt.parse_smiles(smi, kekule=kekule)
-        graph = graph_from_moldata(
-            data,
-            charge=charge,
-            multiplicity=multiplicity,
-            kekule=kekule,
-            rebuild=rebuild,
-            quick=quick,
-        )
-    elif p.endswith(".cif"):
-        data = fmt.parse_cif(p)
-        # CIF is always periodic — bond orders are always suppressed at render time
-        graph = build_graph(data.atoms, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=True)
-        assert data.pbc_cell is not None
-        graph.graph["lattice"] = data.pbc_cell
-        graph.graph["lattice_origin"] = np.zeros(3)
-        crystal = CellData(lattice=data.pbc_cell)
-    elif p.endswith((".res", ".ins")):
-        data = fmt.parse_shelxl(p)
-        # SHELXL is periodic — bond orders are always suppressed at render time
-        graph = build_graph(data.atoms, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=True)
-        assert data.pbc_cell is not None
-        graph.graph["lattice"] = data.pbc_cell
-        graph.graph["lattice_origin"] = np.zeros(3)
-        crystal = CellData(lattice=data.pbc_cell)
-    elif _is_vasp_file(p):
-        from xyzrender.inputs import parse_poscar
-
-        atoms, lattice = parse_poscar(p)
-        graph = build_graph(atoms, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=True)
-        graph.graph["lattice"] = lattice
-        graph.graph["lattice_origin"] = np.zeros(3)
-        crystal = CellData(lattice=lattice)
-    elif p.endswith(tuple(_INPUT_EXTS)):
-        graph, crystal = _load_qm_input(
-            p, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=quick, bohr=bohr
-        )
-    else:
-        # Unknown extension: try cclib (output parser), then generic sniffer as fallback
-        try:
-            atoms, file_charge, file_mult = _parse_qm_output(p)
-        except (ValueError, AttributeError, ImportError):
-            from xyzrender.inputs import parse_qm_input
-
-            atoms, file_charge, file_mult = parse_qm_input(p)
-        c = charge if charge != 0 else file_charge
-        m = multiplicity if multiplicity is not None else file_mult
-        graph = build_graph(atoms, charge=c, multiplicity=m, kekule=kekule, quick=quick)
-
+    source, _cube = read_source(path, frame, charge, multiplicity, kekule, rebuild, quick, bohr)
+    graph = build_source(source)
     logger.info("Built graph: %d atoms, %d bonds", graph.number_of_nodes(), graph.number_of_edges())
-    return graph, crystal
+    # extXYZ historically exposes its cell through graph metadata only.
+    return graph, None if str(path).endswith(".xyz") else source.cell_data
 
 
 def load_cube(
@@ -362,11 +335,9 @@ def load_cube(
     cube : CubeData
         Parsed cube file data (grid + atoms + metadata).
     """
-    from xyzrender.cube import parse_cube
-
     logger.info("Loading %s", path)
-    cube = parse_cube(path)
-    graph = build_graph(cube.atoms, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=quick)
+    source, cube = _read_cube_source(path, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=quick)
+    graph = build_source(source)
     logger.info(
         "Cube graph: %d atoms, %d bonds, MO %s", graph.number_of_nodes(), graph.number_of_edges(), cube.mo_index
     )
@@ -401,13 +372,32 @@ def graph_from_moldata(
     networkx.Graph
         Molecular graph.
     """
-    import networkx as nx
-
     from xyzrender.parsers import MolData
 
     assert isinstance(data, MolData)
+    return build_source(
+        SourceInput(
+            data,
+            charge=charge if charge != 0 else data.charge,
+            multiplicity=multiplicity,
+            kekule=kekule,
+            rebuild=rebuild,
+            quick=quick,
+        )
+    )
 
-    if not rebuild and data.bonds is not None:
+
+def build_source(source: SourceInput) -> nx.Graph:
+    """Bind chemistry once, preserving file bonds unless rebuilding is requested.
+
+    The source already owns resolved charge, spin, and quick-mode defaults.
+    Graph metadata receives its own cell and camera arrays so subsequent model
+    preparation cannot move the retained parsed source.
+    """
+    import networkx as nx
+
+    data = source.data
+    if not source.rebuild and data.bonds is not None:
         graph: nx.Graph = nx.Graph()
         for i, (sym, pos) in enumerate(data.atoms):
             graph.add_node(i, symbol=sym, position=pos)
@@ -417,8 +407,6 @@ def graph_from_moldata(
             graph.add_edge(i, j, bond_order=order)
         # NCI site rules read per-atom formal_charge and valence; valence is the
         # non-metal bond-order sum, matching what xyzgraph's builder stamps.
-        from xyzgraph import DATA
-
         for i in graph.nodes:
             graph.nodes[i]["valence"] = sum(
                 e["bond_order"] for j, e in graph[i].items() if graph.nodes[j]["symbol"] not in DATA.metals
@@ -436,28 +424,30 @@ def graph_from_moldata(
                 graph.number_of_nodes(),
                 graph.number_of_edges(),
             )
-        _eff_charge = charge if charge != 0 else (data.charge or 0)
-        graph.graph["total_charge"] = _eff_charge
-        if multiplicity is not None:
-            graph.graph["multiplicity"] = multiplicity
-        _stamp_file_colors(graph, data)
-        return graph
-
-    # Fall back to xyzgraph distance-based detection
-    c = charge if charge != 0 else data.charge
-    graph = build_graph(
-        data.atoms,
-        charge=c,
-        multiplicity=multiplicity,
-        kekule=kekule,
-        quick=quick,
-    )
-    logger.info(
-        "Graph rebuilt via xyzgraph: %d atoms, %d bonds",
-        graph.number_of_nodes(),
-        graph.number_of_edges(),
-    )
+        graph.graph["total_charge"] = source.charge
+        if source.multiplicity is not None:
+            graph.graph["multiplicity"] = source.multiplicity
+    else:
+        graph = build_graph(
+            data.atoms,
+            charge=source.charge,
+            multiplicity=source.multiplicity,
+            kekule=source.kekule,
+            quick=source.quick,
+        )
+        logger.info(
+            "Graph rebuilt via xyzgraph: %d atoms, %d bonds",
+            graph.number_of_nodes(),
+            graph.number_of_edges(),
+        )
     _stamp_file_colors(graph, data)
+    if source.cell_data is not None:
+        graph.graph["lattice"] = source.cell_data.lattice.copy()
+        graph.graph["lattice_origin"] = source.cell_data.cell_origin.copy()
+    if data.camera is not None:
+        graph.graph["camera_rotation"] = data.camera.rotation.copy()
+        if data.camera.perspective:
+            logger.info("CJSON camera is perspective; xyzrender renders orthographically")
     return graph
 
 
@@ -600,6 +590,152 @@ def detect_nci(graph: nx.Graph, nci_types: bool | str | list[str] = True) -> nx.
 # ---------------------------------------------------------------------------
 
 
+def _iter_xyz_sources(
+    lines: Iterable[str],
+    *,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+) -> Iterator[SourceInput]:
+    """Read XYZ atoms and their own comment in one pass, without chemistry.
+
+    Admission and atom-line errors match xyzgraph's public XYZ readers.
+    Keeping this iterator lazy preserves first-frame loading when later
+    frames are malformed; blank header lines and varying counts are valid.
+    """
+    from xyzrender.parsers import MolData
+
+    stream = iter(lines)
+    frame_index = 0
+    line_number = 0
+    for header in stream:
+        line_number += 1
+        if not header.strip():
+            continue
+        try:
+            count = int(header.strip())
+        except ValueError:
+            raise ValueError(f"Frame {frame_index}: expected atom count at line {line_number}") from None
+        if count < 0:
+            raise ValueError(f"Frame {frame_index}: atom count must be non-negative")
+        comment = next(stream, None)
+        if comment is None:
+            raise ValueError(f"Frame {frame_index}: missing comment line")
+        line_number += 1
+        atom_lines = list(islice(stream, count))
+        if len(atom_lines) < count:
+            raise ValueError(f"Frame {frame_index} truncated: expected {count} atoms, found {len(atom_lines)}")
+        line_number += count
+        atoms: _Atoms = []
+        for atom_index, line in enumerate(atom_lines):
+            parts = line.split()
+            if len(parts) < 4:
+                raise ValueError(f"Frame {frame_index}, atom {atom_index}: expected at least 4 columns")
+            atom = _parse_atom_fields(parts)
+            if atom is None:
+                raise ValueError(f"Frame {frame_index}, atom {atom_index}: invalid coordinates")
+            element = parts[0]
+            if element.isdigit():
+                if int(element) not in DATA.n2s:
+                    raise ValueError(f"Frame {frame_index}, atom {atom_index}: unknown atomic number {int(element)}")
+            elif element not in DATA.s2n:
+                raise ValueError(f"Frame {frame_index}, atom {atom_index}: unknown element symbol '{element}'")
+            atoms.append(atom)
+
+        file_charge, file_mult = _parse_extxyz_charge_mult(comment)
+        lattice = _parse_extxyz_lattice(comment)
+        cell_data = None
+        if lattice is not None:
+            origin = _parse_extxyz_origin(comment)
+            cell_data = CellData(lattice, np.zeros(3) if origin is None else origin)
+        yield SourceInput(
+            MolData(atoms, bonds=None, charge=file_charge or 0, pbc_cell=lattice),
+            charge=charge if charge != 0 else (file_charge or 0),
+            multiplicity=multiplicity if multiplicity is not None else file_mult,
+            kekule=kekule,
+            rebuild=rebuild,
+            quick=quick,
+            cell_data=cell_data,
+        )
+        frame_index += 1
+    if frame_index == 0:
+        raise ValueError("Empty XYZ file")
+
+
+def _read_frame_sources(
+    path_or_rdkit,
+    *,
+    var_atoms: bool = False,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+) -> list[SourceInput]:
+    """Load complete ordered frame inputs; selection never reloads a source."""
+    if _looks_like_rdkit_mol(path_or_rdkit):
+        from xyzrender.parsers import parse_molobject
+
+        get_conformers = getattr(path_or_rdkit, "GetConformers", None)
+        if not callable(get_conformers):
+            raise AttributeError("Molecule doesn't have conformers attribute")
+        conformers = list(get_conformers())
+        sources = []
+        if conformers:
+            data = parse_molobject(path_or_rdkit, conf_id=conformers[0].GetId(), kekule=kekule)
+            for index, conformer in enumerate(conformers):
+                frame_data = data
+                if index:
+                    atoms = [
+                        (symbol, (float(x), float(y), float(z)))
+                        for (symbol, _), (x, y, z) in zip(data.atoms, conformer.GetPositions(), strict=True)
+                    ]
+                    frame_data = replace(data, atoms=atoms)
+                sources.append(
+                    SourceInput(
+                        frame_data,
+                        charge=charge if charge != 0 else data.charge,
+                        multiplicity=multiplicity,
+                        kekule=kekule,
+                        rebuild=rebuild,
+                        quick=quick,
+                    )
+                )
+    else:
+        p = str(path_or_rdkit)
+        logger.info("Loading trajectory from %s", p)
+        if p.endswith(".xyz"):
+            with open(p) as f:
+                sources = list(
+                    _iter_xyz_sources(
+                        f, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
+                    )
+                )
+        else:
+            sources = _read_qm_sources(
+                p, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
+            )
+    logger.info("Loaded %d frames", len(sources))
+
+    counts = [len(source.data.atoms) for source in sources]
+    if counts and len(set(counts)) > 1:
+        if not var_atoms:
+            first_n = counts[0]
+            bad_idx, bad_n = next((i, n) for i, n in enumerate(counts) if n != first_n)
+            raise ValueError(
+                f"Trajectory has non-uniform atom counts: first frame has {first_n} atoms, "
+                f"frame {bad_idx} has {bad_n}. If this is intentional, use --var-atoms"
+            )
+        logger.info(
+            "Trajectory has non-uniform atom counts (min=%d, max=%d atoms); var_atoms=True",
+            min(counts),
+            max(counts),
+        )
+    return sources
+
+
 def load_trajectory_frames(path: str | Path, *, var_atoms: bool = False) -> list[dict]:
     """Load all frames from a multi-frame XYZ or QM output (cclib).
 
@@ -619,36 +755,13 @@ def load_trajectory_frames(path: str | Path, *, var_atoms: bool = False) -> list
     list of dict
         One entry per frame.
     """
-    p = str(path)
-    logger.info("Loading trajectory from %s", p)
-    if p.endswith(".xyz"):
-        frames = [
-            {
-                "symbols": [symbol for symbol, _ in atoms],
-                "positions": [list(position) for _, position in atoms],
-            }
-            for atoms in read_xyz_frames(p)
-        ]
-    else:
-        frames = _load_qm_frames(p)
-    logger.info("Loaded %d frames", len(frames))
-
-    counts = [len(f["symbols"]) for f in frames]
-    if counts and len(set(counts)) > 1:
-        if not var_atoms:
-            first_n = counts[0]
-            bad_idx, bad_n = next((i, n) for i, n in enumerate(counts) if n != first_n)
-            msg = (
-                f"Trajectory has non-uniform atom counts: first frame has {first_n} atoms, "
-                f"frame {bad_idx} has {bad_n}. If this is intentional, use --var-atoms"
-            )
-            raise ValueError(msg)
-        logger.info(
-            "Trajectory has non-uniform atom counts (min=%d, max=%d atoms); var_atoms=True",
-            min(counts),
-            max(counts),
-        )
-    return frames
+    return [
+        {
+            "symbols": [symbol for symbol, _ in source.data.atoms],
+            "positions": [list(position) for _, position in source.data.atoms],
+        }
+        for source in _read_frame_sources(path, var_atoms=var_atoms)
+    ]
 
 
 def load_stdin(charge: int = 0, multiplicity: int | None = None, kekule: bool = False) -> nx.Graph:
@@ -682,52 +795,55 @@ def load_stdin(charge: int = 0, multiplicity: int | None = None, kekule: bool = 
 
 def _parse_auto(text: str) -> list[tuple[str, tuple[float, float, float]]]:
     """Auto-detect format: standard XYZ or line-by-line (symbol/Z x y z)."""
-    lines = text.strip().splitlines()
-    if not lines:
+    lines = text.splitlines()
+    header = next((line for line in lines if line.strip()), None)
+    if header is None:
         return []
-    # Standard XYZ: first line is atom count
     try:
-        n = int(lines[0].strip())
-        if n > 0 and len(lines) >= n + 2:
-            return _parse_xyz(text)
+        int(header.strip())
     except ValueError:
-        pass
-    # Line-by-line: "symbol x y z" or "Z x y z" (e.g. v pipe output)
-    return _parse_lines(lines)
+        return _parse_lines(lines)
+    return next(_iter_xyz_sources(lines)).data.atoms
 
 
-def _parse_xyz(text: str) -> list[tuple[str, tuple[float, float, float]]]:
-    lines = text.strip().splitlines()
-    n = int(lines[0])
-    atoms = []
-    for line in lines[2 : 2 + n]:
-        s, x, y, z = line.split()[:4]
-        atoms.append((s, (float(x), float(y), float(z))))
-    return atoms
+def _parse_atom_fields(parts: list[str]) -> tuple[str, tuple[float, float, float]] | None:
+    """Read the shared symbol/atomic-number and three coordinate fields."""
+    if len(parts) < 4:
+        return None
+    try:
+        position = (float(parts[1]), float(parts[2]), float(parts[3]))
+    except ValueError:
+        return None
+    symbol = parts[0]
+    if symbol not in DATA.s2n:
+        try:
+            symbol = DATA.n2s[int(symbol)]
+        except (ValueError, KeyError):
+            pass
+    return symbol, position
 
 
 def _parse_lines(lines: list[str]) -> list[tuple[str, tuple[float, float, float]]]:
     """Parse line-by-line atom format: 'symbol x y z' or 'Z x y z'."""
-    atoms = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        try:
-            x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
-        except (ValueError, IndexError):
-            continue
-        # First field: element symbol or atomic number
-        try:
-            sym = DATA.n2s[int(parts[0])]
-        except (ValueError, KeyError):
-            sym = parts[0]
-        atoms.append((sym, (x, y, z)))
-    return atoms
+    return [atom for line in lines if (atom := _parse_atom_fields(line.split())) is not None]
 
 
-def _parse_qm_output(path: str) -> tuple[_Atoms, int, int | None]:
-    """Extract coordinates from any QM output file via cclib."""
+def _read_qm_sources(
+    path: str,
+    *,
+    frame: int | None = None,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+) -> list[SourceInput]:
+    """Parse cclib once, selecting coordinates before constructing frame input.
+
+    cclib supplies Angstrom coordinates and global charge/spin; it does not
+    expose a periodic cell. ``frame=None`` retains every geometry, while
+    ordinary loading requests only the last one with ``frame=-1``.
+    """
     try:
         import cclib
     except ImportError:
@@ -745,15 +861,49 @@ def _parse_qm_output(path: str) -> tuple[_Atoms, int, int | None]:
         logger.debug("cclib raised during parse; attempting to use partial data: %s", e)
         data = parser
 
-    if not hasattr(data, "atomcoords") or not hasattr(data, "atomnos") or len(data.atomcoords) == 0:
+    coords = getattr(data, "atomcoords", None)
+    if frame is not None and (not hasattr(data, "atomnos") or coords is None or len(coords) == 0):
         msg = f"No coordinates found in {path}"
         raise ValueError(msg)
+    coords = [] if coords is None else coords
+    if frame is None:
+        logger.info(
+            "cclib %s parsed %d frame(s) from %s (parser=%s)",
+            getattr(cclib, "__version__", "unknown"),
+            len(coords),
+            path,
+            type(parser).__name__,
+        )
+        if len(coords) <= 1:
+            logger.warning(
+                "only %d frame(s) parsed from %s — file may not contain the expected "
+                "multistep data. Check cclib version or file format.",
+                len(coords),
+                path,
+            )
+    else:
+        coords = [coords[frame]]
 
-    atoms: _Atoms = []
-    for z, (x, y, zc) in zip(data.atomnos, data.atomcoords[-1], strict=True):
-        atoms.append((DATA.n2s[int(z)], (float(x), float(y), float(zc))))
+    from xyzrender.parsers import MolData
 
-    return atoms, getattr(data, "charge", 0), getattr(data, "mult", None)
+    symbols = [DATA.n2s[int(number)] for number in data.atomnos]
+    file_charge = getattr(data, "charge", 0)
+    file_mult = getattr(data, "mult", None)
+    return [
+        SourceInput(
+            MolData(
+                [(symbol, (float(x), float(y), float(z))) for symbol, (x, y, z) in zip(symbols, step, strict=True)],
+                bonds=None,
+                charge=file_charge or 0,
+            ),
+            charge=charge if charge != 0 else file_charge,
+            multiplicity=multiplicity if multiplicity is not None else file_mult,
+            kekule=kekule,
+            rebuild=rebuild,
+            quick=quick,
+        )
+        for step in coords
+    ]
 
 
 def _looks_like_rdkit_mol(obj) -> bool:
@@ -765,31 +915,6 @@ def _looks_like_rdkit_mol(obj) -> bool:
         and hasattr(obj, "GetAtoms")
         and hasattr(obj, "GetNumAtoms")
     )
-
-
-def _load_rdkit_frames(mol) -> list[dict]:
-    """Convert RDKit conformers to xyzrender ensemble frame dicts."""
-    symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
-    frames = []
-    logger.debug(
-        "RDKit MolObject: %d conformers, %d atoms per conformer",
-        mol.GetNumConformers(),
-        mol.GetNumAtoms(),
-    )
-    for conf in mol.GetConformers():
-        positions = []
-        for i in range(mol.GetNumAtoms()):
-            p = conf.GetAtomPosition(i)
-            positions.append([float(p.x), float(p.y), float(p.z)])
-
-        frames.append(  # Frames contains all atom symbols and their positions in a dictionary -> Conformer-wise entry
-            {
-                "symbols": symbols,
-                "positions": positions,
-            }
-        )
-
-    return frames
 
 
 def _parse_extxyz_lattice(comment: str) -> np.ndarray | None:
@@ -882,46 +1007,3 @@ def _parse_extxyz_charge_mult(comment: str) -> tuple[int | None, int | None]:
             mult = int(m.group(1))
             break
     return charge, mult
-
-
-def _load_qm_frames(path: str) -> list[dict]:
-    """Extract all optimization steps from QM output via cclib."""
-    try:
-        import cclib
-    except ImportError:
-        msg = "QM output parsing requires cclib"
-        raise ImportError(msg) from None
-
-    logging.getLogger("cclib").setLevel(logging.CRITICAL)
-    parser = cclib.io.ccopen(path, loglevel=logging.CRITICAL)
-    if parser is None:
-        msg = f"cclib could not identify the file type of {path}"
-        raise ValueError(msg)
-    parser_class = type(parser).__name__
-    try:
-        data = parser.parse()
-    except Exception as e:
-        logger.debug("cclib raised during parse; attempting to use partial data: %s", e)
-        data = parser
-    symbols = [DATA.n2s[int(z)] for z in data.atomnos]
-    coords = np.array(data.atomcoords) if getattr(data, "atomcoords", None) is not None else np.empty((0, 0, 3))
-    n_frames = len(coords)
-    cclib_ver = getattr(cclib, "__version__", "unknown")
-
-    logger.info(
-        "cclib %s parsed %d frame(s) from %s (parser=%s)",
-        cclib_ver,
-        n_frames,
-        path,
-        parser_class,
-    )
-    if n_frames <= 1:
-        logger.warning(
-            "only %d frame(s) parsed from %s — file may not contain the expected "
-            "multistep data. Check cclib version or file format.",
-            n_frames,
-            path,
-        )
-
-    logger.debug("cclib trajectory: %d steps, %d atoms", n_frames, len(symbols))
-    return [{"symbols": symbols, "positions": step.tolist()} for step in coords]

@@ -267,8 +267,9 @@ def unwrap_molecules(graph: "nx.Graph", crystal_data: CellData) -> None:
     not a centre-of-mass wrap: a molecule whose atoms mostly lie outside the
     ``[0, 1)`` fractional range stays there.
 
-    New edges are added between atom pairs that were bonded across boundaries so
-    the renderer draws those bonds.
+    Existing bonds use their nearest periodic image, including file-declared
+    bonds that cross a boundary. New edges are added between atom pairs that
+    were bonded across boundaries so the renderer draws those bonds.
 
     Fully-connected periodic structures (frameworks, ionic or covalent networks)
     have no discrete molecules to reassemble: at least one bond loop returns to
@@ -283,6 +284,42 @@ def unwrap_molecules(graph: "nx.Graph", crystal_data: CellData) -> None:
     crystal_data:
         ``CellData`` providing the 3x3 lattice matrix.
     """
+    _unwrap_molecules(graph, crystal_data, _infer_bonds=True)
+
+
+def unwrap_source_atoms(
+    atoms: list[tuple[str, tuple[float, float, float]]],
+    cell_data: CellData,
+    *,
+    bonds: list[tuple[int, int, float]] | None = None,
+) -> list[tuple[str, tuple[float, float, float]]]:
+    """Return contiguous source coordinates without assigning any chemistry.
+
+    Declared bonds define the complete connectivity when supplied, including
+    an empty bond list. Otherwise distance neighbours provide only the geometry
+    needed to reassemble molecules. Input atoms, bonds and cell are not mutated.
+    """
+    import networkx as nx
+
+    graph = nx.Graph()
+    for i, (symbol, position) in enumerate(atoms):
+        graph.add_node(i, symbol=symbol, position=tuple(position))
+
+    if bonds is None and atoms:
+        positions = np.array([position for _, position in atoms], dtype=float)
+        elem_thresh, eidx, max_cutoff = _build_elem_thresh([symbol for symbol, _ in atoms])
+        graph.add_edges_from(
+            (i, j) for i, j in _find_bonded_pairs(positions, positions, eidx, eidx, elem_thresh, max_cutoff) if i < j
+        )
+    elif bonds is not None:
+        graph.add_edges_from((i, j) for i, j, _ in bonds)
+
+    _unwrap_molecules(graph, cell_data, _infer_bonds=bonds is None)
+    return [(graph.nodes[i]["symbol"], graph.nodes[i]["position"]) for i in range(len(atoms))]
+
+
+def _unwrap_molecules(graph: "nx.Graph", crystal_data: CellData, *, _infer_bonds: bool) -> None:
+    """Reassemble geometry using declared edges and optional periodic neighbours."""
     from collections import deque
 
     lattice = np.asarray(crystal_data.lattice, dtype=float)
@@ -297,30 +334,38 @@ def unwrap_molecules(graph: "nx.Graph", crystal_data: CellData) -> None:
     cell_syms = [graph.nodes[n]["symbol"] for n in cell_ids]
     cell_pos = np.array([graph.nodes[n]["position"] for n in cell_ids])
 
-    elem_thresh, eidx, max_cutoff = _build_elem_thresh(cell_syms)
+    image_shifts = np.array(list(_product((-1, 0, 1), repeat=3)))
 
     # Build adjacency: idx → list of (neighbour_idx, lattice_shift_vector, is_cross).
     # ``is_cross`` is precomputed so the BFS never needs np.any(shift != 0).
     n_atoms = len(cell_ids)
     adj: list[list[tuple[int, np.ndarray, bool]]] = [[] for _ in range(n_atoms)]
 
-    # Intra-cell edges (zero shift)
-    _zero = np.zeros(3)
+    # File bonds may themselves span a boundary. Choose their nearest image
+    # instead of treating every declared edge as an unshifted intra-cell bond.
     for u_id, v_id in graph.edges():
         u_idx = id_to_idx[u_id]
         v_idx = id_to_idx[v_id]
-        adj[u_idx].append((v_idx, _zero, False))
-        adj[v_idx].append((u_idx, _zero, False))
+        delta = cell_pos[v_idx] - cell_pos[u_idx]
+        nearest_shift = -np.rint(delta @ inv_lattice)
+        offsets = (nearest_shift + image_shifts) @ lattice
+        offset = offsets[np.argmin(np.linalg.norm(delta + offsets, axis=1))]
+        is_cross = bool(np.any(offset != 0))
+        adj[u_idx].append((v_idx, offset, is_cross))
+        adj[v_idx].append((u_idx, -offset, is_cross))
 
-    # Cross-boundary bonds via the 26 neighbouring images
-    shifts = [(dx, dy, dz) for dx, dy, dz in _product((-1, 0, 1), repeat=3) if (dx, dy, dz) != (0, 0, 0)]
-    for dx, dy, dz in shifts:
-        offset = dx * a + dy * b + dz * c
-        img_pos = cell_pos + offset
-        pairs = _find_bonded_pairs(img_pos, cell_pos, eidx, eidx, elem_thresh, max_cutoff)
-        for src_idx, tgt_idx in pairs:
-            adj[tgt_idx].append((src_idx, offset, True))
-            adj[src_idx].append((tgt_idx, -offset, True))
+    # Infer cross-boundary neighbours only when connectivity is not authoritative.
+    if _infer_bonds:
+        elem_thresh, eidx, max_cutoff = _build_elem_thresh(cell_syms)
+        for dx, dy, dz in image_shifts:
+            if dx == dy == dz == 0:
+                continue
+            offset = dx * a + dy * b + dz * c
+            img_pos = cell_pos + offset
+            pairs = _find_bonded_pairs(img_pos, cell_pos, eidx, eidx, elem_thresh, max_cutoff)
+            for src_idx, tgt_idx in pairs:
+                adj[tgt_idx].append((src_idx, offset, True))
+                adj[src_idx].append((tgt_idx, -offset, True))
 
     # BFS to find connected components and accumulate shifts.
     # A component is "periodic" (a framework, not a discrete molecule) if a bond

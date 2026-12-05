@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from xyzrender.cube import CubeData
     from xyzrender.types import DensParams, RenderConfig
+    from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +209,8 @@ def recompute_dens(
     cube: CubeData,
     surface_opacity: float,
     _cache: dict,
+    *,
+    _pose: RigidTransform | None = None,
 ) -> None:
     """Recompute density contours for the current graph orientation (GIF frames).
 
@@ -230,27 +233,28 @@ def recompute_dens(
         Opacity to apply to the density surface.
     _cache:
         Mutable dict for inter-frame caching.  Populated on first call.
+    _pose:
+        Resolved cube-to-frame pose with the cube atom centroid as its source
+        center. Rotation workers supply this known pose instead of fitting
+        atom coordinates. Omit only for direct calls with untracked geometry.
     """
-    from xyzrender.utils import kabsch_rotation
+    from xyzrender.utils import align_cube_to_atoms
 
     # Cache invariants on first call
     if "flat_indices" not in _cache:
         mask = cube.grid_data >= params.isovalue
         _cache["flat_indices"] = np.flatnonzero(mask)
         _cache["pos_flat_ang"] = compute_grid_positions(cube)
-    if "_orig_atoms" not in _cache:
-        orig = np.array([p for _, p in cube.atoms], dtype=float)
-        _cache["_orig_atoms"] = orig
-        _cache["_atom_centroid"] = orig.mean(axis=0)
+    if _pose is None:
+        rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, graph)
+    else:
+        rot = _pose.rotation
+        atom_centroid = _pose.source_center
+        target_centroid = _pose.target_center
     if "_bounding_radius" not in _cache:
         corners = cube_corners_ang(cube)
-        r_max = float(np.linalg.norm(corners - _cache["_atom_centroid"], axis=1).max())
+        r_max = float(np.linalg.norm(corners - atom_centroid, axis=1).max())
         _cache["_bounding_radius"] = r_max + r_max * 0.01 + 1e-9
-
-    orig = _cache["_orig_atoms"]
-    atom_centroid = _cache["_atom_centroid"]
-    curr = np.array([graph.nodes[i]["position"] for i in graph.nodes()], dtype=float)
-    target_centroid = curr.mean(axis=0)
 
     r = _cache["_bounding_radius"]
     fixed_bounds = (
@@ -259,8 +263,6 @@ def recompute_dens(
         float(target_centroid[1] - r),
         float(target_centroid[1] + r),
     )
-
-    rot = kabsch_rotation(orig, curr)
 
     from xyzrender.colors import resolve_color
 
