@@ -12,6 +12,7 @@ output then uses the selected model, including any later viewer edits.
 |-------|-------------------|
 | `api.load` and `readers` | Raw input → canonical Angstrom geometry, resolved state/cell intent and an actual chemical reference. Readers parse, construct chemistry and bind source geometry to models. Declared analysis graphs retain their chemistry. |
 | `api.measure` and `measure._measure_graph` | Admitted graph + canonical modes → numeric result dict; the formatter only adds symbols, 1-based display labels and table text. |
+| `config.build_config` and `build_render_config` | Preset/mapping/typed base + explicit overrides → owned working config. Normalize incoming layers once; preserve omitted typed values and share read-only assets. |
 | `api._prepare_source_style` | Actual primary model + raw requests → owned config, contextual defaults and bound primary-source indices. |
 | `api._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
 | `api._finish_scene` | Admitted model/config → one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
@@ -35,6 +36,14 @@ adapter still owns native ORCA mode selection, fallback and XYZ conversion;
 QM loading can therefore parse both metadata and the provider's mode source.
 This is one admission owner, not a promise of one physical file parse. Canonical
 manual XYZ input reuses its admitted frames without provider generation.
+
+Config precedence is resolved before source selectors bind. The CLI transports
+raw preset definitions and omitted options; it does not fill in API defaults.
+Fresh definitions receive mode fallbacks below their explicit fields. Typed
+configs retain their values unless the caller overrides them. Source constraints,
+such as suppressing bond orders for periodic/ensemble rendering, apply to both
+parent and region styles after binding. Projection does not reinterpret these
+decisions.
 
 The retained values describe different data, rather than successive validity flags:
 
@@ -92,6 +101,9 @@ rotation remain unsupported; retained frame cells do not enable those features.
 ## Index domains
 
 These are separate compatibility contracts; one index convention cannot replace them all.
+Filtering preserves existing public labels, or integer input node IDs when no
+labels were supplied, independently of insertion order. Physical frame rows
+remain a separate correspondence and are not used to relabel user requests.
 
 | Request/data | Domain |
 |--------------|--------|
@@ -99,6 +111,7 @@ These are separate compatibility contracts; one index convention cannot replace 
 | Named primary source requests / raw labels and property maps | User labels are 1-based; binding produces current node IDs. Scalar original-label maps keep the last duplicate; API style excludes dummy nodes, raw annotation readers can address them. |
 | Set-valued selectors | Numeric strings honor original labels when present and retain every matching node. Categories use the supplied graph's topology. |
 | Indexed preset / prebuilt `RenderConfig` fields | Concrete internal 0-based IDs; do not reinterpret them as raw source requests. |
+| Generated crystal appearance origins | Private direct key to the primary input node, written during replication/ghost generation and consumed by appearance binding. Immediate ghost `source` links remain separate for face geometry. Re-admitting a graph as a primary clears old display origins on its owned copy. |
 | Global numeric bond/unbond rules | 1-based current drawing-node IDs, applied after scientific analysis and composition. |
 | `radius_scale` | Resolves late on the composed graph, but numeric selectors still honor preserved original labels and can match multiple copies. |
 | Explicit hull lists / diffuse anchors | Hull lists become current drawing IDs; anchors select final node-enumeration positions. Face/pore analysis retains the unit graph before tiling. |

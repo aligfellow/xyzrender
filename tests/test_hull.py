@@ -1054,12 +1054,24 @@ def test_hide_metals_keeps_metals_hull():
         captured["symbols"] = [data.get("symbol") for _, data in scene.graph.nodes(data=True)]
         captured["hull"] = scene.config.hull_atom_indices
         captured["show"] = scene.config.show_convex_hull
+        captured["annotations"] = [(annotation.index, annotation.text) for annotation in scene.config.annotations]
+        captured["vector"] = scene.config.vectors[0]
         return "<svg/>"
 
     with patch("xyzrender.renderer._paint_svg", side_effect=_spy):
-        xr.render(mol, hull="metals", hide_metals=True, orient=False)
+        xr.render(
+            mol,
+            hull="metals",
+            hide_metals=True,
+            labels=[["1", "removed"], ["2", "ligand"]],
+            vector=[{"origin": 2, "vector": [0, 0.4, 0]}],
+            orient=False,
+        )
 
     assert captured["show"] is True
     assert captured["hull"] == [[0, 1, 2, 3, 4, 5]]
     assert "Co" not in captured["symbols"]
     assert captured["symbols"].count("Cl") == 6
+    assert captured["annotations"] == [(0, "ligand")]
+    assert captured["vector"].host_atom == 0
+    np.testing.assert_array_equal(captured["vector"].origin, [-2.4, 0.0, 0.0])

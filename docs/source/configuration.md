@@ -215,6 +215,7 @@ If you find yourself repeating the same `--config + flag` combination across man
    cfg = build_config("./my_style.json")                              # your file
    cfg = build_config("paton", atom_scale=1.6)                         # built-in + tweak
    cfg = build_config("./my_style.json", bond_color="steelblue")      # file + tweak
+   variant = build_config(cfg, bond_width=12)                         # owned variant
 
    render(mol1, config=cfg)
    render(mol2, config=cfg, hy=True)
@@ -223,13 +224,46 @@ If you find yourself repeating the same `--config + flag` combination across man
 
    `build_config()` is only useful when you want to *reuse* a styling. For a single render, `render(mol, config="./my_style.json")` is exactly equivalent.
 
+   An existing `RenderConfig` is also a valid base for `build_config()`. Explicit
+   keyword arguments replace matching values; omitted arguments preserve them.
+   This includes booleans: `hide_bonds=False` disables a base setting of `True`.
+   The returned config owns the mutable state that rendering changes, while
+   read-only surface results remain shared. The supplied base is unchanged.
+
    Resolution order is always:
 
    ```
    default.json  <  preset / your JSON  <  build_config() kwargs  <  render(...) kwargs
    ```
 
-6. **Tweak fields not exposed as kwargs.** `build_config()`'s kwargs cover the common style knobs only. For everything else (e.g. `vdw_interlocking`, `mo_outline_width`, `surface_style`, `skeletal_label_color`, the `overlay` block) set the value in your JSON file, or mutate the `RenderConfig` directly:
+   The same rule applies to `render_gif()`. Boolean style arguments use `None`
+   for omission: for example, `render(mol, config=cfg, hide_bonds=False)` shows
+   bonds even if `cfg.hide_bonds` is true. Ordinary default calls keep their
+   existing appearance; previously ignored overrides on typed configs now apply.
+
+   Mode defaults are fallbacks for fresh definitions: normal modes and ensembles
+   show hydrogens unless the definition or explicit hydrogen flags say otherwise;
+   MO surfaces default to opacity `0.6` unless the definition or `opacity=` sets
+   it. A typed config keeps its hydrogen visibility and surface opacity on
+   omission. `no_hy=True` wins over `hy`; manually marked TS/NCI hydrogens retain
+   their existing visibility exception. An omitted `orient` preserves the base's
+   choice, and a known source/viewer pose suppresses automatic orientation.
+
+   Regions keep their specificity. Inline region dictionaries patch the effective
+   parent through the same normalization rules; unknown fields raise an error.
+   Named presets and typed region configs describe a complete local atom/bond
+   style, including zero values. Canvas, fog and surface settings remain global.
+   Periodic and ensemble modes disable bond orders in all regions as well as the
+   parent. An explicit `OverlayConfig` replaces the whole overlay block; use
+   `dataclasses.replace(cfg.overlay, ...)` for a partial edit.
+
+   Crystal replicas and periodic ghost atoms inherit source-selected atom
+   colormaps, opacity, regions, highlights, glow, VdW selection and explicit
+   hydrogen visibility. Ghost opacity remains capped by `ghost_opacity`.
+   Bond requests, bond-property pairs, annotations and late radius selectors
+   retain their separate index rules; they are not expanded by this inheritance.
+
+6. **Tweak fields not exposed as kwargs.** `build_config()`'s kwargs cover the common style knobs only. For everything else (e.g. `vdw_interlocking`, `skeletal_label_color`, the `overlay` block) set the value in your JSON file, or edit the `RenderConfig` directly:
 
    ```python
    cfg = build_config("./my_style.json")

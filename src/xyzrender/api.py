@@ -74,7 +74,7 @@ from xyzrender.readers import (
 )
 from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, original_index_map
 from xyzrender.types import (
-    ATOM_APPEARANCE,
+    _STYLE_SOURCE,
     EnsembleFrames,
     GIFResult,
     Molecule,
@@ -1037,7 +1037,7 @@ def render(
     molecule: str | os.PathLike | Molecule,
     *,
     config: str | Mapping[str, Any] | RenderConfig = "default",
-    # --- Style (preset name, file or definition; pre-built configs retain values) ---
+    # --- Style (explicit values override every config form) ---
     canvas_size: int | None = None,
     atom_scale: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
@@ -1055,7 +1055,7 @@ def render(
     nci_dash: tuple[float, float] | str | None = None,
     nci_width: float | None = None,
     background: str | None = None,
-    transparent: bool = False,
+    transparent: bool | None = None,
     gradient: bool | Literal["smooth", "bands"] | None = None,
     gradient_bands: int | None = None,
     hue_shift_factor: float | None = None,
@@ -1071,10 +1071,10 @@ def render(
     bond_gradient_strength: float | None = None,
     vdw_gradient_strength: float | None = None,
     # --- Display ---
-    hide_bonds: bool = False,
+    hide_bonds: bool | None = None,
     unbond: list[str] | None = None,
     bond: list[str] | None = None,
-    haptic: bool = False,
+    haptic: bool | None = None,
     hy: bool | list[int] | None = None,
     no_hy: bool = False,
     bo: bool | None = None,
@@ -1099,13 +1099,13 @@ def render(
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
     vdw: bool | str | list[int] | None = None,
-    idx: bool | str = False,
+    idx: bool | str | None = None,
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
     cmap_range: tuple[float, float] | None = None,
     cmap_palette: str | None = None,
-    cmap_symm: bool = False,
-    cbar: bool = False,
+    cmap_symm: bool | None = None,
+    cbar: bool | None = None,
     # Per-atom fill opacity.  Either a ``{1-indexed atom: value}`` dict or a
     # selector list ``[(sel, value), ...]`` with the same grammar as
     # ``radius_scale`` (strings like "1-5,8", "M", "het"; or bare 1-indexed
@@ -1134,7 +1134,7 @@ def render(
     mo_upsample: int | None = None,
     mo_outline_width: float | None = None,
     mo_outline_color: str | None = None,
-    flat_mo: bool = False,
+    flat_mo: bool | None = None,
     dens_color: str | None = None,
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
@@ -1163,7 +1163,7 @@ def render(
     bond_color_by_element: bool | None = None,
     bond_gradient: bool | None = None,
     # --- Depth of field ---
-    dof: bool = False,
+    dof: bool | None = None,
     dof_strength: float | None = None,
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
@@ -1190,12 +1190,15 @@ def render(
     config:
         Preset name, JSON path or mapping using the preset schema, or a
         pre-built :class:`~xyzrender.types.RenderConfig` from :func:`build_config`.
-        Preset definitions receive source-dependent defaults; pre-built
-        configs retain their values. Style kwargs apply to preset definitions.
+        Explicit style kwargs override matching fields for every config form;
+        omitted kwargs preserve the base. Rendering does not mutate it.
+        Fresh preset definitions receive source-dependent defaults below
+        their explicit values; typed configs retain their chosen defaults.
     orient:
         ``True`` / ``False`` to force / suppress PCA auto-orientation.
-        ``None`` (default) enables auto-orientation, unless the molecule was
-        manually oriented via :func:`orient`.
+        ``None`` (default) preserves the config's choice; fresh presets enable
+        auto-orientation unless they specify otherwise. A known source/viewer
+        pose suppresses automatic orientation.
     ref:
         Path to an orientation reference XYZ file.  If the file exists,
         the molecule is Kabsch-aligned to it and PCA auto-orientation is
@@ -1233,10 +1236,12 @@ def render(
         Manual TS / NCI bond overlays as 1-indexed atom pairs.
     vdw:
         VdW sphere display.  ``True`` = all atoms; a list of 1-indexed atom
-        indices = specific atoms; ``None`` = off (default).
+        indices = specific atoms; ``False`` disables it. ``None`` preserves
+        the base (off for the default preset).
     idx:
         Atom index labels.  ``True`` or ``"sn"`` (e.g. ``C1``); ``"s"``
-        (element only); ``"n"`` (number only).
+        (element only); ``"n"`` (number only). ``False`` disables labels;
+        ``None`` preserves the base.
     cmap:
         Atom property colour map: either a ``{1-indexed atom: value}`` dict,
         or a path to a two-column text file (index value, same format as
@@ -1316,13 +1321,13 @@ def render(
         :class:`RenderConfig`) and individually optional — unset fields inherit
         the primary config.
 
-        Precedence when multiple entry points are used at once: the flat
-        ``overlay_color`` / ``opacity`` kwargs on :func:`render` override
-        matching fields on *overlay_config*, which overrides the preset's
-        ``overlay`` block, which overrides the ``OverlayConfig`` defaults.
+        A supplied object replaces the preset's whole ``overlay`` block.
+        Use :func:`dataclasses.replace` to edit an existing block. The flat
+        ``overlay_color`` / ``opacity`` kwargs override matching fields.
     auto_align:
-        ``True`` (default) runs Kabsch/MCS to align the overlay onto the
-        primary.  ``False`` keeps each structure's raw coordinates; the
+        ``None`` preserves the base (alignment on by default). ``True`` runs
+        Kabsch/MCS to align the overlay onto the primary. ``False`` keeps
+        each structure's raw coordinates; the
         interactive viewer rotation via :func:`orient` still propagates.
     opacity:
         Transparency 0 to 1.  Applied to the overlay when ``overlay`` is
@@ -1563,7 +1568,7 @@ def render_gif(
     nci_dash: tuple[float, float] | str | None = None,
     nci_width: float | None = None,
     background: str | None = None,
-    transparent: bool = False,
+    transparent: bool | None = None,
     gradient: bool | Literal["smooth", "bands"] | None = None,
     gradient_bands: int | None = None,
     hue_shift_factor: float | None = None,
@@ -1578,10 +1583,10 @@ def render_gif(
     atom_gradient_strength: float | None = None,
     bond_gradient_strength: float | None = None,
     vdw_gradient_strength: float | None = None,
-    hide_bonds: bool = False,
+    hide_bonds: bool | None = None,
     unbond: list[str] | None = None,
     bond: list[str] | None = None,
-    haptic: bool = False,
+    haptic: bool | None = None,
     hy: bool | list[int] | None = None,
     no_hy: bool = False,
     bo: bool | None = None,
@@ -1601,7 +1606,7 @@ def render_gif(
     bond_color_by_element: bool | None = None,
     bond_gradient: bool | None = None,
     # --- Depth of field ---
-    dof: bool = False,
+    dof: bool | None = None,
     dof_strength: float | None = None,
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
@@ -1628,7 +1633,7 @@ def render_gif(
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
     vdw: bool | str | list[int] | None = None,
-    idx: bool | str = False,
+    idx: bool | str | None = None,
     atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
     labels: Sequence[str | Sequence[str]] | None = None,
     label_file: str | None = None,
@@ -1639,8 +1644,8 @@ def render_gif(
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
     cmap_range: tuple[float, float] | None = None,
     cmap_palette: str | None = None,
-    cmap_symm: bool = False,
-    cbar: bool = False,
+    cmap_symm: bool | None = None,
+    cbar: bool | None = None,
     # --- Fixed user vector arrows ---
     vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
     vector_scale: float | None = None,
@@ -1655,7 +1660,7 @@ def render_gif(
     mo_upsample: int | None = None,
     mo_outline_width: float | None = None,
     mo_outline_color: str | None = None,
-    flat_mo: bool = False,
+    flat_mo: bool | None = None,
     dens_color: str | None = None,
     surface_style: str | None = None,
     # --- Reference hull / pore features ---
@@ -1843,7 +1848,7 @@ def render_gif(
     if has_vibration:
         # Read preset syntax before admission; contextual defaults/selectors
         # still bind once below, against the actual generated reference.
-        config = config if isinstance(config, RenderConfig) else load_config(config)
+        config = config if isinstance(config, RenderConfig) else load_config(config, merge_defaults=False)
         configured_pairs = config.ts_bonds if isinstance(config, RenderConfig) else config.get("ts_bonds", ())
         analyse = _needs_ts_detection(gif_ts, ts_bonds, configured_pairs)
         mode = gif_vib if gif_vib is not None else 0
@@ -2409,7 +2414,8 @@ def _prepare_ensemble(
                 model = _molecule_from_source(source, camera=False, volume_compatible=True)
                 model._apply_pose(poses[idx])
                 if len(rows) != len(source.data.atoms):
-                    model = _filter_molecule_atoms(model, only=",".join(str(row + 1) for row in rows))
+                    by_row = {row: node for node, row in model._source().nodes}
+                    model, _ = _select_molecule_nodes(model, [by_row[row] for row in rows])
             conformer_graphs.append(model.graph)
     if nci_types is None or nci_types:
         conformer_graphs = _detect_ensemble_ncis(
@@ -2439,7 +2445,8 @@ def _prepare_ensemble(
 
     # Restore the requested visibility after full-source alignment/chemistry.
     if len(visible_rows) != len(reference._source().nodes):
-        reference = _filter_molecule_atoms(reference, only=",".join(str(row + 1) for row in visible_rows))
+        by_row = {row: node for node, row in reference._source().nodes}
+        reference, _ = _select_molecule_nodes(reference, [by_row[row] for row in visible_rows])
     return reference
 
 
@@ -2503,8 +2510,9 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
         logger.warning("hide_metals=True but no metal atoms found in the molecular graph")
         return mol
 
-    result = _filter_molecule_atoms(mol, exclude="M")
-    old_to_new = {data[ATOM_APPEARANCE].identity: node for node, data in result.graph.nodes(data=True)}
+    result, old_to_new = _select_molecule_nodes(
+        mol, [node for node in mol.graph if node not in metal_ids], retain_conformer_companions=True
+    )
     cfg.annotations = remap_annotations(cfg.annotations, old_to_new)
     cfg.vectors = remap_vector_hosts(cfg.vectors, old_to_new)
 
@@ -2545,8 +2553,14 @@ def _resolve_render_molecule(
     """Return owned working geometry with source selection already applied."""
     mol = _prepare_model(molecule, unwrap=unwrap) if isinstance(molecule, Molecule) else load(molecule, unwrap=unwrap)
     if only is not None or exclude is not None:
-        return _filter_molecule_atoms(mol, only=only, exclude=exclude)
-    return mol.copy()
+        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
+    else:
+        mol = mol.copy()
+    # Every admitted primary node is a source here. Composition assigns fresh
+    # display-copy origins later, including for rewrapped public-helper output.
+    for data in mol.graph.nodes.values():
+        data.pop(_STYLE_SOURCE, None)
+    return mol
 
 
 def _apply_normalized_atoms(
@@ -2638,9 +2652,11 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
         result.oriented = mol.oriented
         rows = [row for _, row in source.nodes]
         if len(rows) != len(normalized.data.atoms):
+            by_row = {row: node for node, row in result._source().nodes}
+            keep = [by_row[row] for row in rows]
             if any(d.get("symbol") == "*" for _, d in mol.graph.nodes(data=True)):
-                rows.extend(n for n, d in result.graph.nodes(data=True) if d.get("symbol") == "*")
-            result = _filter_molecule_atoms(result, only=",".join(str(row + 1) for row in rows))
+                keep.extend(n for n, d in result.graph.nodes(data=True) if d.get("symbol") == "*")
+            result, _ = _select_molecule_nodes(result, keep)
         result._trajectory_sources = normalized_sources if trajectory_sources else ()
         result._trajectory_reference_idx = mol._trajectory_reference_idx
         return result
@@ -2674,28 +2690,37 @@ def _filter_molecule_atoms(
     then relabeled to contiguous 0-based node IDs because the renderer indexes
     arrays by node ID in a few hot paths.
     """
-    from xyzrender.merge import select_graph
-
     graph = mol.graph
-    node_ids = list(graph.nodes())
-    original_row = {node: row for row, node in enumerate(node_ids)}
-
-    all_nodes = set(node_ids)
     only_indices = _resolve_filter_indices(only, graph) if only is not None else None
     exclude_indices = _resolve_filter_indices(exclude, graph) if exclude is not None else set()
-    unknown = ((only_indices or set()) | exclude_indices) - all_nodes
+    unknown = ((only_indices or set()) | exclude_indices) - graph.nodes
     if unknown:
         examples = ", ".join(str(i + 1) for i in sorted(unknown)[:5])
         msg = f"only/exclude atom filter selected atom(s) outside the molecule: {examples}"
         raise ValueError(msg)
 
-    if only_indices is None:
-        keep = set(node_ids)
-    else:
-        keep = set(only_indices)
+    keep = (set(graph) if only_indices is None else only_indices) - exclude_indices
+    result, _ = _select_molecule_nodes(mol, keep, retain_conformer_companions=only is None)
+    return result
 
-    keep -= exclude_indices
 
+def _select_molecule_nodes(
+    mol: Molecule,
+    keep_nodes: Sequence[int] | set[int],
+    *,
+    retain_conformer_companions: bool = False,
+) -> tuple[Molecule, dict[int, int]]:
+    """Own current-node selection and return the map that actually relabels it.
+
+    Public selectors have already been resolved. Internal source-row requests
+    map through SourceFrame.nodes before this boundary. Exclusion-only filters
+    retain each conformer's independent companions; explicit selections do not.
+    """
+    from xyzrender.merge import select_graph
+
+    graph = mol.graph
+    node_ids = list(graph)
+    keep = set(keep_nodes)
     ordered_keep = [nid for nid in node_ids if nid in keep]
     real_position_order = [nid for nid in node_ids if graph.nodes[nid].get("symbol") != "*"]
     position_index = {nid: idx for idx, nid in enumerate(real_position_order)}
@@ -2704,7 +2729,7 @@ def _filter_molecule_atoms(
         raise ValueError("only/exclude atom filters removed every atom")
     filtered, node_map = select_graph(graph, ordered_keep)
     for old, new in node_map.items():
-        filtered.nodes[new].setdefault(_ORIGINAL_INDEX_ATTR, original_row[old])
+        filtered.nodes[new].setdefault(_ORIGINAL_INDEX_ATTR, old)
     ensemble = None
     if mol.ensemble is not None:
         original_ensemble = mol.ensemble
@@ -2714,12 +2739,12 @@ def _filter_molecule_atoms(
             conformer_graphs = []
             for cg in original_ensemble.conformer_graphs:
                 cg_keep = [nid for nid in ordered_keep if nid in cg and cg.nodes[nid].get("symbol") != "*"]
-                if only is None:
+                if retain_conformer_companions:
                     cg_keep.extend(nid for nid, data in cg.nodes(data=True) if data.get("symbol") == "*")
                 fg, frame_map = select_graph(cg, cg_keep)
-                for row, nid in enumerate(cg.nodes()):
+                for nid in cg:
                     if nid in frame_map:
-                        fg.nodes[frame_map[nid]].setdefault(_ORIGINAL_INDEX_ATTR, row)
+                        fg.nodes[frame_map[nid]].setdefault(_ORIGINAL_INDEX_ATTR, nid)
                 conformer_graphs.append(fg)
         ensemble = copy.copy(original_ensemble)
         ensemble.positions = filtered_positions
@@ -2733,7 +2758,7 @@ def _filter_molecule_atoms(
     result.ensemble = ensemble
     source = mol._source_frame or SourceFrame.from_graph(mol.graph)
     result._source_frame = source.remapped(node_map)
-    return result
+    return result, node_map
 
 
 def _remap_original_atom_index(idx_1based: int, mapping: Mapping[int, int] | None, *, what: str) -> int:
@@ -2749,9 +2774,9 @@ def _remap_original_atom_index(idx_1based: int, mapping: Mapping[int, int] | Non
 def _apply_highlight(
     cfg: "RenderConfig",
     *,
+    graph: "nx.Graph",
     mapping: Mapping[int, int] | None,
     highlight: "str | list[int] | list[list[int] | str] | list[tuple] | None" = None,
-    graph: "nx.Graph | None" = None,
 ) -> None:
     """Apply highlight atom coloring to *cfg* (mutates in place).
 
@@ -2807,17 +2832,10 @@ def _apply_highlight(
     else:
         return
 
-    from xyzrender.selectors import resolve_atom_indices
-
     seen: set[int] = set()
     auto_idx = 0
     for atoms_spec, color_spec in raw_groups:
-        if isinstance(atoms_spec, str) and graph is not None:
-            indices = sorted(resolve_atom_indices(atoms_spec, graph))
-        elif isinstance(atoms_spec, list) and mapping is not None:
-            indices = [_remap_original_atom_index(i, mapping, what="highlight") for i in atoms_spec]
-        else:
-            indices = parse_atom_indices(atoms_spec)
+        indices = _resolve_source_indices(atoms_spec, graph, what="highlight", mapping=mapping)
 
         overlap = seen & set(indices)
         if overlap:
@@ -2859,7 +2877,7 @@ def _apply_style_regions(
     """
     import copy
 
-    from xyzrender.config import build_region_config, load_config
+    from xyzrender.config import build_region_config, build_render_config
     from xyzrender.selectors import resolve_atom_indices
     from xyzrender.types import StyleRegion
 
@@ -2872,12 +2890,7 @@ def _apply_style_regions(
 
     # --- User-defined regions ---
     for atoms_spec, config_spec in regions or []:
-        if isinstance(atoms_spec, str):
-            indices = sorted(resolve_atom_indices(atoms_spec, graph))
-        elif mapping is not None:
-            indices = [_remap_original_atom_index(i, mapping, what="regions") for i in atoms_spec]
-        else:
-            indices = parse_atom_indices(atoms_spec)
+        indices = _resolve_source_indices(atoms_spec, graph, what="regions", mapping=mapping)
 
         # Error on user-vs-user overlap
         overlap = seen & set(indices)
@@ -2914,18 +2927,9 @@ def _apply_style_regions(
         free = [i for i in indices if i not in seen]
         if not free:
             continue
-        rcfg = copy.copy(cfg)
+        rcfg = build_region_config(region_def) if isinstance(region_def, str) else build_render_config(cfg, region_def)
         rcfg.style_regions = []
         rcfg.region_specs = None
-        if isinstance(region_def, str):
-            overrides = load_config(region_def)
-        else:
-            overrides = region_def
-        for k, v in overrides.items():
-            if hasattr(rcfg, k):
-                setattr(rcfg, k, v)
-            else:
-                logger.warning("preset region %r: unknown config key %r (ignored)", spec, k)
         cfg.style_regions.append(StyleRegion(indices=free, config=rcfg))
         seen.update(free)
 
@@ -2943,13 +2947,13 @@ def _prepare_source_style(
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
     vdw: bool | str | list[int] | None = None,
-    idx: bool | str = False,
+    idx: bool | str | None = None,
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
     cmap_range: tuple[float, float] | None = None,
     cmap_palette: str | None = None,
-    cmap_symm: bool = False,
-    cbar: bool = False,
+    cmap_symm: bool | None = None,
+    cbar: bool | None = None,
     opacity: float | None = None,
     atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
     orient: bool | None = None,
@@ -2959,7 +2963,7 @@ def _prepare_source_style(
     normal_mode: bool = False,
     overlay_config: OverlayConfig | None = None,
     auto_align: bool | None = None,
-    haptic: bool = False,
+    haptic: bool | None = None,
     mo: bool = False,
     mol_color: str | None = None,
     highlight: str | list[int] | list[list[int] | str] | list[tuple] | None = None,
@@ -2968,7 +2972,7 @@ def _prepare_source_style(
     nci_color: str | None = None,
     bond_color_by_element: bool | None = None,
     bond_gradient: bool | None = None,
-    dof: bool = False,
+    dof: bool | None = None,
     dof_strength: float | None = None,
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
@@ -2983,10 +2987,9 @@ def _prepare_source_style(
 ) -> RenderConfig:
     """Own config and bind source-domain style before display decoration.
 
-    Preset keyword transport is explicit at the public API calls and goes
-    directly to build_config. Pre-built configs retain their preset-style
-    values. This stage owns mutable preparation data; parsed contour grids
-    and other read-only render assets remain shared.
+    All config forms use build_config for ownership and explicit style
+    overrides. This stage binds source-dependent requests and mode policies;
+    parsed contour grids and other read-only render assets remain shared.
 
     Selectors read covalent source topology independently of NCI decoration.
     Keep every node row so existing original-to-render numbering stays valid;
@@ -2999,7 +3002,7 @@ def _prepare_source_style(
     admitted model axes; every subsequent pose moves all arrows together.
     """
     from xyzrender.annotations import load_vectors, remap_vector_hosts
-    from xyzrender.config import apply_hydrogen_flags, build_config
+    from xyzrender.config import build_config
 
     graph = mol.graph
     if any(data.get("NCI") for _, _, data in graph.edges(data=True)):
@@ -3007,47 +3010,55 @@ def _prepare_source_style(
     if orient is None and mol.oriented:
         orient = False
     if not isinstance(config, RenderConfig):
-        if normal_mode or mol.ensemble is not None:
-            if hy is None and not no_hy:
-                hy = True
-        cfg = build_config(
-            config, orient=orient, hy=hy, no_hy=no_hy, bo=bo, ts_color=ts_color, nci_color=nci_color, **preset_style
-        )
-    else:
-        cfg = copy.copy(config)
-        for name in ("gradient", "gradient_bands"):
-            value = preset_style.get(name)
-            if value is not None:
-                setattr(cfg, name, value)
-        validate_gradient(cfg)
-        cfg.vectors = copy.deepcopy(config.vectors)
-        cfg.annotations = list(config.annotations)
-        cfg.style_regions = list(config.style_regions)
-        cfg.cell_data = copy.deepcopy(config.cell_data)
-        if orient is not None:
-            cfg.auto_orient = orient
-        if normal_mode:
-            apply_hydrogen_flags(cfg, hy=True if hy is None and not no_hy else hy, no_hy=no_hy)
-    if vector_scale is not None:
-        cfg.vector_scale = vector_scale
-    if vector_color is not None:
-        cfg.vector_color = resolve_color(vector_color)
+        # Context defaults sit below explicit preset values. Typed configs
+        # already describe the caller's choices and receive no soft defaults.
+        defaults: dict = {"auto_hide_h": False} if normal_mode or mol.ensemble is not None else {}
+        if mo:
+            from xyzrender.mo import MO_DEFAULT_OPACITY
+
+            defaults["surface_opacity"] = MO_DEFAULT_OPACITY
+        config = {**defaults, **load_config(config, merge_defaults=False)}
+    if idx is True:
+        idx = "sn"
+    cfg = build_config(
+        config,
+        orient=orient,
+        hy=hy,
+        no_hy=no_hy,
+        bo=bo,
+        ts_color=ts_color,
+        nci_color=nci_color,
+        vector_scale=vector_scale,
+        vector_color=vector_color,
+        cell_color=cell_color,
+        cell_width=cell_width,
+        ghost_opacity=ghost_opacity,
+        auto_align=auto_align,
+        haptic=haptic,
+        show_indices=bool(idx) if idx is not None else None,
+        idx_format=idx if isinstance(idx, str) else None,
+        cmap_range=cmap_range,
+        cmap_palette=cmap_palette,
+        cmap_symm=cmap_symm,
+        cbar=cbar,
+        opacity=opacity,
+        mol_color=mol_color,
+        bond_color_by_element=bond_color_by_element,
+        bond_gradient=bond_gradient,
+        dof=dof,
+        dof_strength=dof_strength,
+        glow_strength=glow_strength,
+        radius_scale=radius_scale,
+        surface_style=surface_style,
+        **preset_style,
+    )
     if vector is not None:
         cfg.vectors.extend(load_vectors(vector, graph, default_color=cfg.vector_color))
     if cfg.vectors:
         cfg.vectors = remap_vector_hosts(cfg.vectors, {node: node for node in graph})
     cfg.show_cell = cfg.show_cell and not no_cell
-    if cell_color is not None:
-        cfg.cell_color = resolve_color(cell_color)
-    if cell_width is not None:
-        cfg.cell_line_width = cell_width
-    if ghost_opacity is not None:
-        cfg.periodic_image_opacity = ghost_opacity
-    cfg.overlay = copy.copy(overlay_config if overlay_config is not None else cfg.overlay)
-    if auto_align is not None:
-        cfg.auto_align = auto_align
-    if haptic:
-        cfg.haptic = True
+    if overlay_config is not None:
+        cfg.overlay = copy.copy(overlay_config)
     if preset_style.get("transparent") and preset_style.get("background") is not None:
         logger.warning("transparent and background are mutually exclusive; transparent takes precedence")
     if isinstance(idx, str) and idx not in {"sn", "s", "n"}:
@@ -3057,89 +3068,44 @@ def _prepare_source_style(
         bond=bond_cmap is not None or cfg.bond_cmap is not None,
     )
     mapping = original_index_map(graph, real_atoms=True)
-    if ts_bonds is not None:
-        cfg.ts_bonds = [
-            (
-                _remap_original_atom_index(a, mapping, what="ts_bonds"),
-                _remap_original_atom_index(b, mapping, what="ts_bonds"),
+    for name, pairs in (("ts_bonds", ts_bonds), ("nci_bonds", nci_bonds)):
+        if pairs is not None:
+            setattr(
+                cfg,
+                name,
+                [
+                    (
+                        _remap_original_atom_index(a, mapping, what=name),
+                        _remap_original_atom_index(b, mapping, what=name),
+                    )
+                    for a, b in pairs
+                ],
             )
-            for a, b in ts_bonds
-        ]
-    if nci_bonds is not None:
-        cfg.nci_bonds = [
-            (
-                _remap_original_atom_index(a, mapping, what="nci_bonds"),
-                _remap_original_atom_index(b, mapping, what="nci_bonds"),
-            )
-            for a, b in nci_bonds
-        ]
-    if isinstance(hy, list) and (normal_mode or not isinstance(config, RenderConfig)):
-        cfg.show_h_indices = sorted(_resolve_source_indices(hy, graph, what="hy", mapping=mapping))
+    if isinstance(hy, list) and not no_hy:
+        cfg.show_h_indices = sorted(set(_resolve_source_indices(hy, graph, what="hy", mapping=mapping)))
     if isinstance(vdw, bool):
         cfg.vdw_indices = [] if vdw else None
     elif vdw is not None:
         selected = _resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)
-        cfg.vdw_indices = sorted(selected) if selected else ([] if vdw == [] else None)
-    if idx:
-        cfg.show_indices = True
-        cfg.idx_format = idx if isinstance(idx, str) else "sn"
+        cfg.vdw_indices = sorted(set(selected)) if selected else ([] if vdw == [] else None)
     if cmap is not None:
         cfg.atom_cmap = _resolve_cmap(cmap, graph, mapping=mapping)
     if bond_cmap is not None:
         cfg.bond_cmap = _resolve_bond_cmap(bond_cmap, graph, mapping=mapping)
-    if cmap_range is not None:
-        cfg.cmap_range = cmap_range
-    if cmap_palette is not None:
-        cfg.cmap_palette = cmap_palette
-    if cmap_symm:
-        cfg.cmap_symm = True
-    if cbar:
-        cfg.cbar = True
-    if opacity is not None:
-        cfg.surface_opacity = opacity
     if atom_opacity is not None:
         cfg.atom_opacity = _resolve_atom_opacity(atom_opacity, graph, mapping=mapping)
 
-    if mo and opacity is None:
-        from xyzrender.mo import MO_DEFAULT_OPACITY
-
-        cfg.surface_opacity = MO_DEFAULT_OPACITY
-    if mol_color is not None:
-        cfg.mol_color = resolve_color(mol_color)
     _apply_highlight(cfg, highlight=highlight, graph=graph, mapping=mapping)
     _apply_style_regions(cfg, graph, regions=regions, mapping=mapping)
-    if mol.ensemble is not None:
+    if mol.ensemble is not None or mol.cell_data is not None:
+        if mol.cell_data is not None and bo:
+            logger.warning("Bond orders are not supported for periodic structures (--bo ignored)")
         cfg.bond_orders = False
         cfg.style_regions = [
             replace(region, config=replace(region.config, bond_orders=False)) for region in cfg.style_regions
         ]
-    elif mol.cell_data is not None:
-        # One source-context display policy for static and every GIF mode.
-        if bo:
-            logger.warning("Bond orders are not supported for periodic structures (--bo ignored)")
-        cfg.bond_orders = False
-    if ts_color is not None:
-        cfg.ts_color = resolve_color(ts_color)
-    if nci_color is not None:
-        cfg.nci_color = resolve_color(nci_color)
-    if bond_color_by_element is not None:
-        cfg.bond_color_by_element = bond_color_by_element
-    if bond_gradient is not None:
-        cfg.bond_gradient = bond_gradient
-    if dof:
-        cfg.dof = True
-    if dof_strength is not None:
-        cfg.dof_strength = dof_strength
-    if glow_strength is not None:
-        if glow_strength < 0:
-            raise ValueError("glow_strength must be >= 0")
-        cfg.glow_strength = glow_strength
     if glow is not None:
-        cfg.glow_indices = sorted(_resolve_source_indices(glow, graph, what="glow", mapping=mapping))
-    if radius_scale is not None:
-        cfg.radius_scale = radius_scale
-    if surface_style is not None:
-        cfg.surface_style = surface_style
+        cfg.glow_indices = sorted(set(_resolve_source_indices(glow, graph, what="glow", mapping=mapping)))
     if len(surface_modes) > 1:
         raise ValueError(f"Surface flags are mutually exclusive: {', '.join(surface_modes)}")
     has_vdw = cfg.vdw_indices is not None
@@ -3174,7 +3140,7 @@ def _resolve_atom_opacity(
     for sel, val in spec:
         indices = _resolve_source_indices(sel, graph, what="atom_opacity", mapping=mapping)
         fval = float(val)
-        for idx in indices:
+        for idx in set(indices):
             out[idx] = fval
     return out
 
@@ -3185,17 +3151,13 @@ def _resolve_source_indices(
     *,
     what: str,
     mapping: Mapping[int, int] | None,
-) -> set[int]:
-    """Resolve a public source selector to current 0-indexed atom identities."""
+) -> list[int]:
+    """Resolve source identities, retaining numeric-list order and duplicates."""
     if isinstance(spec, str):
         from xyzrender.selectors import resolve_atom_indices
 
-        return set(resolve_atom_indices(spec, graph))
-    from xyzrender.utils import parse_atom_indices
-
-    if mapping is not None:
-        return {_remap_original_atom_index(i, mapping, what=what) for i in spec}
-    return set(parse_atom_indices(spec))
+        return sorted(resolve_atom_indices(spec, graph))
+    return [_remap_original_atom_index(i, mapping, what=what) for i in spec]
 
 
 def _resolve_cmap(
@@ -3398,7 +3360,7 @@ def _apply_overlay(
 
         nodes_before = list(g2.nodes())
         keep_0idx = resolve_atom_indices(",".join(cfg.overlay.show), g2)
-        keep_mask = [idx in keep_0idx for idx in range(len(nodes_before))]
+        keep_mask = [node in keep_0idx for node in nodes_before]
         aligned2 = aligned2[keep_mask]
         drop = [nid for idx, nid in enumerate(nodes_before) if not keep_mask[idx]]
         g2.remove_nodes_from(drop)
