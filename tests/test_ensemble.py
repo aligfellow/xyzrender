@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from xyzrender import SVGResult, load, render
+from xyzrender import SVGResult, load, render, renderer
 from xyzrender.api import EnsembleFrames, _filter_molecule_atoms
 from xyzrender.ensemble import align, merge_graphs
 from xyzrender.merge import _Z_NUDGE
@@ -56,16 +56,17 @@ def test_render_nci_selection_preserves_rebuilt_topology(tmp_path, monkeypatch, 
     config = RenderConfig(style_regions=[StyleRegion(indices=[0, 1], config=RenderConfig(bond_orders=True))])
     captured = {}
 
-    def capture(graph, config, *args, **kwargs):
-        captured["graph"] = graph
-        captured["config"] = config
-        return "<svg />"
+    def capture(scene, *args, **kwargs):
+        captured["graph"] = scene.model.graph if animated else scene
+        captured["config"] = scene.config if animated else args[0]
+        return scene
 
     if animated:
-        monkeypatch.setattr("xyzrender.gif.render_rotation_gif", capture)
+        monkeypatch.setattr("xyzrender.gif._render_rotation_gif", capture)
         render_gif(mol, config=config, bo=True, gif_rot="y", detect_nci="hb", output=tmp_path / "ensemble.gif")
     else:
-        monkeypatch.setattr("xyzrender.renderer.render_svg", capture)
+        monkeypatch.setattr("xyzrender.renderer.drawing_scene", capture)
+        monkeypatch.setattr("xyzrender.renderer._paint_svg", lambda _scene: "<svg />")
         render(mol, config=config, bo=True, detect_nci="hb", orient=False)
     covalent = [(i, j, data["bond_order"]) for i, j, data in captured["graph"].edges(data=True) if not data.get("NCI")]
     assert covalent == [(0, 1, 3.0)]
@@ -110,6 +111,35 @@ def test_build_ensemble_molecule(tmp_path: Path) -> None:
 
     # Default: spectral palette → non-None hex per conformer
     assert all(c is not None and c.startswith("#") for c in ens.colors)
+
+
+def test_ensemble_analysis_reference_has_its_own_frame_and_geometry(tmp_path):
+    import copy
+    from unittest.mock import patch
+
+    import numpy as np
+
+    path = _make_triatomic_traj(tmp_path)
+    original = load(path)
+    graph = copy.deepcopy(original.graph)
+    shift = np.array([7.0, 0.0, 0.0])
+    for node in graph:
+        graph.nodes[node]["position"] = tuple(np.array(graph.nodes[node]["position"]) + shift)
+    graph.edges[0, 1]["TS"] = True
+    with patch("xyzrender.readers.load_ts_molecule", return_value=(graph, [])) as analysis:
+        mol = load(path, ensemble=True, ts_detect=True, ts_frame=2, reference_frame=1, max_frames=2, auto_align=False)
+
+    assert analysis.call_count == 1
+    assert analysis.call_args.args[0] == path
+    assert analysis.call_args.kwargs["ts_frame"] == 2
+    assert mol.ensemble is not None
+    assert mol.ensemble.reference_idx == 1
+    assert len(mol.ensemble._sources) == 2
+    assert mol.graph.edges[0, 1]["TS"]
+    np.testing.assert_array_equal(mol.ensemble.positions[1], [data["position"] for _, data in graph.nodes(data=True)])
+    np.testing.assert_array_equal(
+        mol.ensemble.positions[0], [data["position"] for _, data in original.graph.nodes(data=True)]
+    )
 
 
 def test_load_ensemble_detects_ncis_for_each_conformer() -> None:
@@ -198,10 +228,13 @@ def test_render_ensemble_filters_ncis_per_conformer_without_mutation():
 
     mol = load("examples/structures/bimp.v000.xyz", ensemble=True, max_frames=2)
 
-    with patch("xyzrender.renderer.render_svg", return_value="<svg />") as mock_render:
+    with (
+        patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
+        patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
+    ):
         render(mol, detect_nci=["hb"], orient=False)
 
-    rendered_graph = mock_render.call_args.args[0]
+    rendered_graph = drawing.call_args.args[0]
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
     assert nci_types <= {"hbond", "hbond_bifurcated", "hb_pi"}
     assert nci_types
@@ -221,10 +254,10 @@ def test_render_gif_ensemble_filters_ncis_per_conformer(tmp_path):
 
     mol = load("examples/structures/bimp.v000.xyz", ensemble=True, max_frames=2)
 
-    with patch("xyzrender.gif.render_rotation_gif") as mock_render:
+    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(mol, gif_rot="y", detect_nci=["hb"], output=tmp_path / "ensemble.gif")
 
-    rendered_graph = mock_render.call_args.kwargs["graph"]
+    rendered_graph = mock_render.call_args.args[0].model.graph
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
     assert nci_types <= {"hbond", "hbond_bifurcated", "hb_pi"}
     assert nci_types
@@ -490,10 +523,10 @@ def test_ensemble_rotation_gif_preserves_per_conformer_ncis(tmp_path: Path) -> N
         nci_detect=True,
     )
 
-    with patch("xyzrender.gif.render_rotation_gif") as mock_render:
+    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(mol, gif_rot="y", output=tmp_path / "ensemble.gif")
 
-    rendered_graph = mock_render.call_args.kwargs["graph"]
+    rendered_graph = mock_render.call_args.args[0].model.graph
     frame_one_types = {
         data["nci_type"]
         for *_edge, data in rendered_graph.edges(data=True)

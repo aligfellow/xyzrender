@@ -1,5 +1,7 @@
 """Tests for gif.py — rotation axis parsing and GIF rendering."""
 
+import copy
+import json
 import re
 import subprocess
 import sys
@@ -9,6 +11,35 @@ import numpy as np
 import pytest
 
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
+
+
+def _serial_jobs(_pool, worker, items, total):
+    results = [None] * total
+    for item in items:
+        owned_worker, owned_item = copy.deepcopy((worker, item))
+        idx, value = owned_worker(owned_item)
+        results[idx] = value
+    return results
+
+
+def _mode_source(tmp_path, frame, *, charge=0):
+    """Give mocked generation a real input with matching ordered identities."""
+    from xyzgraph import DATA
+
+    source = tmp_path / "mode.cjson"
+    source.write_text(
+        json.dumps(
+            {
+                "chemicalJson": 1,
+                "atoms": {
+                    "elements": {"number": [DATA.s2n[s] for s in frame["symbols"]]},
+                    "coords": {"3d": np.asarray(frame["positions"]).ravel().tolist()},
+                },
+                "properties": {"totalCharge": charge},
+            }
+        )
+    )
+    return source
 
 
 def test_trajectory_gif_from_stdin(tmp_path):
@@ -27,35 +58,56 @@ def test_trajectory_gif_from_stdin(tmp_path):
         image.seek(1)
 
 
-def test_gif_worker_exit_propagates():
+def test_gif_worker_exit_propagates(tmp_path):
+    import os
+
+    from xyzrender import gif
+
     source = (
         "import multiprocessing, os\n"
-        "multiprocessing.set_start_method('spawn')\n"
         "from xyzrender.gif import _parallel_render\n"
-        "_parallel_render(os._exit, [1], 1)\n"
+        "def die(item, *, spool_dir):\n"
+        "    os._exit(item)\n"
+        "if __name__ == '__main__':\n"
+        "    multiprocessing.set_start_method('spawn')\n"
+        "    _parallel_render(die, [1], 1, center=(0, 0))\n"
     )
-    result = subprocess.run([sys.executable, "-c", source], text=True, capture_output=True, timeout=30, check=False)
+    script = tmp_path / "worker_exit.py"
+    script.write_text(source)
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        env={**os.environ, "TMPDIR": str(tmp_path), "PYTHONPATH": str(Path(gif.__file__).resolve().parents[1])},
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
     assert result.returncode != 0
     assert "BrokenProcessPool" in result.stderr
+    assert not list(tmp_path.glob("xyzrender-frames-*"))
 
 
 def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
     from xyzrender import load, render_gif
+    from xyzrender.config import bind_appearance
     from xyzrender.readers import load_trajectory_frames
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import ATOM_APPEARANCE, RenderConfig
 
-    path = STRUCTURES / "sn2.v000.xyz"
+    path = tmp_path / "methane.xyz"
+    frame = "5\nmethane\nC 2 0 0\nH 2.63 .63 .63\nH 2.63 -.63 -.63\nH 1.37 .63 -.63\nH 1.37 -.63 .63\n"
+    path.write_text(frame * 2)
     original = load_trajectory_frames(path)
     captured = {}
 
     def capture(graph, frames, config, **_):
         captured["frames"] = frames
         captured["graph"] = graph
+        captured["config"] = config
         return []
 
     monkeypatch.setattr("xyzrender.gif._render_frames", capture)
     monkeypatch.setattr("xyzrender.gif._stitch_gif", lambda *args: None)
-    cfg = RenderConfig(auto_orient=True)
+    cfg = RenderConfig(auto_orient=True, hide_h=True)
     render_gif(path, gif_trj=True, orient=False, config=cfg, output=tmp_path / "raw.gif")
     for before, after in zip(original, captured["frames"], strict=True):
         np.testing.assert_array_equal(after["positions"], before["positions"])
@@ -65,14 +117,25 @@ def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
     rotation = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     for node in reference.nodes.values():
         node["position"] = tuple(np.array(node["position"]) @ rotation.T)
-    edge = next(iter(reference.edges))
+    edge = (0, 1)  # a real C-H bond in methane
     reference.edges[edge]["TS"] = True
-    render_gif(path, gif_trj=True, reference_graph=reference, output=tmp_path / "rotated.gif")
+    render_gif(path, gif_trj=True, config=cfg, reference_graph=reference, output=tmp_path / "rotated.gif")
     for before, after in zip(original, captured["frames"], strict=True):
         positions = np.array(before["positions"])
         center = positions.mean(axis=0)
         np.testing.assert_allclose(after["positions"], (positions - center) @ rotation.T + center, atol=1e-10)
     assert captured["graph"].edges[edge]["TS"] is True
+    bind_appearance(captured["graph"], captured["config"])
+    assert not captured["graph"].nodes[1][ATOM_APPEARANCE].hidden
+    assert all(captured["graph"].nodes[node][ATOM_APPEARANCE].hidden for node in (2, 3, 4))
+
+    mol = load(path, trajectory=True)
+    mol._apply_camera(rotation)
+    render_gif(mol, gif_trj=True, orient=False, output=tmp_path / "known.gif")
+    for before, after in zip(original, captured["frames"], strict=True):
+        positions = np.array(before["positions"])
+        center = positions.mean(axis=0)
+        np.testing.assert_allclose(after["positions"], (positions - center) @ rotation.T + center, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +204,9 @@ def test_render_rotation_gif(tmp_path):
     from xyzrender.types import RenderConfig
 
     graph, _ = load_molecule(str(STRUCTURES / "caffeine.xyz"))
+    graph.graph["diagnostic_callback"] = lambda: None
+    graph.nodes[0]["diagnostic_callback"] = lambda: None
+    graph.edges[next(iter(graph.edges))]["diagnostic_callback"] = lambda: None
     cfg = RenderConfig(auto_orient=False)
     out = str(tmp_path / "rot.gif")
     render_rotation_gif(graph, cfg, out, n_frames=4, fps=5)
@@ -185,7 +251,7 @@ def test_transform_frames_preserves_extra_keys(recenter):
 
 
 @pytest.fixture
-def normal_mode_render(monkeypatch):
+def normal_mode_render(monkeypatch, tmp_path):
     """Capture normal-mode frames without rasterising or running TS analysis."""
     from unittest.mock import Mock
 
@@ -206,7 +272,7 @@ def normal_mode_render(monkeypatch):
     monkeypatch.setattr(graphrc, "run_vib_analysis", Mock(side_effect=AssertionError("TS analysis must not run")))
     monkeypatch.setattr(gif, "_render_frames", render_frames)
     monkeypatch.setattr(gif, "_stitch_gif", Mock())
-    return trajectory, load_trajectory, render_frames
+    return _mode_source(tmp_path, trajectory["frames"][0]), trajectory, load_trajectory, render_frames
 
 
 def test_scale_vibration_frames_about_equilibrium():
@@ -284,9 +350,9 @@ def test_format_vibrational_frequency_preserves_sign():
 def test_render_gif_normal_mode_selection_and_scale(tmp_path, normal_mode_render):
     from xyzrender import render_gif
 
-    _trajectory, mock_load, mock_render = normal_mode_render
+    source, _trajectory, mock_load, mock_render = normal_mode_render
     render_gif(
-        STRUCTURES / "methanol.out",
+        source,
         gif_vib=1,
         vib_scale=2.0,
         orient=False,
@@ -305,10 +371,10 @@ def test_render_gif_normal_mode_frequency_label(tmp_path, normal_mode_render):
     from xyzrender import render_gif
     from xyzrender.types import RenderConfig
 
-    _trajectory, _mock_load, mock_render = normal_mode_render
+    source, _trajectory, _mock_load, mock_render = normal_mode_render
     config = RenderConfig(padding=10)
     render_gif(
-        STRUCTURES / "methanol.out",
+        source,
         gif_vib=1,
         config=config,
         vib_label=True,
@@ -324,11 +390,11 @@ def test_render_gif_normal_mode_frequency_label(tmp_path, normal_mode_render):
 def test_render_gif_normal_mode_rejects_imaginary_frequency(tmp_path, normal_mode_render):
     from xyzrender import render_gif
 
-    trajectory, _mock_load, mock_render = normal_mode_render
+    source, trajectory, _mock_load, mock_render = normal_mode_render
     trajectory["frequencies"] = [-748.483]
     with pytest.raises(ValueError, match=r"gif_vib=0.*imaginary frequency.*gif_ts=True explicitly"):
         render_gif(
-            STRUCTURES / "methanol.out",
+            source,
             gif_vib=0,
             orient=False,
             output=tmp_path / "imaginary.gif",
@@ -356,7 +422,7 @@ def test_render_gif_ts_allows_imaginary_frequency(tmp_path):
         patch("xyzrender.gif._stitch_gif"),
     ):
         render_gif(
-            STRUCTURES / "sn2.out",
+            _mode_source(tmp_path, frames[0]),
             gif_ts=True,
             orient=False,
             output=tmp_path / "ts.gif",
@@ -369,8 +435,8 @@ def test_render_gif_ts_allows_imaginary_frequency(tmp_path):
 def test_render_gif_normal_mode_hydrogen_visibility(tmp_path, normal_mode_render, no_hy):
     from xyzrender import render_gif
 
-    _trajectory, _mock_load, mock_render = normal_mode_render
-    render_gif(STRUCTURES / "methanol.out", gif_vib=0, no_hy=no_hy, output=tmp_path / "mode.gif")
+    source, _trajectory, _mock_load, mock_render = normal_mode_render
+    render_gif(source, gif_vib=0, no_hy=no_hy, output=tmp_path / "mode.gif")
 
     assert mock_render.call_args.args[2].hide_h is no_hy
 
@@ -401,7 +467,7 @@ def test_render_gif_ts_detection_mode(tmp_path, ts_bonds, auto_detect, expected)
         patch("xyzrender.gif._stitch_gif"),
     ):
         render_gif(
-            STRUCTURES / "sn2.out",
+            _mode_source(tmp_path, frames[0]),
             gif_ts=True,
             ts_bonds=ts_bonds,
             vib_frames=4,
@@ -411,6 +477,11 @@ def test_render_gif_ts_detection_mode(tmp_path, ts_bonds, auto_detect, expected)
 
     assert mock_analysis.call_count == int(auto_detect)
     assert mock_load.call_count == int(not auto_detect)
+    if auto_detect:
+        assert mock_analysis.call_args.kwargs["save_trajectory"] is False
+        assert mock_analysis.call_args.kwargs["save_displacement"] is False
+    else:
+        assert mock_load.call_args.kwargs["save_to_disk"] is False
     graph, _frames, config = mock_render.call_args.args
     assert any(data.get("TS") for _i, _j, data in graph.edges(data=True)) is auto_detect
     assert config.ts_bonds == expected
@@ -421,13 +492,13 @@ def test_render_gif_normal_mode_keeps_shared_camera_center(tmp_path, normal_mode
     """Camera centring must not turn a vibration into motion of stationary atoms."""
     from xyzrender import render_gif
 
-    trajectory, _mock_load, mock_render = normal_mode_render
+    source, trajectory, _mock_load, mock_render = normal_mode_render
     trajectory["frames"] = [
         {"symbols": ["C", "C"], "positions": [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]},
         {"symbols": ["C", "C"], "positions": [[0.0, 0.0, 0.0], [1.5, 0.2, 0.1]]},
     ]
     render_gif(
-        STRUCTURES / "methanol.out",
+        source,
         gif_vib=0,
         gif_rot=gif_rot,
         orient=True,
@@ -441,63 +512,115 @@ def test_render_gif_normal_mode_keeps_shared_camera_center(tmp_path, normal_mode
     np.testing.assert_allclose(initial.mean(axis=0), np.zeros(3), atol=1e-12)
     np.testing.assert_allclose(displaced[0], initial[0], atol=1e-12)
     assert np.linalg.norm(displaced[1] - initial[1]) == pytest.approx(0.25)
-    np.testing.assert_allclose(config.fixed_center, [0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(mock_render.call_args.kwargs["center"], [0.0, 0.0], atol=1e-12)
     assert config.auto_orient is False
 
 
 @pytest.mark.parametrize("axis", [None, np.array([0.0, 1.0, 0.0])])
 def test_vibration_viewport_contains_asymmetric_displacements(axis):
-    from xyzrender.gif import _fixed_viewport
+    import networkx as nx
+
+    from xyzrender.config import bind_appearance
+    from xyzrender.renderer import animation_viewport, drawing_scene, scene_bounds
     from xyzrender.types import RenderConfig
 
     frames = [
         {"symbols": ["C", "C"], "positions": [[0, 0, 0], [0, 1, 0]]},
         {"symbols": ["C", "C"], "positions": [[0, 0, 0], [0, 3, 0]]},
     ]
-    cfg = _fixed_viewport(frames, RenderConfig(), rotation_axis=axis, reference_frame=frames[0])
-    assert cfg.fixed_center is not None
-    assert cfg.fixed_span is not None
-    np.testing.assert_allclose(cfg.fixed_center, [0, 0.5])
-    assert cfg.fixed_span > 5.0  # furthest atom is 2.5 Å from the fixed centre
+    center = np.asarray(frames[0]["positions"]).mean(axis=0)
+    bounds = []
+    for frame in frames:
+        graph = nx.Graph()
+        graph.add_nodes_from((i, {"symbol": "C", "position": point}) for i, point in enumerate(frame["positions"]))
+        cfg = RenderConfig()
+        scene = drawing_scene(graph, cfg, bind_appearance(graph, cfg))
+        bounds.append(scene_bounds(scene, rotation_axis=axis, rotation_center=center))
+    span, fitted_center = animation_viewport(bounds, tuple(center[:2]))
+    np.testing.assert_allclose(fitted_center, [0, 0.5])
+    assert span > 5.0  # furthest atom is 2.5 Å from the fixed centre
 
 
 @pytest.mark.parametrize("normal_mode", [False, True])
 def test_vibration_dispatch_preserves_loaded_electronic_state(tmp_path, monkeypatch, normal_mode):
     from unittest.mock import Mock
 
-    import networkx as nx
+    from xyzrender import load, render_gif
 
-    from xyzrender import render_gif
-    from xyzrender.api import Molecule
-
-    graph = nx.Graph(total_charge=1, multiplicity=2)
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    monkeypatch.setattr("xyzrender.api.load", Mock(return_value=Molecule(graph=graph)))
+    frame = {"symbols": ["C"], "positions": [[0.0, 0.0, 0.0]]}
+    source = _mode_source(tmp_path, frame, charge=1)
+    generation = Mock(return_value={"frames": [frame], "frequencies": [100.0]})
+    monkeypatch.setattr("graphrc.load_trajectory", generation)
+    mol = load(source, vibration_mode=0, multiplicity=2)
+    admitted = mol._vibration
+    assert admitted is not None
+    source.unlink()  # Rendering must consume admitted state, not reopen input.
     worker = Mock()
-    monkeypatch.setattr("xyzrender.gif.render_vibration_gif", worker)
+    monkeypatch.setattr("xyzrender.gif._render_vibration_gif", worker)
     render_gif(
-        STRUCTURES / "methanol.out",
+        mol,
         gif_vib=0 if normal_mode else None,
         gif_ts=not normal_mode,
+        ts_bonds=[],
         output=tmp_path / "charged.gif",
     )
-    assert worker.call_args.kwargs["charge"] == 1
-    assert worker.call_args.kwargs["multiplicity"] == 2
+    actual = worker.call_args.kwargs["mol"]
+    assert actual._vibration is admitted
+    assert actual.graph.graph["total_charge"] == 1
+    assert actual.graph.graph["multiplicity"] == 2
+    assert admitted.sources[0].charge == 1
+    assert admitted.sources[0].multiplicity == 2
+    generation.assert_called_once()
+    assert mol.graph.graph["total_charge"] == 1
+    assert mol.graph.graph["multiplicity"] == 2
 
 
-def test_render_gif_vibration_filters_detected_nci_types(tmp_path):
+def test_diffusion_keeps_atom_rows_and_anchors_independent_of_source_insertion_order(tmp_path):
+    from unittest.mock import patch
+
+    import networkx as nx
+
+    from xyzrender import Molecule, render_gif
+
+    positions = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 3.0, 0.0)]
+    generated = []
+    for order in ((0, 1, 2), (2, 0, 1)):
+        graph = nx.Graph()
+        graph.add_nodes_from((node, {"symbol": "C", "position": positions[node]}) for node in order)
+        graph.add_edge(0, 1, bond_order=1.0)
+        with patch("xyzrender.gif._parallel_render", return_value=[b""]) as jobs, patch("xyzrender.gif._stitch_gif"):
+            render_gif(
+                Molecule(graph),
+                gif_diffuse=True,
+                diffuse_frames=2,
+                diffuse_reverse=False,
+                anchor="1",
+                orient=False,
+                output=tmp_path / "diffuse.gif",
+            )
+        generated.append([frame for _, frame, _ in jobs.call_args.args[1]])
+        assert list(graph) == list(order)
+    assert generated[0] == generated[1]
+    assert all(frame["positions"][0] == list(positions[0]) for frame in generated[0])
+    assert generated[0][-1]["bond_opacities"][(0, 1)] < 1
+
+
+def test_vibration_admission_binds_generated_geometry_cell_and_nci(tmp_path):
     from unittest.mock import patch
 
     import networkx as nx
     from xyzgraph.nci import NCIData
 
-    from xyzrender import render_gif
+    from xyzrender import load, render_gif
+    from xyzrender.gif import _frame_config
 
     frames = [{"symbols": ["C", "C", "C"], "positions": [[0, 0, 0], [1.4, 0, 0], [2.8, 0, 0]]}]
     ts_graph = nx.Graph()
     ts_graph.add_nodes_from(
-        (i, {"symbol": "C", "position": tuple(position)}) for i, position in enumerate(frames[0]["positions"])
+        (i, {"symbol": "C", "position": tuple(np.array(position) + 10)})
+        for i, position in enumerate(frames[0]["positions"])
     )
+    ts_graph.graph.update(lattice=np.diag([8.0, 9.0, 10.0]), lattice_origin=np.array([1.0, 2.0, 3.0]))
     analysis = {"graph": {"ts_graph": ts_graph}, "trajectory": {"frames": frames}}
     detected = [
         NCIData("hbond", (0,), (1,), (), {}, 1.0),
@@ -505,6 +628,10 @@ def test_render_gif_vibration_filters_detected_nci_types(tmp_path):
     ]
 
     def _detect(graph):
+        np.testing.assert_allclose(
+            np.asarray([data["position"] for _, data in graph.nodes(data=True)]),
+            np.asarray(frames[0]["positions"], dtype=float),
+        )
         graph.graph["ncis"] = detected
         return detected
 
@@ -514,16 +641,21 @@ def test_render_gif_vibration_filters_detected_nci_types(tmp_path):
         patch("xyzrender.gif._render_frames", return_value=[b""]) as mock_render,
         patch("xyzrender.gif._stitch_gif"),
     ):
+        mol = load(_mode_source(tmp_path, frames[0]), vibration_mode=0, ts_detect=True, nci_detect="hb")
         render_gif(
-            STRUCTURES / "sn2.out",
+            mol,
             gif_ts=True,
-            detect_nci=["hb"],
             orient=False,
             output=tmp_path / "ts.gif",
         )
 
     fixed_ncis = mock_render.call_args.kwargs["fixed_ncis"]
     assert [nci.type for nci in fixed_ncis] == ["hbond"]
+    graph, rendered_frames, config = mock_render.call_args.args
+    frame_config = _frame_config(graph, rendered_frames[0], config)
+    assert frame_config.cell_data is not None
+    np.testing.assert_allclose(frame_config.cell_data.lattice, np.diag([8.0, 9.0, 10.0]))
+    np.testing.assert_allclose(frame_config.cell_data.cell_origin, [1.0, 2.0, 3.0])
 
 
 @pytest.mark.parametrize("ts_bonds", [[(1, 1)], [(1, 999)]])
@@ -539,7 +671,7 @@ def test_render_gif_ts_rejects_invalid_manual_bonds(tmp_path, ts_bonds):
         pytest.raises(ValueError, match="ts-bond"),
     ):
         render_gif(
-            STRUCTURES / "sn2.out",
+            _mode_source(tmp_path, frames[0]),
             gif_ts=True,
             ts_bonds=ts_bonds,
             vib_frames=4,
@@ -774,7 +906,7 @@ def test_render_trajectory_gif_orients_from_matching_reference_frame(tmp_path):
         )
 
 
-def test_render_trajectory_frame_filters_detected_nci_types():
+def test_render_trajectory_frame_filters_detected_nci_types(tmp_path):
     from unittest.mock import Mock, patch
 
     import networkx as nx
@@ -804,11 +936,10 @@ def test_render_trajectory_frame_filters_detected_nci_types():
 
     with (
         patch("xyzgraph.nci.build_nci_graph", side_effect=_build),
-        patch("xyzrender.gif.render_svg", return_value="<svg />"),
-        patch("xyzrender.gif.svg_to_png_bytes", return_value=b"png"),
+        patch("xyzrender.gif._project_frame"),
     ):
         _render_traj_frame(
-            (0, frame),
+            (0, frame, None),
             graph,
             RenderConfig(),
             analyzer,
@@ -816,11 +947,7 @@ def test_render_trajectory_frame_filters_detected_nci_types():
             False,
             ["hb"],
             None,
-            1.0,
-            None,
-            np.full((0, 3), np.nan),
-            np.full((0, 3), np.nan),
-            frame_label=None,
+            spool_dir=str(tmp_path),
         )
 
     assert captured["types"] == ["hbond"]
@@ -854,7 +981,7 @@ def test_api_render_gif_rotation_true_uses_y_axis(tmp_path):
 
     from xyzrender import render_gif
 
-    with patch("xyzrender.gif.render_rotation_gif") as mock_render:
+    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(_tiny_molecule(), gif_rot=True, output=tmp_path / "true.gif")
 
     assert mock_render.call_args.kwargs["axis"] == "y"
@@ -865,7 +992,7 @@ def test_render_gif_rotation_filters_detected_nci_types(tmp_path):
 
     from xyzrender import render_gif
 
-    with patch("xyzrender.gif.render_rotation_gif") as mock_render:
+    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(
             STRUCTURES / "bimp.v000.xyz",
             gif_rot="y",
@@ -873,7 +1000,7 @@ def test_render_gif_rotation_filters_detected_nci_types(tmp_path):
             output=tmp_path / "nci.gif",
         )
 
-    graph = mock_render.call_args.kwargs["graph"]
+    graph = mock_render.call_args.args[0].model.graph
     nci_types = {data["nci_type"] for *_edge, data in graph.edges(data=True) if data.get("NCI")}
     assert nci_types == {"hbond_bifurcated"}
 
@@ -885,7 +1012,7 @@ def test_render_gif_rotation_filters_molecule_without_mutating_it(tmp_path):
 
     molecule = load(STRUCTURES / "bimp.v000.xyz")
 
-    with patch("xyzrender.gif.render_rotation_gif") as mock_render:
+    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(
             molecule,
             gif_rot="y",
@@ -893,7 +1020,7 @@ def test_render_gif_rotation_filters_molecule_without_mutating_it(tmp_path):
             output=tmp_path / "nci.gif",
         )
 
-    graph = mock_render.call_args.kwargs["graph"]
+    graph = mock_render.call_args.args[0].model.graph
     nci_types = {data["nci_type"] for *_edge, data in graph.edges(data=True) if data.get("NCI")}
     assert nci_types == {"hbond_bifurcated"}
     assert not any(data.get("NCI") for *_edge, data in molecule.graph.edges(data=True))
@@ -904,7 +1031,7 @@ def test_render_gif_rotation_detects_ncis_after_atom_filtering(tmp_path):
 
     from xyzrender import render_gif
 
-    with patch("xyzrender.gif.render_rotation_gif") as mock_render:
+    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(
             STRUCTURES / "bimp.v000.xyz",
             gif_rot="y",
@@ -913,7 +1040,7 @@ def test_render_gif_rotation_detects_ncis_after_atom_filtering(tmp_path):
             output=tmp_path / "nci.gif",
         )
 
-    graph = mock_render.call_args.kwargs["graph"]
+    graph = mock_render.call_args.args[0].model.graph
     assert any(data.get("NCI") for *_edge, data in graph.edges(data=True))
 
 
@@ -1035,10 +1162,11 @@ def _capture_rotation_cfg():
 
     captured: dict = {}
 
-    def _spy(graph=None, config=None, output=None, **_):
-        captured["cfg"] = config
+    def _spy(scene, output=None, **_):
+        captured["scene"] = scene
+        captured["cfg"] = scene.config
 
-    return patch("xyzrender.gif.render_rotation_gif", side_effect=_spy), captured
+    return patch("xyzrender.gif._render_rotation_gif", side_effect=_spy), captured
 
 
 @pytest.mark.parametrize("bands", [2, 3])
@@ -1083,26 +1211,22 @@ def test_render_gif_rot_applies_vector_color(tmp_path):
 
 
 def test_render_gif_rot_applies_surface_overrides(tmp_path):
-    """--mo-pos-color / --mo-neg-color / --mo-upsample / --flat-mo / --dens-color
-    must reach build_surface_params when gif_rot is the only mode."""
+    """Resolve actual MO parameters and commit flat shading before frame dispatch."""
     from unittest.mock import patch
 
     from xyzrender.api import render_gif
+    from xyzrender.cube import CubeData
 
     mol = _tiny_molecule()
-    mol.cube_data = object()  # truthy; consumers are patched below
-
-    captured: dict = {}
-
-    def _capture(cfg, overrides, **_):
-        captured["overrides"] = overrides
-        return (None, None, None, None)
-
-    cm_rot, _ = _capture_rotation_cfg()
-    with (
-        patch("xyzrender.config.build_surface_params", side_effect=_capture),
-        cm_rot,
-    ):
+    mol.cube_data = CubeData(
+        atoms=[(data["symbol"], data["position"]) for _, data in mol.graph.nodes(data=True)],
+        origin=np.zeros(3),
+        steps=np.eye(3),
+        grid_shape=(2, 2, 2),
+        grid_data=np.zeros((2, 2, 2)),
+        mo_index=None,
+    )
+    with patch("xyzrender.gif._render_rotation_gif") as worker:
         render_gif(
             mol,
             gif_rot="y",
@@ -1114,12 +1238,25 @@ def test_render_gif_rot_applies_surface_overrides(tmp_path):
             dens_color="grey",
             output=str(tmp_path / "x.gif"),
         )
-    o = captured["overrides"]
-    assert o.mo_pos_color == "cyan"
-    assert o.mo_neg_color == "magenta"
-    assert o.mo_upsample == 2
-    assert o.flat_mo is True
-    assert o.dens_color == "grey"
+    (binding,) = worker.call_args.kwargs["surfaces"]
+    assert binding.cube is mol.cube_data
+    assert binding.params.pos_color == "cyan"
+    assert binding.params.neg_color == "magenta"
+    assert binding.params.upsample_factor == 2
+    assert binding.params.flat is True
+    assert worker.call_args.args[0].config.flat_mo is True
+
+
+@pytest.mark.parametrize("surface", ["mo", "dens"])
+@pytest.mark.parametrize("animated", [False, True])
+def test_surface_requires_volume(surface, animated, tmp_path):
+    from functools import partial
+
+    from xyzrender import render, render_gif
+
+    renderer = partial(render_gif, gif_rot="y", output=tmp_path / "x.gif") if animated else render
+    with pytest.raises(ValueError, match=f"{surface}=True requires a .cube"):
+        renderer(_tiny_molecule(), mo=surface == "mo", dens=surface == "dens")
 
 
 def test_render_gif_rot_applies_overlay_config_without_overlay_kwarg(tmp_path):
@@ -1150,8 +1287,7 @@ def test_render_gif_rot_applies_overlay_config_without_overlay_kwarg(tmp_path):
 
 
 def test_render_gif_rot_applies_auto_align_without_overlay_kwarg(tmp_path):
-    """`auto_align=False` must update cfg.auto_align even when `overlay=` is not passed
-    (regression for PR #126). Same root cause as the overlay_config test above."""
+    """Per-render overrides apply without overlay and leave the supplied config owned."""
     from xyzrender.api import render_gif
     from xyzrender.types import RenderConfig
 
@@ -1166,21 +1302,36 @@ def test_render_gif_rot_applies_auto_align_without_overlay_kwarg(tmp_path):
             config=cfg,
             gif_rot="y",
             auto_align=False,
+            labels=[["1", "Hello world"]],
+            idx="n",
+            vdw="H",
+            atom_opacity={1: 0.4},
+            nci_bonds=[(1, 2)],
             output=str(tmp_path / "x.gif"),
         )
     assert captured["cfg"].auto_align is False, (
         "auto_align=False kwarg silently dropped without overlay= — render_gif "
         "nests the write under `if overlay is not None:`"
     )
+    assert [annotation.text for annotation in captured["cfg"].annotations] == ["Hello world"]
+    assert captured["cfg"].show_indices
+    assert captured["cfg"].idx_format == "n"
+    assert captured["cfg"].nci_bonds == [(0, 1)]
+    graph = captured["scene"].model.graph
+    assert graph.nodes[1]["_xyzrender_atom_appearance"].vdw
+    assert graph.nodes[0]["_xyzrender_atom_appearance"].opacity == 0.4
+    assert cfg.auto_align is True
+    assert cfg.annotations == []
+    assert cfg.vdw_indices is None
 
 
 @pytest.mark.parametrize(
     ("mode", "renderer"),
     [
-        ({"gif_ts": True}, "render_vibration_gif"),
+        ({"gif_ts": True, "ts_bonds": []}, "_render_vibration_gif"),
         ({"gif_trj": True}, "render_trajectory_gif"),
-        ({"gif_rot": True}, "render_rotation_gif"),
-        ({"gif_diffuse": True}, "render_diffuse_gif"),
+        ({"gif_rot": True}, "_render_rotation_gif"),
+        ({"gif_diffuse": True}, "_render_diffuse_gif"),
     ],
     ids=["ts", "trj", "rot", "diffuse"],
 )
@@ -1232,18 +1383,29 @@ def test_render_gif_rot_applies_hull_color(tmp_path):
 
 
 def test_render_gif_rot_applies_radius_scale(tmp_path):
-    """`radius_scale=[...]` must reach cfg.radius_scale on the gif_rot branch."""
+    """Fitting consumes the actual region and radius-scaled atom appearance."""
     from xyzrender.api import render_gif
+    from xyzrender.renderer import animation_viewport, drawing_scene, scene_bounds
+    from xyzrender.types import ATOM_APPEARANCE, RenderConfig
 
     cm_rot, captured = _capture_rotation_cfg()
     with cm_rot:
         render_gif(
             _tiny_molecule(),
             gif_rot="y",
-            radius_scale=[("H", 0.5)],
+            orient=False,
+            regions=[("H", RenderConfig(atom_scale=2.0))],
+            radius_scale=[("H", 25.0)],
             output=str(tmp_path / "x.gif"),
         )
-    assert captured["cfg"].radius_scale == [("H", 0.5)]
+    prepared = captured["scene"]
+    scene = drawing_scene(prepared.model.graph, prepared.config, prepared.legend)
+    positions = np.array([data["position"] for _, data in scene.graph.nodes(data=True)])
+    radius = scene.graph.nodes[1][ATOM_APPEARANCE].radius
+    assert radius > 2.0
+    bounds = scene_bounds(scene, rotation_axis=np.array([0.0, 1.0, 0.0]), rotation_center=positions.mean(axis=0))
+    span, center = animation_viewport([bounds], tuple(positions.mean(axis=0)[:2]))
+    assert np.abs(positions[:, :2] - center).max() + radius <= span / 2
 
 
 def test_render_gif_rot_applies_glow(tmp_path):
@@ -1297,7 +1459,7 @@ def test_render_gif_rot_accepts_align_atoms_kwarg(tmp_path):
 
     def _spy_overlay(_base, _ov, _cfg, _ov_arg, **kwargs):
         captured_align["align_atoms"] = kwargs.get("align_atoms")
-        return _base
+        return _ov
 
     cm_rot, _ = _capture_rotation_cfg()
     mol = _tiny_molecule()
@@ -1319,15 +1481,17 @@ def test_render_gif_rot_accepts_align_atoms_kwarg(tmp_path):
 def test_trajectory_gif_preserves_electronic_state(tmp_path, monkeypatch, var_atoms):
     from unittest.mock import patch
 
-    from xyzrender import gif, render_gif
+    from xyzrender import gif, load, render_gif
 
     source = tmp_path / "charged.xyz"
     source.write_text("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n1\ncharge=0 multiplicity=2\nCl 1 2 3\n")
     captured = {}
     render_trajectory = gif.render_trajectory_gif
     monkeypatch.setattr(gif, "render_trajectory_gif", lambda **kwargs: captured.update(kwargs))
+    reference = load(source, quick=True).graph.copy()
+    reference.graph.update(total_charge=7, multiplicity=9)
 
-    render_gif(source, gif_trj=True, var_atoms=var_atoms, output=tmp_path / "path.gif")
+    render_gif(source, gif_trj=True, var_atoms=var_atoms, reference_graph=reference, output=tmp_path / "path.gif")
 
     sources = [frame["_source"] for frame in captured["frames"]]
     assert [(item.charge, item.multiplicity) for item in sources] == [(-1, 1), (0, 2)]
@@ -1340,6 +1504,20 @@ def test_trajectory_gif_preserves_electronic_state(tmp_path, monkeypatch, var_at
         (0, 2),
     ]
 
+    mol = load(
+        source, trajectory=True, var_atoms=var_atoms, charge=-1, multiplicity=1, kekule=True, rebuild=True, quick=True
+    )
+    sources = mol._trajectory_sources
+    source.unlink()
+    render_gif(mol, gif_trj=True, reference_graph=reference, output=tmp_path / "retained.gif")
+    assert mol._trajectory_sources is sources
+    assert [(item.charge, item.multiplicity, item.kekule, item.rebuild, item.quick) for item in sources] == [
+        (-1, 1, True, True, True),
+        (-1, 1, True, True, True),
+    ]
+    assert captured["frames"][0]["_source"] is sources[0]
+    assert captured["frames"][1]["_source"] is sources[1]
+
 
 @pytest.mark.parametrize("from_path", [False, True], ids=["molecule", "path"])
 def test_rotation_preserves_molecule_data(tmp_path, monkeypatch, from_path):
@@ -1351,13 +1529,13 @@ def test_rotation_preserves_molecule_data(tmp_path, monkeypatch, from_path):
     assert mol.cell_data is not None
     captured = {}
 
-    def render(graph, config, **kwargs):
-        captured.update(graph=graph, config=config)
-        graph.nodes[0]["position"] = (9.0, 9.0, 9.0)
-        config.cell_data.lattice[:] = 9.0
+    def render(scene, **kwargs):
+        captured.update(graph=scene.model.graph, config=scene.config)
+        scene.model.graph.nodes[0]["position"] = (9.0, 9.0, 9.0)
+        scene.config.cell_data.lattice[:] = 9.0
 
-    monkeypatch.setattr(gif, "render_rotation_gif", render)
-    monkeypatch.setattr(api, "load", lambda _: mol)
+    monkeypatch.setattr(gif, "_render_rotation_gif", render)
+    monkeypatch.setattr(api, "load", lambda _, *, unwrap=False: mol)
     api.render_gif(source if from_path else mol, gif_rot=True, ghosts=False, output=tmp_path / "path.gif")
 
     assert captured["graph"] is not mol.graph
@@ -1371,7 +1549,6 @@ def test_rotation_preserves_molecule_data(tmp_path, monkeypatch, from_path):
 @pytest.mark.parametrize("axis", [None, "z"])
 def test_normal_mode_transforms_preserve_stationary_atom(monkeypatch, tmp_path, orientation, axis):
     """Exercise frame workers: camera transforms must preserve a mode's fixed pivot."""
-    import copy
     from unittest.mock import patch
 
     import networkx as nx
@@ -1393,17 +1570,14 @@ def test_normal_mode_transforms_preserve_stationary_atom(monkeypatch, tmp_path, 
             reference.add_node(i, symbol="C", position=tuple(position))
     rendered = []
 
-    def capture(graph, _config, **_kwargs):
-        rendered.append(np.array([graph.nodes[i]["position"] for i in range(3)]))
+    def capture(scene, **_kwargs):
+        rendered.append(np.array([scene.graph.nodes[i]["position"] for i in range(3)]))
         return "<svg />"
-
-    def serial_workers(worker, items, _total):
-        return [worker(copy.deepcopy(item))[1] for item in items]
 
     with (
         patch("graphrc.load_trajectory", return_value={"frames": frames, "frequencies": [100.0]}),
-        patch("xyzrender.gif._parallel_render", side_effect=serial_workers),
-        patch("xyzrender.gif.render_svg", side_effect=capture),
+        patch("xyzrender.gif._collect_jobs", side_effect=_serial_jobs),
+        patch("xyzrender.gif._paint_svg", side_effect=capture),
         patch("xyzrender.gif.svg_to_png_bytes", return_value=b"png"),
         patch("xyzrender.gif._stitch_gif"),
     ):
@@ -1434,31 +1608,40 @@ def test_vibration_reference_file_roundtrip(tmp_path, normal_mode):
     """Python ref= saves and reloads orientation before vibration dispatch."""
     from unittest.mock import patch
 
+    import networkx as nx
+
     from xyzrender import render_gif
 
+    frame = {"symbols": ["C", "C", "C"], "positions": [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 1.4, 0.2]]}
+    source = _mode_source(tmp_path, frame)
+    graph = nx.Graph()
+    graph.add_nodes_from((i, {"symbol": "C", "position": tuple(p)}) for i, p in enumerate(frame["positions"]))
+    trajectory = {"frames": [frame], "frequencies": [100.0]}
     reference_path = tmp_path / "reference.xyz"
-    with patch("xyzrender.gif.render_vibration_gif") as worker:
+    with (
+        patch("graphrc.load_trajectory", return_value=trajectory),
+        patch("graphrc.run_vib_analysis", return_value={"graph": {"ts_graph": graph}, "trajectory": trajectory}),
+        patch("xyzrender.gif._render_vibration_gif") as worker,
+    ):
         render_gif(
-            STRUCTURES / "methanol.out",
+            source,
             gif_vib=0 if normal_mode else None,
             gif_ts=not normal_mode,
             ref=reference_path,
             output=tmp_path / "first.gif",
         )
         assert reference_path.is_file()
-        saved = worker.call_args.kwargs["reference_graph"]
-        assert saved is not None
+        saved = worker.call_args.kwargs["mol"].graph
         saved_positions = np.array([d["position"] for _, d in saved.nodes(data=True)])
         render_gif(
-            STRUCTURES / "methanol.out",
+            source,
             gif_vib=0 if normal_mode else None,
             gif_ts=not normal_mode,
             ref=reference_path,
             orient=False,
             output=tmp_path / "second.gif",
         )
-        loaded = worker.call_args.kwargs["reference_graph"]
-        assert loaded is not None
+        loaded = worker.call_args.kwargs["mol"].graph
         np.testing.assert_allclose([d["position"] for _, d in loaded.nodes(data=True)], saved_positions, atol=1e-6)
         assert worker.call_args.kwargs["config"].auto_orient is False
 
@@ -1469,7 +1652,11 @@ def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
     """Visible cell corners follow the atom pivot for either rotation policy."""
     from itertools import product
 
-    from xyzrender.gif import _axis_angle_matrix, _fixed_viewport, _rotation_axis
+    import networkx as nx
+
+    from xyzrender.config import bind_appearance
+    from xyzrender.gif import _axis_angle_matrix, _frame_center, _rotation_axis
+    from xyzrender.renderer import animation_viewport, drawing_scene, fit_scene, scene_bounds
     from xyzrender.types import CellData, RenderConfig
 
     frames = [
@@ -1480,60 +1667,101 @@ def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
     corners = cell.cell_origin + np.array(list(product((0, 1), repeat=3))) @ cell.lattice
     axis, _sign = _rotation_axis(axis_name)
     reference = frames[0] if fixed_pivot else None
-    cfg = _fixed_viewport(frames, RenderConfig(cell_data=cell), rotation_axis=axis, reference_frame=reference)
-    assert cfg.fixed_span is not None
-    assert cfg.fixed_center is not None
+    expected_center = (
+        np.asarray(reference["positions"]).mean(axis=0)
+        if reference
+        else np.mean([frame["positions"] for frame in frames], axis=(0, 1))
+    )
+    center = _frame_center(frames, RenderConfig(cell_data=cell), rotation_axis=axis, reference_frame=reference)
+    np.testing.assert_allclose(center, expected_center[:2])
+    bounds = []
+    for frame in frames:
+        graph = nx.Graph()
+        graph.add_nodes_from((i, {"symbol": "C", "position": p}) for i, p in enumerate(frame["positions"]))
+        cfg = RenderConfig(cell_data=cell)
+        scene = drawing_scene(graph, cfg, bind_appearance(graph, cfg))
+        pivot = (
+            np.asarray(reference["positions"], dtype=float).mean(axis=0)
+            if reference
+            else np.asarray(frame["positions"], dtype=float).mean(axis=0)
+        )
+        bounds.append(scene_bounds(scene, rotation_axis=axis, rotation_center=pivot))
+    span, fitted_center = animation_viewport(bounds, center)
+    cfg.fixed_span, cfg.fixed_center = span, fitted_center
+    scale, _cx, _cy, width, height = fit_scene(scene)
+    assert width == height == cfg.canvas_size
     for frame in frames:
         positions = np.asarray(frame["positions"])
         pivot = np.asarray(reference["positions"]).mean(axis=0) if reference else positions.mean(axis=0)
         bound = np.vstack((positions, corners))
         for angle in range(0, 360, 5):
             rotated = (bound - pivot) @ _axis_angle_matrix(axis, angle).T + pivot
-            extent = np.abs(rotated[:, :2] - cfg.fixed_center).max()
-            assert extent < cfg.fixed_span / 2
+            extent = np.abs(rotated[:, :2] - fitted_center).max()
+            # A cell corner may attain the exact footprint edge; canvas padding remains outside it.
+            assert extent <= span / 2 + 1e-12
+            assert extent * scale <= width / 2 - cfg.padding + 1e-10
 
 
-def test_nci_centroid_does_not_change_rotation_pivot():
+def test_frame_motion_uses_physical_pivot_for_attached_geometry(tmp_path):
+    import pickle
     from unittest.mock import patch
 
     import networkx as nx
 
     from xyzrender.gif import _render_traj_frame
-    from xyzrender.types import RenderConfig
+    from xyzrender.renderer import drawing_scene
+    from xyzrender.types import CellData, RenderConfig, VectorArrow
 
-    positions = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+    positions = [[2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]
     graph = nx.Graph()
+    # Source diagnostics stay upstream of the serialized drawing graph.
+    graph.graph["diagnostic_callback"] = lambda: None
     graph.add_nodes_from((i, {"symbol": "C", "position": tuple(p)}) for i, p in enumerate(positions))
+    vector = VectorArrow(origin=np.array([4.0, 0.0, 0.0]), vector=np.array([1.0, 0.0, 0.0]))
+    cell = CellData(lattice=np.array([[2.0, 0.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 4.0]]))
+    cfg = RenderConfig(vectors=[vector], pore_centroids=[(4.0, 2.0, 0.0)], cell_data=cell)
 
     def decorated(source, _ncis):
         result = source.copy()
-        result.add_node(2, symbol="*", position=(1.0, 2.0, 0.0))
+        result.add_node(2, symbol="*", position=(4.0, 2.0, 0.0))
         return result
 
     with (
         patch("xyzgraph.nci.build_nci_graph", side_effect=decorated),
-        patch("xyzrender.gif.render_svg", return_value="<svg />") as render_svg,
-        patch("xyzrender.gif.svg_to_png_bytes", return_value=b"png"),
+        patch("xyzrender.gif.drawing_scene", wraps=drawing_scene) as terminal,
     ):
         _render_traj_frame(
-            (0, {"symbols": ["C", "C"], "positions": positions}),
+            (0, {"symbols": ["C", "C"], "positions": positions}, 90.0),
             graph,
-            RenderConfig(),
+            cfg,
             nci_analyzer=None,
             fixed_ncis=[],
             detect_nci_per_frame=False,
             nci_types=None,
             rotation_axis=np.array([0.0, 0.0, 1.0]),
-            rotation_sign=1.0,
-            angles=np.array([90.0]),
-            rf_vec_origins=np.empty((0, 3)),
-            rf_vec_dirs=np.empty((0, 3)),
-            frame_label=None,
+            spool_dir=str(tmp_path),
         )
-    rendered = render_svg.call_args.args[0]
+    prepared = terminal.call_args.args[0]
+    assert prepared.graph["diagnostic_callback"] is graph.graph["diagnostic_callback"]
+    np.testing.assert_array_equal([prepared.nodes[i]["position"] for i in range(3)], [*positions, [4, 2, 0]])
+    np.testing.assert_array_equal([graph.nodes[i]["position"] for i in range(2)], positions)
+    with (tmp_path / "0.pickle").open("rb") as source:
+        scene = pickle.load(source)
+    rendered = scene.graph
+    assert set(rendered.graph) == {"aromatic_rings"}
     np.testing.assert_allclose(
-        [rendered.nodes[i]["position"] for i in range(3)], [[0, -1, 0], [0, 1, 0], [-2, 1, 0]], atol=1e-12
+        [rendered.nodes[i]["position"] for i in range(3)], [[3, -1, 0], [3, 1, 0], [1, 1, 0]], atol=1e-12
     )
+    np.testing.assert_allclose(scene.config.vectors[0].origin, [3, 1, 0], atol=1e-12)
+    np.testing.assert_allclose(scene.config.vectors[0].vector, [0, 1, 0], atol=1e-12)
+    np.testing.assert_allclose(scene.config.pore_centroids, [[1, 1, 0]], atol=1e-12)
+    np.testing.assert_allclose(scene.config.cell_data.lattice, [[0, 2, 0], [-3, 1, 0], [0, 0, 4]], atol=1e-12)
+    np.testing.assert_allclose(scene.config.cell_data.cell_origin, [3, -3, 0], atol=1e-12)
+    assert scene.config.vectors[0] is not vector
+    np.testing.assert_array_equal(vector.origin, [4, 0, 0])
+    np.testing.assert_array_equal(vector.vector, [1, 0, 0])
+    np.testing.assert_array_equal(cell.cell_origin, [0, 0, 0])
+    assert cfg.pore_centroids == [(4.0, 2.0, 0.0)]
 
 
 @pytest.mark.parametrize(("width", "background"), [(240, None), (800, "#ffffff")])
@@ -1576,7 +1804,6 @@ def test_frequency_label_header_preserves_entire_wide_frame(width, background):
 
 
 def test_missing_bond_maps_render_in_rotation_and_rebuilt_trajectory_frames(tmp_path, monkeypatch):
-    import copy
     from io import BytesIO
     from xml.etree import ElementTree as ET
 
@@ -1588,23 +1815,15 @@ def test_missing_bond_maps_render_in_rotation_and_rebuilt_trajectory_frames(tmp_
     from xyzrender.types import RenderConfig
 
     svgs = []
-    original_render = gif.render_svg
+    original_render = gif._paint_svg
 
     def record_svg(*args, **kwargs):
         svg = original_render(*args, **kwargs)
         svgs.append(svg)
         return svg
 
-    def serial(worker, items, total):
-        pngs = [b""] * total
-        for item in items:
-            owned_worker, owned_item = copy.deepcopy((worker, item))
-            idx, png = owned_worker(owned_item)
-            pngs[idx] = png
-        return pngs
-
-    monkeypatch.setattr(gif, "render_svg", record_svg)
-    monkeypatch.setattr(gif, "_parallel_render", serial)
+    monkeypatch.setattr(gif, "_paint_svg", record_svg)
+    monkeypatch.setattr(gif, "_collect_jobs", _serial_jobs)
     path = tmp_path / "separated.xyz"
     frame = "3\nseparated\nH 0 6 0\nC -2 0 0\nO 2 0 0\n"
     path.write_text(frame * 2)
@@ -1632,6 +1851,59 @@ def test_missing_bond_maps_render_in_rotation_and_rebuilt_trajectory_frames(tmp_
         pixels = np.asarray(image, dtype=int)
         assert np.abs(pixels - (r, g, b)).sum(axis=2).min() < 60
     assert not mol.graph.edges
+
+
+@pytest.mark.parametrize("mode", ["trajectory", "manual_ts"])
+def test_dynamic_global_bond_requests_render_without_changing_source(tmp_path, monkeypatch, mode):
+    from xml.etree import ElementTree as ET
+
+    import networkx as nx
+
+    from xyzrender import gif, load, render_gif
+
+    path = tmp_path / "water-helium.xyz"
+    path.write_text("4\nwater and helium\nO 0 0 0\nH .96 0 0\nH -.24 .93 0\nHe .96 3.5 0\n" * 2)
+    mol = load(path, trajectory=mode == "trajectory", vibration_mode=0 if mode == "manual_ts" else None)
+    assert set(mol.graph.edges) == {(0, 1), (0, 2)}
+    before = mol.copy()
+    sources = mol._trajectory_sources if mol._vibration is None else mol._vibration.sources
+    source_atoms = copy.deepcopy([source.data.atoms for source in sources])
+    svgs = []
+    paint = gif._paint_svg
+
+    def capture(scene, **kwargs):
+        svg = paint(scene, **kwargs)
+        svgs.append(svg)
+        return svg
+
+    monkeypatch.setattr(gif, "_paint_svg", capture)
+    monkeypatch.setattr(gif, "_collect_jobs", _serial_jobs)
+    monkeypatch.setattr(gif, "svg_to_png_bytes", lambda *_args, **_kwargs: b"png")
+    monkeypatch.setattr(gif, "_stitch_gif", lambda *_args: None)
+    render_gif(
+        mol,
+        gif_trj=mode == "trajectory",
+        gif_ts=mode == "manual_ts",
+        trj_bonds=mode == "trajectory",
+        ts_bonds=[],
+        orient=False,
+        gradient=False,
+        fog=False,
+        canvas_size=160,
+        bond_outline_width=0,
+        hy=True,
+        unbond=["1-2"],
+        bond=["2-4"],
+        output=tmp_path / "display.gif",
+    )
+
+    assert len(svgs) == 2
+    for svg in svgs:
+        lines = [element for element in ET.fromstring(svg).iter() if element.tag.endswith("}line")]
+        assert any(line.get("x1") == line.get("x2") for line in lines), svg  # new vertical H-He bond
+        assert not any(line.get("y1") == line.get("y2") for line in lines)  # removed horizontal O-H bond
+    assert nx.utils.graphs_equal(mol.graph, before.graph)
+    assert [source.data.atoms for source in sources] == source_atoms
 
 
 @pytest.mark.parametrize("bond_map", [{(0, 1): 0.5}, {}])

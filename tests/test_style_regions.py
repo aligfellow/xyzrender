@@ -12,6 +12,7 @@ import pytest
 
 from xyzrender import load, render
 from xyzrender.colors import Color, get_color, resolve_color
+from xyzrender.selectors import original_index_map
 from xyzrender.types import OverlayConfig, RenderConfig, StyleRegion
 from xyzrender.utils import parse_atom_indices
 
@@ -183,13 +184,45 @@ class TestDashAndWidthTuning:
 
 
 class TestCylinderShading:
-    def test_gradient_uses_three_stops(self, caffeine):
-        """Cylinder shading should use 3-stop gradient (lo->hi->lo)."""
-        svg = str(render(caffeine, bond_gradient=True, fog=False, orient=False))
-        grad_match = re.search(r"<linearGradient[^>]*>(.*?)</linearGradient>", svg)
-        assert grad_match is not None
-        stops = grad_match.group(1).count("stop offset")
-        assert stops == 3
+    def test_gradient_uses_three_stops(self):
+        """Each region keeps its lo/hi/lo shading regardless of paint order."""
+        from dataclasses import replace
+        from xml.etree import ElementTree as ET
+
+        import networkx as nx
+
+        from xyzrender.types import Molecule
+
+        cfg = RenderConfig(
+            atom_scale=0.3,
+            bond_width=14,
+            bond_color="#477fb3",
+            bond_gradient=True,
+            bond_color_by_element=False,
+        )
+        regions: list[tuple[str | list[int], str | RenderConfig]] = [
+            ("1-2", replace(cfg, bond_gradient_strength=0.05)),
+            ("3-4", replace(cfg, bond_gradient_strength=0.85)),
+        ]
+        results = []
+        for depths in [(-1.0, 1.0), (1.0, -1.0)]:
+            graph = nx.Graph()
+            for node, x in enumerate((-3.0, -1.0, 1.0, 3.0)):
+                graph.add_node(node, symbol="C", position=(x, 0.0, depths[node // 2]))
+            graph.add_edges_from([(0, 1, {"bond_order": 1.0}), (2, 3, {"bond_order": 1.0})])
+            svg = ET.fromstring(str(render(Molecule(graph), config=cfg, regions=regions, orient=False)))
+            middle = float(svg.attrib["viewBox"].split()[2]) / 2
+            gradients = svg.findall(".//{*}linearGradient")
+            assert len(gradients) == 2
+            by_region = {}
+            for gradient in gradients:
+                stops = [stop.attrib["stop-color"] for stop in gradient.findall("{*}stop")]
+                assert len(stops) == 3
+                assert stops[0] == stops[2] != stops[1]
+                by_region[float(gradient.attrib["x1"]) < middle] = stops
+            assert by_region[True] != by_region[False]
+            results.append(by_region)
+        assert results[0] == results[1]
 
     def test_shading_not_applied_to_dashed_bonds(self):
         """TS (dashed) bonds should not get cylinder shading."""
@@ -376,7 +409,7 @@ class TestStyleRegions:
         assert stops[0] != stops[1]
 
     def test_element_split_order_matches_bond_endpoints_when_drawn_reverse(self):
-        """Element split should stay bound to endpoints even when drawn as (high_idx -> low_idx)."""
+        """Reverse traversal preserves endpoint colors and tied-depth bond order."""
         import networkx as nx
 
         from xyzrender.renderer import render_svg
@@ -385,7 +418,9 @@ class TestStyleRegions:
         # node 0 is front (higher z), node 1 is back (lower z) so render loop draws 1->0
         g.add_node(0, symbol="O", position=[1.0, 0.0, 1.0])
         g.add_node(1, symbol="N", position=[-1.0, 0.0, 0.0])
+        g.add_node(2, symbol="C", position=[0.3, 1.3, 1.0])  # tied depth with node 0
         g.add_edge(0, 1, bond_order=1.0)
+        g.add_edge(1, 2, bond_order=1.0)
 
         cfg = RenderConfig(
             atom_scale=0.0,
@@ -397,17 +432,17 @@ class TestStyleRegions:
             fog=False,
             gradient=False,
             auto_orient=False,
-            color_overrides={"N": "#1111ff", "O": "#ff1111"},
+            color_overrides={"N": "#1111ff", "O": "#ff1111", "C": "#22dd22"},
         )
         svg = render_svg(g, cfg, _unique_ids=False)
         split_lines = [
             line
             for line in svg.split("\n")
             if "<line" in line
-            and ('stroke="#1111ff"' in line or 'stroke="#ff1111"' in line)
+            and any(f'stroke="{color}"' in line for color in ("#1111ff", "#ff1111", "#22dd22"))
             and "dasharray" not in line
         ]
-        assert len(split_lines) == 2
+        assert len(split_lines) == 4
 
         # Determine colour at left-most endpoint by checking which segment touches min-x.
         segs = []
@@ -418,6 +453,7 @@ class TestStyleRegions:
             x2 = float(m.group(3))
             col = m.group(5)
             segs.append((x1, x2, col))
+        assert [col for _, _, col in segs] == ["#1111ff", "#ff1111", "#1111ff", "#22dd22"]
         min_x = min(min(x1, x2) for x1, x2, _ in segs)
         left_cols = [col for x1, x2, col in segs if abs(x1 - min_x) < 1e-6 or abs(x2 - min_x) < 1e-6]
         assert "#1111ff" in left_cols
@@ -455,7 +491,7 @@ class TestStyleRegions:
         g.add_node(1, symbol="C")
 
         cfg = RenderConfig(region_specs={"M": {"atom_scale": 5.0}})
-        _apply_style_regions(cfg, g, regions=[("Fe", "flat")])
+        _apply_style_regions(cfg, g, regions=[("Fe", "flat")], mapping=original_index_map(g, real_atoms=True))
         # Fe should get flat (gradient=False), not the preset's atom_scale=5.0
         fe_region = [r for r in cfg.style_regions if 0 in r._index_set]
         assert len(fe_region) == 1
@@ -473,11 +509,11 @@ class TestStyleRegions:
         g.add_node(1, symbol="C")
 
         cfg = RenderConfig(region_specs={"M": {"atom_scale": 5.0}})
-        _apply_style_regions(cfg, g)
+        _apply_style_regions(cfg, g, mapping=original_index_map(g, real_atoms=True))
         assert len(cfg.style_regions) == 1
         assert cfg.region_specs is None
 
-        _apply_style_regions(cfg, g)
+        _apply_style_regions(cfg, g, mapping=original_index_map(g, real_atoms=True))
         assert len(cfg.style_regions) == 1  # not doubled
 
 

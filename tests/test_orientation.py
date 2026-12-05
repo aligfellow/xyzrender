@@ -7,6 +7,7 @@ test_crystal.py, test_overlay.py, test_api.py).
 
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +16,7 @@ import networkx as nx
 import numpy as np
 import pytest
 
-from xyzrender.types import CellData
+from xyzrender.types import CellData, Molecule
 from xyzrender.utils import pca_matrix, pca_orient
 
 _STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
@@ -48,21 +49,6 @@ def _build_periodic_graph() -> tuple[nx.Graph, np.ndarray, np.ndarray]:
     return g, lattice, origin
 
 
-def _build_4atom_graph() -> nx.Graph:
-    """Asymmetric 4-atom system with distinct PCA axes."""
-    g = nx.Graph()
-    positions = [
-        ("C", (0.0, 0.0, 0.0)),
-        ("C", (3.0, 0.5, 0.1)),
-        ("O", (0.5, 1.5, -0.2)),
-        ("N", (-0.3, 0.2, 1.0)),
-    ]
-    for i, (sym, p) in enumerate(positions):
-        g.add_node(i, symbol=sym, position=p)
-    g.add_edges_from([(0, 1), (0, 2), (0, 3)])
-    return g
-
-
 def _positions(graph: nx.Graph) -> np.ndarray:
     return np.array([graph.nodes[n]["position"] for n in graph.nodes()], dtype=float)
 
@@ -92,12 +78,11 @@ def test_pca_matrix_and_pca_orient_agree():
     assert np.allclose(vt_only, vt_with_orient, atol=1e-9)
 
 
-def test_priority_pairs_influence_orientation():
-    """``pca_orient(priority_pairs=...)`` must change the result.
+def test_priority_pairs_use_full_rows_and_graph_identity():
+    """Graph node pairs bind to full position rows before the masked PCA fit."""
+    from xyzrender.align import prepare_view
+    from xyzrender.types import RenderConfig
 
-    Atoms 0 and 3 are far apart along z; without priority pairs PCA picks z
-    as least-variance.  With (0, 3) weighted, that bond is pulled into xy.
-    """
     pos = np.array(
         [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 5.0]],
         dtype=float,
@@ -105,6 +90,25 @@ def test_priority_pairs_influence_orientation():
     out_no_pp = pca_orient(pos)
     out_with_pp = pca_orient(pos, priority_pairs=[(0, 3)])
     assert not np.allclose(out_no_pp, out_with_pp, atol=1e-6)
+    positions = np.insert(pos, 1, [20.0, 40.0, 70.0], axis=0)
+    real_nodes = [0, 2, 3, 4]
+    for shared_view in (False, True):
+        for order in ((0, 1, 2, 3, 4), (4, 2, 1, 0, 3)):
+            graph = nx.Graph()
+            graph.add_nodes_from(
+                (node, {"symbol": "*" if node == 1 else "C", "position": positions[node]}) for node in order
+            )
+            graph.add_edge(0, 4, TS=True)
+            model = Molecule(graph)
+            if shared_view:
+                prepare_view(model, RenderConfig(auto_orient=True))
+            else:
+                model.orient(priority_pairs=[(0, 4)])
+            actual = np.array([graph.nodes[node]["position"] for node in real_nodes])
+            # An undirected TS edge can reverse; PCA axis signs may follow it.
+            np.testing.assert_allclose(np.abs(actual), np.abs(out_with_pp), atol=1e-10)
+            assert abs(actual[-1, 1] - actual[0, 1]) < 1e-10
+            assert list(graph) == list(order)
 
 
 # ---------------------------------------------------------------------------
@@ -263,76 +267,8 @@ def test_render_does_not_mutate_caller_molecule_graph():
 
 
 # ---------------------------------------------------------------------------
-# Static render vs GIF frame 0: the two paths use different orient functions
-# (``Molecule.orient`` vs ``gif._orient_graph``); they must leave the graph
-# in the same state.  Cheap mock-based checks first; full-render integration
-# tests for the surface cases below.
-# ---------------------------------------------------------------------------
-
-
-def test_static_orient_and_gif_orient_graph_agree_plain():
-    """``Molecule.orient()`` vs ``gif._orient_graph(g, pca_matrix(pos))`` on a
-    plain PCA orient.  If these diverge, the GIF's first frame would show
-    the molecule at a different orientation from the static SVG."""
-    from xyzrender.api import Molecule
-    from xyzrender.gif import _orient_graph
-
-    g_static = _build_4atom_graph()
-    Molecule(graph=g_static).orient()
-
-    g_gif = _build_4atom_graph()
-    _orient_graph(g_gif, pca_matrix(_positions(g_gif)), None)
-
-    assert np.allclose(_positions(g_static), _positions(g_gif), atol=1e-12)
-
-
-def test_static_orient_and_gif_orient_graph_agree_with_lattice():
-    """Same as above with a lattice: both paths must rotate ``cell_data.lattice``
-    and ``graph.graph['lattice']`` and keep them in sync."""
-    from xyzrender.api import Molecule
-    from xyzrender.gif import _orient_graph
-
-    g_static, lat, _ = _build_periodic_graph()
-    mol = Molecule(graph=g_static, cell_data=CellData(lattice=lat.copy()))
-    mol.orient()
-
-    g_gif, lat_gif, _ = _build_periodic_graph()
-    cd_gif = CellData(lattice=lat_gif.copy())
-    _orient_graph(g_gif, pca_matrix(_positions(g_gif)), cd_gif)
-
-    assert np.allclose(_positions(g_static), _positions(g_gif), atol=1e-12)
-    assert mol.lattice is not None
-    assert np.allclose(mol.lattice, cd_gif.lattice, atol=1e-12)
-    assert np.allclose(g_static.graph["lattice"], g_gif.graph["lattice"], atol=1e-12)
-
-
-def test_static_orient_and_gif_orient_with_mo_tilt_agree():
-    """The MO -30° tilt block in render_rotation_gif must match
-    ``Molecule.orient(tilt_degrees=-30)``."""
-    from xyzrender.api import Molecule
-    from xyzrender.gif import _orient_graph
-
-    g_static = _build_4atom_graph()
-    Molecule(graph=g_static).orient(tilt_degrees=-30.0)
-
-    # Replicate the GIF path: PCA via _orient_graph, then the manual tilt
-    # block at gif.py:326-333.
-    g_gif = _build_4atom_graph()
-    _orient_graph(g_gif, pca_matrix(_positions(g_gif)), None)
-    theta = np.radians(-30.0)
-    c, s = np.cos(theta), np.sin(theta)
-    rx = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
-    pos = _positions(g_gif) @ rx.T
-    for i, nid in enumerate(g_gif.nodes()):
-        g_gif.nodes[nid]["position"] = tuple(pos[i].tolist())
-
-    assert np.allclose(_positions(g_static), _positions(g_gif), atol=1e-12)
-
-
-# ---------------------------------------------------------------------------
 # Integration: static render vs GIF frame 0 (full pipeline, ~0.5s each).
-# Catches orchestration-layer bugs that the mock checks above can't —
-# e.g. the path-based render_gif silently dropping cube_data.
+# Covers applicable surface/overlay view policies through actual consumers.
 # ---------------------------------------------------------------------------
 
 _CIRCLE_CXY = re.compile(r'<circle\s+cx="([\d.\-]+)"\s+cy="([\d.\-]+)"')
@@ -369,16 +305,17 @@ def _capture_gif_frame_svg(mol_path: str, **render_gif_kw) -> str:
         captured.append(svg)
         return b""
 
-    def _serial(worker, items, total):
-        results = [b""] * total
+    def _serial(_pool, worker, items, total):
+        results = [None] * total
         for item in items:
-            idx, png = worker(item)
-            results[idx] = png
+            owned_worker, owned_item = copy.deepcopy((worker, item))
+            idx, value = owned_worker(owned_item)
+            results[idx] = value
         return results
 
     with (
         patch("xyzrender.gif.svg_to_png_bytes", side_effect=_capture),
-        patch("xyzrender.gif._parallel_render", side_effect=_serial),
+        patch("xyzrender.gif._collect_jobs", side_effect=_serial),
         patch("xyzrender.gif._stitch_gif", lambda *a, **kw: None),
     ):
         render_gif(mol_path, gif_rot="y", rot_frames=1, output="/tmp/_unused.gif", **render_gif_kw)

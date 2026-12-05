@@ -174,8 +174,8 @@ Fine-grained overlay style (`atom_stroke_width`, `atom_stroke_color`, `bond_colo
 | Flag | Description |
 |------|-------------|
 | `--measure [TYPE...]` | Print bond measurements to stdout (`d`, `a`, `t`; combine or omit for all) |
-| `--idx [FMT]` | Atom index labels in SVG (`sn` = C1, default; `s` = C; `n` = 1) |
-| `-l TOKEN...` | Inline SVG annotation (repeatable); 1-based indices |
+| `--idx [FMT]` | Atom index labels in static and applicable GIF output (`sn` = C1, default; `s` = C; `n` = 1) |
+| `-l TOKEN...` | Inline annotation in static and applicable GIF output (repeatable); 1-based source atom indices; GIF values remain reference snapshots |
 | `--label FILE` | Bulk annotation file (same syntax as `-l`) |
 | `--label-size PT` | Label font size (overrides preset) |
 | `--stereo [CLASSES]` | Stereochemistry labels from 3D geometry. Optional comma-separated class filter: `point`, `ez`, `axis`, `plane`, `helix`. Omit to show all |

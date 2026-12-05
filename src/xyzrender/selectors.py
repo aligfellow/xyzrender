@@ -15,6 +15,25 @@ from xyzgraph import DATA
 if TYPE_CHECKING:
     import networkx as nx
 
+_ORIGINAL_INDEX_ATTR = "_xyzrender_original_index"
+
+
+def original_index_map(graph: nx.Graph, *, real_atoms: bool = False) -> dict[int, int] | None:
+    """Map original zero-based scalar labels to actual graph node IDs.
+
+    Return None when no original labels are present. Scalar duplicate labels
+    keep the last node; set-valued selectors retain every match. ``real_atoms``
+    only excludes dummy nodes from this lookup.
+    """
+    if not any(_ORIGINAL_INDEX_ATTR in data for _, data in graph.nodes(data=True)):
+        return None
+    return {
+        int(data.get(_ORIGINAL_INDEX_ATTR, node)): node
+        for node, data in graph.nodes(data=True)
+        if not real_atoms or data.get("symbol", "") != "*"
+    }
+
+
 # ---------------------------------------------------------------------------
 # Category definitions
 # ---------------------------------------------------------------------------
@@ -164,8 +183,8 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
             wanted = set(range(int(a) - 1, int(b)))
         else:
             wanted = {int(stripped) - 1}
-        if any("_xyzrender_original_index" in data for _, data in graph.nodes(data=True)):
-            return {nid for nid, data in graph.nodes(data=True) if data.get("_xyzrender_original_index", nid) in wanted}
+        if any(_ORIGINAL_INDEX_ATTR in data for _, data in graph.nodes(data=True)):
+            return {nid for nid, data in graph.nodes(data=True) if data.get(_ORIGINAL_INDEX_ATTR, nid) in wanted}
         return wanted
     # Category / element
     norm = normalize_token(spec)
