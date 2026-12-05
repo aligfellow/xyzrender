@@ -36,6 +36,8 @@ Full flag reference for `xyzrender`. See also `xyzrender --help`.
 | `-B`, `--background` | Background color |
 | `-t`, `--transparent` | Transparent background |
 | `--grad` / `--no-grad` | Radial gradient toggle |
+| `--gradient smooth\|bands` | Select the atom shading mode |
+| `--gradient-bands N` | Set the band count (at least 2; default: 3) |
 | `--atom-gradient-strength` | Atom gradient strength (default: 1.0) |
 | `--bond-gradient` / `--no-bond-gradient` | Cylinder shading on bonds (3D tube look) |
 | `--bond-gradient-strength` | Bond cylinder gradient strength (default: 0.3) |

@@ -101,13 +101,28 @@ def test_full_help():
     assert "--igmh-surf" not in result.stdout
 
 
-@pytest.mark.skipif(not _CAFFEINE.exists(), reason="fixture not found")
-def test_basic_render(tmp_path):
+@pytest.mark.parametrize(
+    ("flags", "stops"),
+    [
+        ((), 6),
+        (("--gradient", "bands", "--gradient-bands", "2"), 4),
+        (("--gradient=bands", "--gradient-bands", "4"), 8),
+        (("--grad",), 3),
+        (("--no-grad",), 0),
+    ],
+)
+def test_basic_render(tmp_path, flags, stops):
+    from xml.etree import ElementTree as ET
+
+    source = tmp_path / "atom.xyz"
+    source.write_text("1\ncarbon\nC 0 0 0\n")
     out = tmp_path / "test.svg"
-    result = _run_cli(str(_CAFFEINE), "-o", str(out))
+    result = _run_cli(*flags, str(source), "--config", "cartoon", "-o", str(out))
     assert result.returncode == 0
-    assert out.exists()
-    assert out.read_text().startswith("<?xml") or out.read_text().startswith("<svg")
+    root = ET.fromstring(out.read_text())
+    gradients = root.findall(".//{*}radialGradient")
+    assert len(root.findall(".//{*}circle")) == 1
+    assert [len(gradient) for gradient in gradients] == ([stops] if stops else [])
 
 
 def test_nci_flag_accepts_optional_type_groups(tmp_path):
@@ -250,6 +265,10 @@ def test_gif_vib_dispatches_options(monkeypatch, tmp_path, mode, no_hy):
         "--vib-scale",
         "2.5",
         "--vib-label",
+        "--gradient",
+        "bands",
+        "--gradient-bands",
+        "4",
         "-o",
         str(tmp_path / "mode.svg"),
         "-go",
@@ -259,9 +278,12 @@ def test_gif_vib_dispatches_options(monkeypatch, tmp_path, mode, no_hy):
         argv.append("--no-hy")
     monkeypatch.setattr(sys, "argv", argv)
 
-    with patch.object(api, "render"), patch.object(api, "render_gif") as mock_gif:
+    with patch.object(api, "render") as mock_static, patch.object(api, "render_gif") as mock_gif:
         main()
 
+    for call in (mock_static.call_args, mock_gif.call_args):
+        assert call.kwargs["config"].gradient == "bands"
+        assert call.kwargs["config"].gradient_bands == 4
     assert mock_gif.call_args.kwargs["gif_vib"] == mode
     assert mock_gif.call_args.kwargs["vib_scale"] == 2.5
     assert mock_gif.call_args.kwargs["vib_label"] is True
