@@ -77,6 +77,8 @@ Styling:
   -a F / -b F             Atom scale / Bond width
   -B COLOR / -t           Background colour / transparent
   --grad / --no-grad      Atom gradients on/off
+  --gradient MODE        Atom shading: smooth or bands
+  --gradient-bands N     Number of bands (default: 3)
   --fog / --no-fog        Depth fog on/off
   --dof                   Depth of field - blur "back" atoms (not bonds)
   --glow ATOMS            Add blurred glow under selected atoms
@@ -240,6 +242,8 @@ def main() -> None:
         "-hlS", "--saturation-shift-factor", type=float, default=None, help="Saturation gradient contrast"
     )
     style_g.add_argument("--grad", action=argparse.BooleanOptionalAction, default=None, help="Radial gradients")
+    style_g.add_argument("--gradient", dest="grad", choices=("smooth", "bands"), help="Atom shading mode")
+    style_g.add_argument("--gradient-bands", type=int, default=None, metavar="N", help="Number of shading bands")
     style_g.add_argument("-F", "--fog-strength", type=float, default=None, help="Fog strength")
     style_g.add_argument("--fog-color", default=None, help="Fog tint (default: derived from the background)")
     style_g.add_argument("--vdw-opacity", type=float, default=None, help="VdW sphere opacity")
@@ -1069,6 +1073,7 @@ def main() -> None:
         background=args.background,
         transparent=args.transparent,
         gradient=args.grad,
+        gradient_bands=args.gradient_bands,
         hue_shift_factor=args.hue_shift_factor,
         light_shift_factor=args.light_shift_factor,
         saturation_shift_factor=args.saturation_shift_factor,

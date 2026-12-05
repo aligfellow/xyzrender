@@ -65,8 +65,8 @@ original colour. Interlocking spheres use rounded bands within their silhouette.
 
 Presets and style regions accept both settings. Regions control primary atoms;
 the VdW overlay uses the scene's gradient settings and `vdw_gradient_strength`.
-Bond shading is independent. For CLI use, select `--config cartoon` or use a
-JSON config such as `{"gradient": "bands", "gradient_bands": 4}`.
+Bond shading is independent. For CLI use, select `--config cartoon` or
+`--config vdw --gradient bands`. Use `--gradient-bands 4` to change the count.
 
 ## Custom presets (JSON)
 
@@ -267,6 +267,8 @@ If no `-o` is given, output defaults to `{input_basename}.svg`.
 | `-B`, `--background` | Background color (hex or named, default: `#ffffff`) |
 | `-t`, `--transparent` | Transparent background |
 | `--grad` / `--no-grad` | Toggle radial gradients |
+| `--gradient smooth\|bands` | Select the atom shading mode |
+| `--gradient-bands N` | Set the band count (at least 2; default: 3) |
 | `--atom-gradient-strength` | Atom gradient strength (default: 1.0) |
 | `--bond-gradient-strength` | Bond cylinder gradient strength (default: 0.3) |
 | `--vdw-gradient-strength` | vdW sphere gradient strength (default: 1.6) |
