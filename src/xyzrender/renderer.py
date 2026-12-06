@@ -194,7 +194,7 @@ def scene_bounds(
     positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
     atoms = [data[ATOM_APPEARANCE] for _, data in graph.nodes(data=True)]
     ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
-    _, solid_nodes = _drawing_bonds(scene)
+    bonds, solid_nodes = _drawing_bonds(scene)
     glyphs = (
         _atom_glyph(data, cfg, ref_scale, has_solid_bond=node in solid_nodes) for node, data in graph.nodes(data=True)
     )
@@ -203,8 +203,7 @@ def scene_bounds(
         atom_pad,
         max((atom.vdw_radius + atom.vdw_stroke_width / (2 * ref_scale) for atom in atoms if atom.vdw), default=0.0),
     )
-    for _, _, edge in graph.edges(data=True):
-        bond = edge[BOND_APPEARANCE]
+    for _, _, bond in bonds:
         half_width = bond.width / 2
         if bond.style == BondStyle.DASHED:
             half_width *= max(1.0, bond.config.ts_width)

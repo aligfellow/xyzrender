@@ -174,6 +174,22 @@ def test_primary_and_vdw_overlay_footprints_both_fit(overrides, atom_scale):
         assert 0 <= y - extent <= y + extent <= height
 
 
+def test_hidden_bonds_do_not_change_fitting():
+    import networkx as nx
+
+    from xyzrender.renderer import render_svg
+    from xyzrender.types import RenderConfig
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(-2.0, 0.0, 0.0))
+    graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
+    graph.add_edge(0, 1, bond_order=3.0)
+    cfg = RenderConfig(hide_bonds=True, bond_width=100, bond_gap=3, auto_orient=False)
+    hidden = render_svg(graph, cfg, _unique_ids=False)
+    graph.remove_edge(0, 1)
+    assert hidden == render_svg(graph, cfg, _unique_ids=False)
+
+
 @pytest.mark.parametrize("fog", [False, True])
 @pytest.mark.parametrize(
     ("gradient", "local_style"),

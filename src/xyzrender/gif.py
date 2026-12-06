@@ -626,6 +626,7 @@ def _render_rotation_gif(
     """Prepare each rotated scene once, then fit and paint the shared viewport."""
     graph, config = scene.model.graph, scene.config
     positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+    # Rotation retains all prepared sites in its pivot, including generated centroids.
     pivot = positions.mean(axis=0)
     lattice = config.cell_data.lattice if config.cell_data is not None else None
     axis_vec, axis_sign = _rotation_axis(axis, lattice=lattice)
@@ -648,6 +649,7 @@ def _render_rotation_gif(
         _render_rot_frame,
         scene=drawing_scene(graph, config, scene.legend),
         rotation_axis=axis_vec,
+        rotation_center=pivot,
         surfaces=surfaces,
         surface_caches=surface_caches,
     )
@@ -948,23 +950,23 @@ def _render_rot_frame(
     *,
     scene: DrawingScene,
     rotation_axis: np.ndarray,
+    rotation_center: np.ndarray,
     surfaces: tuple[BoundSurface, ...],
     surface_caches: tuple[dict, ...],
     spool_dir: str,
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
     """Prepare one owned rotation task; parent inputs are never restored/reset."""
     idx, angle = idx_angle
-    pivot = np.array([data["position"] for _, data in scene.graph.nodes(data=True)], dtype=float).mean(axis=0)
     frame_cfg = copy.copy(scene.config)
     frame_cfg.cell_data = copy.deepcopy(scene.config.cell_data)
     scene = DrawingScene(scene.graph, frame_cfg, scene.legend)
-    return _project_frame(
+    return _prepare_frame(
         idx,
         scene,
         spool_dir=spool_dir,
         rotation_axis=rotation_axis,
         angle=angle,
-        rotation_center=pivot,
+        rotation_center=rotation_center,
         surfaces=surfaces,
         surface_caches=surface_caches,
     )
@@ -1045,7 +1047,7 @@ def _paint_frame(
     return idx, png
 
 
-def _project_frame(
+def _prepare_frame(
     idx: int,
     scene: DrawingScene,
     *,
@@ -1094,7 +1096,7 @@ def _render_diffuse_frame(
         )
     if "hull_opacity_factor" in frame and config.show_convex_hull:
         frame_config.hull_opacity = config.hull_opacity * frame["hull_opacity_factor"]
-    return _project_frame(
+    return _prepare_frame(
         idx,
         DrawingScene(graph, frame_config, scene.legend),
         rotation_axis=rotation_axis,
@@ -1155,7 +1157,7 @@ def _render_traj_frame(
     scene = drawing_scene(render_graph, frame_config, legend)
     # Generated NCI centroids do not change the physical frame pivot.
     center = np.asarray(positions, dtype=float).mean(axis=0) if rotation_center is None else rotation_center
-    return _project_frame(
+    return _prepare_frame(
         idx,
         scene,
         rotation_axis=rotation_axis,

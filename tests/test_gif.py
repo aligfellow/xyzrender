@@ -936,7 +936,7 @@ def test_render_trajectory_frame_filters_detected_nci_types(tmp_path):
 
     with (
         patch("xyzgraph.nci.build_nci_graph", side_effect=_build),
-        patch("xyzrender.gif._project_frame"),
+        patch("xyzrender.gif._prepare_frame"),
     ):
         _render_traj_frame(
             (0, frame, None),
