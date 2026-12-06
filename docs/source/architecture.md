@@ -45,6 +45,18 @@ such as suppressing bond orders for periodic/ensemble rendering, apply to both
 parent and region styles after binding. Projection does not reinterpret these
 decisions.
 
+Fitting and paint consume the same bound atom and bond widths, including local
+regions and structure overrides. A global width does not disable a positive
+local bond width or an outline-only bond. Fitting reuses the drawable bond
+selection; hidden bonds contribute no bond-width padding. Static and full-orbit GIF fits use `scene_bounds`; its padding
+is conservative and retains hidden atoms, rather than measuring text or glow.
+Primary atoms and selected VdW overlays both contribute to the footprint. The
+overlay's independent outline width is bound once, retaining its global fallback.
+Ball-and-stick outlines can precede atom discs; skeletal bonds have one emission
+phase, independently of the configured atom scale.
+An atom fill requests its SVG material when drawn. Only requested circle
+materials receive shared definitions; interlock polygons keep their own geometry.
+
 The retained values describe different data, rather than successive validity flags:
 
 | Value | Responsibility |
@@ -78,10 +90,10 @@ frame producers retain their own geometry ownership. This ownership boundary
 precedes style validation; an invalid request can therefore fail during copying
 before a later style error is reported.
 
-Raw compatibility entries have narrower contracts. `renderer.render_svg` copies
-the graph but can update a supplied cell and pore centroids. Raw rotation/diffuse
-adapters apply their automatic view to the supplied graph/cell before copying
-the graph. Public `compute_*_surface` helpers mutate the supplied model/config.
+Raw SVG, rotation and diffuse entrypoints also own their working graph/config
+before applying a view. Callers that need changed coordinates should orient
+explicitly. `compute_*_surface` helpers intentionally store results on the
+supplied model/config.
 Raw vibration/trajectory adapters admit their limited file/frame inputs through
 shared producers; they do not provide every API load or feature option.
 
@@ -91,6 +103,12 @@ Static, rotation/bounce and diffuse use the fixed-scene finisher. Fixed motion
 binds appearance once, then moves drawing geometry. Diffuse motion additionally
 deforms display atoms and fades bonds; its reference cell and fixed companions
 do not become a nonrigid physical simulation.
+
+Frame preparation stores the exact scene whose footprint was measured; painting
+consumes that scene without repeating scientific work. Fixed rotation reuses
+its admitted pivot. Disk spooling bounds accumulated scene/contour storage,
+not total RAM: source frames, concurrent workers and compressed PNGs remain in
+memory, and Pillow retains normalized/delta frames while encoding.
 
 Trajectory/vibration modes need actual frame chemistry/contact work before
 drawing. They retain explicit centering policies: normal modes use the equilibrium

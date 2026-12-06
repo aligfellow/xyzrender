@@ -112,7 +112,7 @@ Preset JSON carries the same shape — drop it in your custom preset to apply ev
 
 ### Full config on the overlay
 
-For `RenderConfig` fields that don't have a dedicated `--overlay-*` CLI shortcut (`atom_gradient_strength`, `bond_gap`, `fog`, `skeletal_style`, `bond_color_by_element`, ...), set `overlay.config` to a full `RenderConfig` and the renderer applies it to the overlay atoms via the same machinery as style regions. Scalar shortcuts above still win over whatever `config` sets.
+For atom/bond fields without a dedicated `--overlay-*` shortcut (`atom_gradient_strength`, `bond_gap`, `skeletal_style`, `bond_color_by_element`, ...), set `overlay.config` to a full `RenderConfig`. It styles the overlay through the same machinery as style regions. Scalar shortcuts above still win. Fog, background, canvas and surfaces remain global on the primary config.
 
 ```python
 from xyzrender import load, render, OverlayConfig, build_config
@@ -127,7 +127,7 @@ render(
 )
 ```
 
-Preset JSON supports the same via a nested `"config"` block — anything the main presets accept is valid here:
+Preset JSON accepts a preset name, JSON path or mapping in the nested `"config"` block. These use the same defaults as `build_config()`; the mapping defines a complete local style, rather than patching the primary style. A supplied `RenderConfig` retains its existing values.
 
 ```json
 {

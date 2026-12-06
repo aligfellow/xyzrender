@@ -256,6 +256,9 @@ If you find yourself repeating the same `--config + flag` combination across man
    Periodic and ensemble modes disable bond orders in all regions as well as the
    parent. An explicit `OverlayConfig` replaces the whole overlay block; use
    `dataclasses.replace(cfg.overlay, ...)` for a partial edit.
+   Nested `overlay.config` definitions use `build_config()` defaults, including
+   mappings, preset names and JSON paths. Typed configs retain their values;
+   scalar overlay shortcuts take precedence. Fog and canvas remain global.
 
    Crystal replicas and periodic ghost atoms inherit source-selected atom
    colormaps, opacity, regions, highlights, glow, VdW selection and explicit

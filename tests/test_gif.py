@@ -195,25 +195,48 @@ def test_rotation_axis_crystallographic_requires_lattice():
 
 
 # ---------------------------------------------------------------------------
-# render_rotation_gif — integration (requires cairosvg)
+# Raw GIF entry points — real output and input ownership
 # ---------------------------------------------------------------------------
 
 
-def test_render_rotation_gif(tmp_path):
-    pytest.importorskip("cairosvg", reason="cairosvg required")
-    from xyzrender.gif import render_rotation_gif
-    from xyzrender.readers import load_molecule
-    from xyzrender.types import RenderConfig
+@pytest.mark.parametrize("motion", ["rotation", "diffuse"])
+def test_raw_gif_owns_input_and_emits_requested_orientation(tmp_path, motion):
+    import networkx as nx
+    from PIL import Image
 
-    graph, _ = load_molecule(str(STRUCTURES / "caffeine.xyz"))
+    from xyzrender.gif import render_diffuse_gif, render_rotation_gif
+    from xyzrender.types import CellData, RenderConfig
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.0, -2.0, 0.0))
+    graph.add_node(1, symbol="O", position=(0.0, 2.0, 0.0))
+    graph.add_edge(0, 1, bond_order=1.0)
     graph.graph["diagnostic_callback"] = lambda: None
     graph.nodes[0]["diagnostic_callback"] = lambda: None
     graph.edges[next(iter(graph.edges))]["diagnostic_callback"] = lambda: None
-    cfg = RenderConfig(auto_orient=False)
-    out = str(tmp_path / "rot.gif")
-    render_rotation_gif(graph, cfg, out, n_frames=4, fps=5)
-    assert Path(out).exists()
-    assert Path(out).stat().st_size > 0
+    lattice, origin = np.eye(3) * 6, np.array([0.1, 0.2, 0.3])
+    cfg = RenderConfig(
+        auto_orient=True,
+        canvas_size=128,
+        cell_data=CellData(lattice=lattice.copy(), cell_origin=origin.copy()),
+        show_cell=False,
+    )
+    out = tmp_path / f"{motion}.gif"
+    if motion == "rotation":
+        render_rotation_gif(graph, cfg, str(out), n_frames=4, fps=5)
+    else:
+        render_diffuse_gif(graph, cfg, str(out), n_frames=4, fps=5, noise=0, reverse=False)
+    # The input bond is vertical; the actual first rendered frame must be horizontal after PCA.
+    with Image.open(out) as image:
+        foreground = np.any(np.asarray(image.convert("RGB")) < 200, axis=2)
+    y, x = np.where(foreground)
+    assert np.ptp(x) > 2 * np.ptp(y)
+    assert [graph.nodes[node]["position"] for node in graph] == [(0.0, -2.0, 0.0), (0.0, 2.0, 0.0)]
+    assert "lattice" not in graph.graph
+    assert cfg.cell_data is not None
+    np.testing.assert_array_equal(cfg.cell_data.lattice, lattice)
+    np.testing.assert_array_equal(cfg.cell_data.cell_origin, origin)
+    assert cfg.auto_orient is True
 
 
 # ---------------------------------------------------------------------------
@@ -1271,8 +1294,11 @@ def test_surface_requires_volume(surface, animated, tmp_path):
         renderer(_tiny_molecule(), mo=surface == "mo", dens=surface == "dens")
 
 
-def test_render_gif_rotation_owns_config_overrides(tmp_path):
-    """Per-render overrides apply without overlay and leave the supplied config owned."""
+@pytest.mark.parametrize("overlay", [False, True])
+def test_render_gif_rotation_owns_config_overrides(tmp_path, overlay):
+    """Static-style overrides and ownership survive ordinary and overlay rotations."""
+    from unittest.mock import patch
+
     from xyzrender.api import render_gif
     from xyzrender.types import RenderConfig
 
@@ -1282,11 +1308,12 @@ def test_render_gif_rotation_owns_config_overrides(tmp_path):
     cfg.hide_bonds = cfg.haptic = cfg.transparent = cfg.dof = cfg.cmap_symm = cfg.cbar = True
 
     cm_rot, captured = _capture_rotation_cfg()
-    with cm_rot:
+    with patch("xyzrender.overlay.align", side_effect=AssertionError("auto_align=False must skip alignment")), cm_rot:
         render_gif(
             mol,
             config=cfg,
             gif_rot="y",
+            overlay=mol if overlay else None,
             auto_align=False,
             hide_bonds=False,
             haptic=False,
@@ -1395,31 +1422,6 @@ def test_render_gif_rot_applies_radius_scale(tmp_path):
     bounds = scene_bounds(scene, rotation_axis=np.array([0.0, 1.0, 0.0]), rotation_center=positions.mean(axis=0))
     span, center = animation_viewport([bounds], tuple(positions.mean(axis=0)[:2]))
     assert np.abs(positions[:, :2] - center).max() + radius <= span / 2
-
-
-def test_render_gif_rot_respects_auto_align_false(tmp_path):
-    """An explicit auto_align=False must override a config-level True
-    even on the gif_rot branch (overlay path)."""
-    from unittest.mock import patch
-
-    from xyzrender.api import render_gif
-    from xyzrender.types import RenderConfig
-
-    mol = _tiny_molecule()
-    cfg = RenderConfig()
-    cfg.auto_align = True
-
-    cm_rot, captured = _capture_rotation_cfg()
-    with patch("xyzrender.api._apply_overlay", return_value=mol), cm_rot:
-        render_gif(
-            mol,
-            config=cfg,
-            gif_rot="y",
-            overlay=mol,
-            auto_align=False,
-            output=str(tmp_path / "x.gif"),
-        )
-    assert captured["cfg"].auto_align is False
 
 
 @pytest.mark.parametrize("var_atoms", [False, True])

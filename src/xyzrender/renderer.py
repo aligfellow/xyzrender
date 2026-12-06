@@ -427,20 +427,18 @@ def _banded_polygon_svg(
 
 
 def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, _unique_ids: bool = True) -> str:
-    """Render a raw graph, admitting its requested view before painting."""
+    """Own a raw graph/config and admit its requested view before painting."""
     from xyzrender.align import prepare_view
+    from xyzrender.config import build_render_config
     from xyzrender.types import Molecule
 
     cfg = config or RenderConfig()
     validate_cmap_selection(atom=cfg.atom_cmap is not None, bond=cfg.bond_cmap is not None)
-    owned = copy.copy(cfg)
-    owned.vectors = copy.deepcopy(cfg.vectors)
-    model = Molecule(graph=copy.deepcopy(graph), cell_data=cfg.cell_data)
+    owned = build_render_config(cfg, {})
+    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned.cell_data)
     capture_hydrogen_visibility(model.graph, owned)
     prepare_view(model, owned)
     legend = bind_appearance(model.graph, owned)
-    # Retain the raw entry's cell/pore updates; vector transforms stay local.
-    cfg.pore_centroids = owned.pore_centroids
     return _paint_svg(drawing_scene(model.graph, owned, legend), _log=_log, _unique_ids=_unique_ids)
 
 

@@ -15,6 +15,13 @@ def test_default_preset_has_gradient_and_fog():
     assert cfg.gradient is True
     assert cfg.gradient_bands == 3
     assert cfg.fog is True
+    banded = build_config("cartoon")
+    assert banded.gradient == "bands"
+    assert banded.gradient_bands == 3
+    assert banded.atom_interlocking is True
+    assert banded.hide_h is False
+    assert build_config("cartoon", no_hy=True).hide_h is True
+    assert build_config("cartoon", gradient=True).gradient is True
 
 
 def test_flat_preset_has_no_gradient():
@@ -93,19 +100,23 @@ def test_kwarg_overrides_preset(base_kind):
     base = "default" if base_kind == "name" else load_config("default")
     if base_kind == "typed":
         base = build_config(base)
-    cfg = build_config(base, gradient=False, gradient_bands=2, canvas_size=400, bond_color="teal", ts_dash="2,3")
+    cfg = build_config(
+        base,
+        gradient=False,
+        gradient_bands=2,
+        canvas_size=400,
+        bond_color="teal",
+        nci_color="magenta",
+        ts_color="cyan",
+        ts_dash="2,3",
+    )
     assert cfg.gradient is False
     assert cfg.gradient_bands == 2
     assert cfg.canvas_size == 400
     assert cfg.fog is True  # not overridden
-    banded = build_config("cartoon")
-    assert banded.gradient == "bands"
-    assert banded.gradient_bands == 3
-    assert banded.atom_interlocking is True
-    assert banded.hide_h is False
-    assert build_config("cartoon", no_hy=True).hide_h is True
-    assert build_config("cartoon", gradient=True).gradient is True
     assert cfg.bond_color == "#008080"
+    assert cfg.nci_color == "#ff00ff"
+    assert cfg.ts_color == "#00ffff"
     assert cfg.ts_dash == (2.0, 3.0)
     assert cfg.bond_color_by_element is False
 
@@ -148,6 +159,22 @@ def test_factory_normalizes_only_incoming_overrides_and_owns_working_state():
     assert result.annotations is not base.annotations
     assert result.style_regions is not base.style_regions
     assert base.background == "#ffffff"
+
+
+@pytest.mark.parametrize("kind", ["mapping", "name", "file", "typed"])
+def test_overlay_style_uses_public_config_defaults(kind, tmp_path):
+    definition = {"bond_gap": 0.3}
+    if kind == "name":
+        definition = "tube"
+    elif kind == "file":
+        path = tmp_path / "overlay.json"
+        path.write_text(json.dumps(definition))
+        definition = str(path)
+    elif kind == "typed":
+        definition = RenderConfig(bond_gap=0.3)
+    cfg = build_config({"overlay": {"atom_scale": 4, "config": definition}})
+    assert cfg.overlay.config == build_config(definition)
+    assert cfg.overlay.atom_scale == 4  # Scalar overrides remain separate.
 
 
 def test_named_colors_resolved_to_hex():
@@ -200,16 +227,6 @@ def test_build_config_ts_and_nci_bonds():
     pairs.clear()
     assert cfg.ts_bonds == [(0, 4)]
     assert cfg.nci_bonds == [(1, 6)]
-
-
-def test_build_config_nci_bond_color():
-    cfg = build_config("default", nci_color="magenta")
-    assert cfg.nci_color == "#ff00ff"
-
-
-def test_build_config_ts_bond_color():
-    cfg = build_config("default", ts_color="cyan")
-    assert cfg.ts_color == "#00ffff"
 
 
 def test_build_config_vdw_indices():

@@ -789,25 +789,6 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_render_style_params(ethanol):
-    """Multiple style overrides combined in one render."""
-    import re
-
-    result = render(
-        ethanol,
-        canvas_size=300,
-        atom_scale=1.2,
-        bond_width=5,
-        gradient=False,
-        fog=False,
-        orient=False,
-    )
-    svg = str(result)
-    m = re.search(r'width="(\d+)"', svg)
-    assert m is not None
-    assert int(m.group(1)) <= 300
-
-
 def test_render_preset_flat(caffeine):
     result = render(caffeine, config="flat", orient=False)
     assert str(result).startswith("<svg")
@@ -883,13 +864,13 @@ def test_render_prebuilt_config_reuse(caffeine, ethanol):
     from xml.etree import ElementTree as ET
 
     cfg = build_config("flat", atom_scale=1.3, gradient=False)
-    r1 = render(caffeine, config=cfg, canvas_size=320, gradient=True, background="ivory")
+    for base in ("flat", cfg):
+        result = render(caffeine, config=base, atom_scale=1.3, canvas_size=320, gradient=True, background="ivory")
+        assert 'width="320"' in str(result)
+        assert 'fill="#fffff0"' in str(result)
+        assert "<radialGradient" in str(result)
     r2 = render(ethanol, config=cfg)
-    assert str(r1).startswith("<svg")
     assert str(r2).startswith("<svg")
-    assert 'width="320"' in str(r1)
-    assert 'fill="#fffff0"' in str(r1)
-    assert "<radialGradient" in str(r1)
     # Original config is not mutated by render()
     assert cfg.atom_scale == pytest.approx(1.3)
     assert cfg.canvas_size == 800

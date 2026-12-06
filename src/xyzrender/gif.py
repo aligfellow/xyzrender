@@ -26,7 +26,7 @@ from xyzrender.align import (
 )
 from xyzrender.annotations import bind_annotations, remap_annotations, remap_vector_hosts
 from xyzrender.cmap import validate_cmap_selection
-from xyzrender.config import bind_appearance, capture_hydrogen_visibility
+from xyzrender.config import bind_appearance, build_render_config, capture_hydrogen_visibility
 from xyzrender.export import svg_to_png_bytes
 from xyzrender.renderer import (
     DrawingScene,
@@ -312,7 +312,7 @@ def render_vibration_gif(
     """Render a normal or transition-state vibrational mode as an animated GIF.
 
     Uses graphRC to generate the trajectory, renders each frame as SVG,
-    converts to PNG via cairosvg, and stitches the frames into a GIF.
+    converts to PNG, and stitches the frames into a GIF.
     Normal modes use ordinary topology. TS animations use graphRC's TS
     identification unless manual TS bonds are configured. ``auto_detect_ts``
     explicitly overrides either default.
@@ -570,8 +570,8 @@ def render_rotation_gif(
     If *dens_params* and *dens_cube* are provided, density contours are
     recomputed for each frame to match the rotation.
 
-    Automatic orientation updates the supplied graph and ``config.cell_data``
-    in place. Pass copies to retain their original coordinates.
+    The supplied graph and config remain unchanged. Automatic orientation
+    applies to owned geometry; read-only surface data stays shared.
     """
     validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
     # Graph-only callers register external volumes at this input edge. API
@@ -584,10 +584,9 @@ def render_rotation_gif(
         if dens_cube is mo_cube
         else _initial_surface_pose(dens_cube, graph)
     )
-    owned = copy.copy(config)
-    model = Molecule(graph=graph, cell_data=config.cell_data)
+    owned = build_render_config(config, {})
+    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned.cell_data)
     view = prepare_view(model, owned, ROTATION_VIEW, tilt_degrees=-30.0 if mo_params is not None else None)
-    model.graph = copy.deepcopy(model.graph)
     capture_hydrogen_visibility(model.graph, owned)
     legend = bind_appearance(model.graph, owned)
     if view is not None:
@@ -809,16 +808,15 @@ def render_diffuse_gif(
     stretched bonds, ``"show"`` keeps all bonds, ``"hide"`` removes them.
 
     *rotation_degrees* controls how far the molecule rotates during the
-    animation (default 180°). Only used when *rotation_axis* is set.
+    animation (default 360°). Only used when *rotation_axis* is set.
 
-    Automatic orientation updates the supplied graph and ``config.cell_data``
-    in place. Pass copies to retain their original coordinates.
+    The supplied graph and config remain unchanged. Automatic orientation
+    applies to owned geometry.
     """
     validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
-    owned = copy.copy(config)
-    model = Molecule(graph=graph, cell_data=config.cell_data)
+    owned = build_render_config(config, {})
+    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned.cell_data)
     prepare_view(model, owned, ROTATION_VIEW)
-    model.graph = copy.deepcopy(model.graph)
     owned.vectors = remap_vector_hosts(owned.vectors, {node: node for node in model.graph})
     capture_hydrogen_visibility(model.graph, owned)
     legend = bind_appearance(model.graph, owned)

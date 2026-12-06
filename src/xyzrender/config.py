@@ -251,8 +251,8 @@ def _render_config_fields(config_data: dict) -> dict:
         overlay_kw: dict = dict(overlay_raw)
         _resolve_color_fields(overlay_kw, ("color", "atom_stroke_color", "bond_color", "bond_outline_color"))
         ov_inner = overlay_kw.get("config")
-        if isinstance(ov_inner, dict):
-            overlay_kw["config"] = build_render_config(ov_inner, {})
+        if isinstance(ov_inner, (str, Mapping)):
+            overlay_kw["config"] = build_config(ov_inner)
         merged["overlay"] = OverlayConfig(**overlay_kw)
 
     # nci_mode can be a mode name ("avg", "pixel", "uniform") or a color — resolve if color
