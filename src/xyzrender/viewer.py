@@ -150,42 +150,13 @@ def orient_hkl_to_view(graph: nx.Graph, cell_data: "CellData", axis_str: str, cf
     ValueError
         If *axis_str* is not a valid 3-digit Miller index or resolves to a zero vector.
     """
-    pose = _hkl_view_pose(graph, cell_data, axis_str)
+    from xyzrender.align import hkl_view_pose
+
+    pose = hkl_view_pose(graph, cell_data, axis_str)
     pose.apply(graph, cell_data)
     if hasattr(cfg, "vectors"):
         for vec in cfg.vectors:
             vec.vector, vec.origin = pose.directions(vec.vector), pose.points(vec.origin)
-
-
-def _hkl_view_pose(graph: nx.Graph, cell_data: CellData, axis_str: str) -> RigidTransform:
-    """Resolve the HKL pose without moving geometry or losing its known matrix."""
-    hkl = axis_str.lstrip("-")
-    if not (hkl.isdigit() and len(hkl) >= 3):
-        msg = f"axis: expected a 3-digit Miller index string (e.g. '111'), got {axis_str!r}"
-        raise ValueError(msg)
-    h, k_idx, l_idx = int(hkl[0]), int(hkl[1]), int(hkl[2])
-    v = h * cell_data.lattice[0] + k_idx * cell_data.lattice[1] + l_idx * cell_data.lattice[2]
-    v_norm = float(np.linalg.norm(v))
-    if v_norm < 1e-10:
-        msg = f"axis [{hkl}] has zero length (h={h}, k={k_idx}, l={l_idx})"
-        raise ValueError(msg)
-    v = v / v_norm
-    z = np.array([0.0, 0.0, 1.0])
-    cos_a = float(np.clip(np.dot(v, z), -1.0, 1.0))
-    if abs(cos_a - 1.0) < 1e-9:
-        rot_view: np.ndarray = np.eye(3)
-    elif abs(cos_a + 1.0) < 1e-9:
-        rot_view = np.diag([1.0, -1.0, -1.0])
-    else:
-        ax = np.cross(v, z)
-        ax = ax / np.linalg.norm(ax)
-        s_a = float(np.sqrt(max(0.0, 1.0 - cos_a**2)))
-        ax_cross = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
-        rot_view = cos_a * np.eye(3) + s_a * ax_cross + (1 - cos_a) * np.outer(ax, ax)
-    node_ids = list(graph.nodes())
-    pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
-    centroid = pos.mean(axis=0)
-    return RigidTransform(rot_view, centroid, centroid)
 
 
 def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:

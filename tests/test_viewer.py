@@ -79,10 +79,9 @@ def _fractional_coords(graph) -> np.ndarray:
 
 
 def test_orient_hkl_to_view_co_rotates_cfg_vectors():
-    """Vector arrows in cfg.vectors must co-rotate with atoms+lattice
-    (regression guard for viewer.py:189-191)."""
+    """The pure HKL pose and public adapter keep atoms, cell and arrows together."""
+    from xyzrender.align import hkl_view_pose
     from xyzrender.types import CellData, RenderConfig, VectorArrow
-    from xyzrender.utils import kabsch_rotation
     from xyzrender.viewer import orient_hkl_to_view
 
     g, fractional = _triclinic_graph_with_lattice()
@@ -93,7 +92,14 @@ def test_orient_hkl_to_view_co_rotates_cfg_vectors():
     cfg.vectors = [arrow]
 
     pos_before = np.array([g.nodes[n]["position"] for n in g.nodes()], dtype=float)
-    centroid = pos_before.mean(axis=0)
+    lattice_before = cell.lattice.copy()
+    origin_before = cell.cell_origin.copy()
+    pose = hkl_view_pose(g, cell, "110")
+    assert np.array_equal([g.nodes[n]["position"] for n in g], pos_before)
+    assert np.array_equal(cell.lattice, lattice_before)
+    assert np.array_equal(cell.cell_origin, origin_before)
+    hkl_direction = pose.directions(lattice_before[0] + lattice_before[1])
+    assert np.allclose(hkl_direction / np.linalg.norm(hkl_direction), [0, 0, 1], atol=1e-9)
 
     orient_hkl_to_view(g, cell, "110", cfg)
 
@@ -102,13 +108,14 @@ def test_orient_hkl_to_view_co_rotates_cfg_vectors():
     assert np.array_equal(g.graph["lattice_origin"], cell.cell_origin)
 
     pos_after = np.array([g.nodes[n]["position"] for n in g.nodes()], dtype=float)
-    rot = kabsch_rotation(pos_before - centroid, pos_after - centroid)
+    assert np.allclose(pos_after, pose.points(pos_before), atol=1e-9)
 
-    expected_vec = rot @ np.array([1.0, 0.0, 0.0])
+    expected_vec = pose.directions(np.array([1.0, 0.0, 0.0]))
     assert np.allclose(cfg.vectors[0].vector, expected_vec, atol=1e-9), (
         f"cfg.vectors[0].vector not co-rotated — expected ≈ {expected_vec.tolist()}, "
         f"got {cfg.vectors[0].vector.tolist()}"
     )
+    assert np.allclose(cfg.vectors[0].origin, pose.points(np.zeros(3)), atol=1e-9)
 
 
 def _make_fake_viewer_output(symbols, original_pos, rot, centroid):

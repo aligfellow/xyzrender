@@ -3516,9 +3516,9 @@ def _apply_cell_config(
 
     # axis HKL: orient so [hkl] points along the viewing (+z) axis
     if axis is not None:
-        from xyzrender.viewer import _hkl_view_pose
+        from xyzrender.align import hkl_view_pose
 
-        pose = _hkl_view_pose(mol.graph, cell_data, axis)
+        pose = hkl_view_pose(mol.graph, cell_data, axis)
         apply_view(mol, cfg, pose)
 
     unit_graph = mol.graph

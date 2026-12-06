@@ -63,6 +63,8 @@ priority and minimum node count; they do not veto an explicit request because
 the model already has a view. Dynamic producers retain their actual source pose
 for cells and companions even when a new view is requested. Standalone public
 surface helpers retain their own known-view default at that input edge.
+Pure HKL pose calculation lives in `align`; the API and interactive viewer use
+that owner rather than importing view mathematics from each other.
 
 The retained values describe different data, rather than successive validity flags:
 
