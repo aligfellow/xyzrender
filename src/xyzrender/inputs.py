@@ -432,18 +432,6 @@ def is_qe_input(path: str) -> bool:
     return False
 
 
-def is_cp2k_input(path: str) -> bool:
-    """Detect whether a file is a CP2K input (has ``&FORCE_EVAL`` or ``&CELL``)."""
-    with open(path) as f:
-        for i, line in enumerate(f):
-            if i >= 80:
-                break
-            stripped = line.strip().lower()
-            if stripped in ("&force_eval", "&cell", "&coord"):
-                return True
-    return False
-
-
 def parse_cp2k_cell(path: str) -> np.ndarray | None:
     """Extract the unit cell from a CP2K input file.
 
@@ -747,13 +735,6 @@ def _fdf_value(lines: list[str], key: str, default: str = "") -> str:
     return default
 
 
-def is_siesta_input(path: str) -> bool:
-    """Detect a SIESTA FDF file."""
-    with open(path) as f:
-        text = f.read(4000).lower()
-    return "chemicalspecieslabel" in text or "atomiccoordinatesandatomicspecies" in text
-
-
 def parse_siesta_fdf(path: str) -> tuple[_Atoms, np.ndarray]:
     """Parse a SIESTA ``.fdf`` input file.
 
@@ -864,13 +845,6 @@ def _abinit_read_values(lines: list[str], key: str, count: int) -> list[float]:
 def _abinit_read_ints(lines: list[str], key: str, count: int) -> list[int]:
     """Like :func:`_abinit_read_values` but for integers."""
     return [int(v) for v in _abinit_read_values(lines, key, count)]
-
-
-def is_abinit_input(path: str) -> bool:
-    """Detect an ABINIT input file."""
-    with open(path) as f:
-        text = f.read(4000).lower()
-    return ("ntypat" in text or "znucl" in text) and ("natom" in text or "xred" in text or "xcart" in text)
 
 
 def parse_abinit_input(path: str) -> tuple[_Atoms, np.ndarray]:

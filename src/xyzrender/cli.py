@@ -1019,6 +1019,7 @@ def main() -> None:
         p.error(f"No such file or directory: {args.input!r}")
     from xyzrender import configure_logging
     from xyzrender.api import (
+        _load_overlay,
         _needs_ts_detection,
         _resolve_gif_motion,
         load,
@@ -1028,7 +1029,7 @@ def main() -> None:
         render_gif,
     )
     from xyzrender.config import load_config
-    from xyzrender.scene import _filter_molecule_atoms, _load_overlay, _output_converter
+    from xyzrender.scene import _filter_molecule_atoms, _output_converter
 
     configure_logging(verbose=True, debug=args.debug)
 

@@ -190,29 +190,45 @@ def _tile_pbc(
     )
     tiled_flat = tiled_arr.reshape(-1, 3)
     tiled_pos = list(tiled_flat)
-    tiled_src = list(np.tile(nodes, shifts.shape[0]))
 
     max_edge = max((float(np.linalg.norm(cpos_fn(u) - cpos_fn(v))) for u, v in cycle_graph.edges()), default=15.0) + 1.0
-    # Build edge set for source-node connectivity lookup.
-    src_edges = {(min(u, v), max(u, v)) for u, v in cycle_graph.edges()}
+    max_edge_sq = max_edge * max_edge
     tg = nx.Graph()
     tg.add_nodes_from(range(len(tiled_pos)))
-    # Vectorised pairwise distances for candidate pairs.
-    pos_arr = np.array(tiled_pos)
-    for i in range(len(tiled_pos)):
-        si = tiled_src[i]
-        # Only check j > i where source nodes are bonded or identical.
-        candidates = [
-            j
-            for j in range(i + 1, len(tiled_pos))
-            if tiled_src[j] == si or (min(si, tiled_src[j]), max(si, tiled_src[j])) in src_edges
-        ]
-        if not candidates:
-            continue
-        dists = np.linalg.norm(pos_arr[candidates] - pos_arr[i], axis=1)
-        for j, d in zip(candidates, dists, strict=True):
-            if 0.5 < d < max_edge:
-                tg.add_edge(i, j)
+
+    # Group tiled node indices by their unit-cell source node (27 images each).
+    n_src = len(nodes)
+    node_to_local = {n: idx for idx, n in enumerate(nodes)}
+    n_shifts = shifts.shape[0]
+    shift_offsets = np.arange(n_shifts) * n_src
+    edges: list[tuple[int, int]] = []
+
+    def _connect_images(local_u: int, local_v: int) -> None:
+        idx_u = shift_offsets + local_u
+        idx_v = shift_offsets + local_v
+        pu = tiled_flat[idx_u]
+        pv = tiled_flat[idx_v]
+        diff = pu[:, None, :] - pv[None, :, :]
+        d_sq = (diff * diff).sum(axis=-1)
+        mask = (d_sq > 0.25) & (d_sq < max_edge_sq)
+        if local_u == local_v:
+            mask &= np.triu(np.ones((n_shifts, n_shifts), dtype=bool), k=1)
+        ai, bi = np.nonzero(mask)
+        if ai.size:
+            u_arr = idx_u[ai]
+            v_arr = idx_v[bi]
+            lo = np.minimum(u_arr, v_arr).tolist()
+            hi = np.maximum(u_arr, v_arr).tolist()
+            edges.extend(zip(lo, hi, strict=True))
+
+    for local_s in range(n_src):
+        _connect_images(local_s, local_s)
+    for u, v in cycle_graph.edges():
+        _connect_images(node_to_local[u], node_to_local[v])
+    # Canonical (i < j) insertion order matches all-pairs scan so shortest-path
+    # tie-breaking in _detect_cycles is deterministic and identical.
+    edges.sort()
+    tg.add_edges_from(edges)
     logger.info("PBC-tiled net: %d nodes, %d edges", tg.number_of_nodes(), tg.number_of_edges())
     return tg, tiled_pos
 

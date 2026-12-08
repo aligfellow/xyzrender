@@ -104,7 +104,7 @@ def svg_to_tiff(svg: str, output: str, *, size: int = 800, dpi: int = 300, fit_v
     """Render SVG at target DPI and save as TIFF.
 
     Rasterises via resvg-py (preferred) or cairosvg, then converts the
-    lossless PNG bytes to LZW-compressed TIFF via Pillow.
+    lossless PNG bytes to DEFLATE-compressed TIFF via Pillow.
     """
     from io import BytesIO
 

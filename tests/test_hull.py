@@ -1298,3 +1298,24 @@ def test_render_hull_pores_preserves_unwrapped_periodic_vertices(monkeypatch):
     svg = str(xr.render(mol, hull="pores", orient=False, ghosts=False))
     # Wrapping back to unit-cell atom IDs would collapse 4 vertices to 2 and lose the polygon.
     assert len(re.findall(r"<polygon[^>]*fill-opacity", svg)) == 1
+
+
+def test_tile_pbc_canonical_edge_order():
+    """_tile_pbc inserts edges in canonical (i < j) order so shortest-path cycles are deterministic."""
+    import networkx as nx
+
+    from xyzrender.pore import _tile_pbc
+
+    g = nx.Graph()
+    pts = np.array([[1.0, 1.0, 1.0], [5.0, 1.0, 1.0], [1.0, 5.0, 1.0], [5.0, 5.0, 1.0]])
+    for i in range(4):
+        g.add_node(i)
+    for u, v in [(0, 1), (1, 3), (3, 2), (2, 0)]:
+        g.add_edge(u, v)
+
+    tg, _ = _tile_pbc(g, lambda n: pts[n], np.eye(3) * 8.0)
+    edges = [(min(u, v), max(u, v)) for u, v in tg.edges()]
+    assert edges == sorted(edges)
+    for node in tg.nodes():
+        nbs = list(tg.neighbors(node))
+        assert nbs == sorted(nbs)

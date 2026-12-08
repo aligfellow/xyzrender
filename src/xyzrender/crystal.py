@@ -93,27 +93,18 @@ def _find_bonded_pairs(
     cidx_b = ((pos_b - min_corner) / cell_size).astype(np.intp)
     cidx_a = ((pos_a - min_corner) / cell_size).astype(np.intp)
 
-    # Build B cell lookup: group B atoms by cell key
+    # Build B cell lookup: group B atoms by cell key (np.unique returns sorted keys)
     _p1, _p2 = np.intp(73856093), np.intp(19349669)
     b_keys = cidx_b[:, 0] * _p1 ^ cidx_b[:, 1] * _p2 ^ cidx_b[:, 2]
     b_order = np.argsort(b_keys)
     b_keys_sorted = b_keys[b_order]
-    uniq_keys, starts, counts = np.unique(b_keys_sorted, return_index=True, return_counts=True)
-    cell_start = dict(zip(uniq_keys.tolist(), starts.tolist(), strict=True))
-    cell_count = dict(zip(uniq_keys.tolist(), counts.tolist(), strict=True))
+    sorted_keys, starts, counts = np.unique(b_keys_sorted, return_index=True, return_counts=True)
 
     # For each of 27 offsets, vectorize the key matching and pair generation
-    all_ci: list[np.ndarray] = []
-    all_cj: list[np.ndarray] = []
-
     offsets = np.array(list(_product((-1, 0, 1), repeat=3)))  # Shape (27, 3)
     shifted_coords = cidx_a[None, :, :] + offsets[:, None, :]
 
     flat_keys = ((shifted_coords[:, :, 0] * _p1) ^ (shifted_coords[:, :, 1] * _p2) ^ (shifted_coords[:, :, 2])).ravel()
-
-    sorted_keys = np.array(sorted(cell_start.keys()))
-    starts = np.array([cell_start[k] for k in sorted_keys])
-    counts = np.array([cell_count[k] for k in sorted_keys])
 
     idx = np.searchsorted(sorted_keys, flat_keys)
     in_range = idx < len(sorted_keys)
@@ -126,19 +117,11 @@ def _find_bonded_pairs(
     valid_counts = counts[idx[mask]]
 
     repeats = valid_counts
-    res_i = np.repeat(valid_a_idx, repeats)
-
+    ci = np.repeat(valid_a_idx, repeats)
     offsets_in_cell = np.arange(repeats.sum()) - np.repeat(repeats.cumsum() - repeats, repeats)
-    res_j = b_order[np.repeat(valid_starts, repeats) + offsets_in_cell]
-
-    all_ci.append(res_i)
-    all_cj.append(res_j)
-
-    if not all_ci:
+    cj = b_order[np.repeat(valid_starts, repeats) + offsets_in_cell]
+    if ci.size == 0:
         return []
-
-    ci = np.concatenate(all_ci)
-    cj = np.concatenate(all_cj)
 
     # Vectorized distance + threshold check
     diff = pos_a[ci] - pos_b[cj]
@@ -322,10 +305,11 @@ def _unwrap_molecules(graph: "nx.Graph", crystal_data: CellData, *, _infer_bonds
         adj[v_idx].append((u_idx, -offset, is_cross))
 
     # Infer cross-boundary neighbours only when connectivity is not authoritative.
+    # Only the 13 forward half-space shifts are needed since each match adds both directions.
     if _infer_bonds:
         elem_thresh, eidx, max_cutoff = _build_elem_thresh(cell_syms)
         for dx, dy, dz in image_shifts:
-            if dx == dy == dz == 0:
+            if (dx, dy, dz) <= (0, 0, 0):
                 continue
             offset = dx * a + dy * b + dz * c
             img_pos = cell_pos + offset
