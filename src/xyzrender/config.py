@@ -651,7 +651,32 @@ def capture_hydrogen_visibility(graph: nx.Graph, cfg: RenderConfig) -> None:
             )
 
 
-def _display_pairs(graph: nx.Graph, cfg: RenderConfig) -> tuple[dict[frozenset[int], BondStyle], set[frozenset[int]]]:
+def _source_style_graph(graph: nx.Graph) -> tuple[nx.Graph, dict[int, int]]:
+    """Return a source-keyed graph and primary display node map for style binding."""
+    if not any(_STYLE_SOURCE in data for _, data in graph.nodes(data=True)):
+        return graph, {node: node for node in graph}
+    primary: dict[int, int] = {}
+    for node, data in graph.nodes(data=True):
+        source = data.get(_STYLE_SOURCE, node)
+        if source not in primary or (graph.nodes[primary[source]].get("image") and not data.get("image")):
+            primary[source] = node
+    source_graph = nx.Graph()
+    source_graph.graph.update(graph.graph)
+    for source, node in primary.items():
+        source_graph.add_node(source, **graph.nodes[node])
+    for u, v in graph.edges():
+        src_u = graph.nodes[u].get(_STYLE_SOURCE, u)
+        src_v = graph.nodes[v].get(_STYLE_SOURCE, v)
+        if src_u != src_v:
+            source_graph.add_edge(src_u, src_v)
+    return source_graph, primary
+
+
+def _display_pairs(
+    graph: nx.Graph,
+    cfg: RenderConfig,
+    primary: dict[int, int],
+) -> tuple[dict[frozenset[int], BondStyle], set[frozenset[int]]]:
     """Materialize display-only pairs after scientific analysis and bond rules."""
     manual_styles = {}
     new_pairs: set[frozenset[int]] = set()
@@ -664,11 +689,12 @@ def _display_pairs(graph: nx.Graph, cfg: RenderConfig) -> tuple[dict[frozenset[i
             label = "bond cmap" if manual_style is None else "Display bond"
             if first == second:
                 raise ValueError(f"{label}: atom indices must differ (got {first + 1} {second + 1})")
-            if first not in graph or second not in graph:
+            if first not in primary or second not in primary:
                 raise ValueError(f"{label}: atom pair ({first + 1}, {second + 1}) not in molecule")
-            if not graph.has_edge(first, second):
-                graph.add_edge(first, second, bond_order=1.0, **({"NCI": True} if manual_style is None else {}))
-                new_pairs.add(frozenset((first, second)))
+            u, v = primary[first], primary[second]
+            if not graph.has_edge(u, v):
+                graph.add_edge(u, v, bond_order=1.0, **({"NCI": True} if manual_style is None else {}))
+                new_pairs.add(frozenset((u, v)))
             if manual_style is not None:
                 manual_styles[frozenset((first, second))] = manual_style
     return manual_styles, new_pairs
@@ -695,7 +721,8 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         from xyzrender.bond_rules import apply_bond_rules
 
         apply_bond_rules(graph, cfg)
-    manual_styles, new_pairs = _display_pairs(graph, cfg)
+    source_graph, primary = _source_style_graph(graph)
+    manual_styles, new_pairs = _display_pairs(graph, cfg, primary)
     scalar_values = cfg.atom_cmap if cfg.atom_cmap is not None else cfg.bond_cmap
     legend = None
     if scalar_values is not None:
@@ -706,15 +733,15 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
     source_highlights = {node: group for group in cfg.highlight_groups for node in group._index_set}
     highlights = {}
     highlight_colors = {id(group): Color.from_str(group.color) for group in cfg.highlight_groups}
-    radius_multipliers = dict.fromkeys(graph, 1.0)
+    radius_multipliers = dict.fromkeys(source_graph, 1.0)
     for spec, factor in cfg.radius_scale:
         selector = spec if isinstance(spec, str) else ",".join(str(node) for node in spec)
-        for node in resolve_atom_indices(selector, graph):
-            if node in radius_multipliers:
-                radius_multipliers[node] *= factor
+        for source_node in resolve_atom_indices(selector, source_graph):
+            if source_node in radius_multipliers:
+                radius_multipliers[source_node] *= factor
     show_h = set(cfg.show_h_indices)
     show_h.update(node for pair in (*cfg.nci_bonds, *cfg.ts_bonds) for node in pair)
-    vdw = set(graph) if cfg.vdw_indices == [] else set(cfg.vdw_indices or ())
+    vdw = set(source_graph) if cfg.vdw_indices == [] else set(cfg.vdw_indices or ())
     vdw_stroke_width = cfg.vdw_outline_width if cfg.vdw_outline_width is not None else cfg.atom_stroke_width
     glow = set(cfg.glow_indices)
     flat = Color.from_str(cfg.mol_color) if cfg.mol_color is not None else None
@@ -781,8 +808,8 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
             endpoint_hex,
             atom_scale,
             raw_vdw,
-            raw_vdw * atom_scale * ATOM_RADIUS_SCALE * radius_multipliers[node],
-            sphere_vdw * radius_multipliers[node] * cfg.vdw_scale,
+            raw_vdw * atom_scale * ATOM_RADIUS_SCALE * radius_multipliers[source],
+            sphere_vdw * radius_multipliers[source] * cfg.vdw_scale,
             vdw_stroke_width,
             stroke_width,
             color.hex if stroke_color == "atom" else stroke_color,
@@ -802,9 +829,11 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
     )
     for first, second, edge in graph.edges(data=True):
         pair = frozenset((first, second))
-        style = manual_styles.get(
-            pair, BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
+        source_pair = frozenset(
+            (graph.nodes[first].get(_STYLE_SOURCE, first), graph.nodes[second].get(_STYLE_SOURCE, second))
         )
+        default_style = BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
+        style = manual_styles.get(source_pair, default_style)
         left, right = graph.nodes[first][ATOM_APPEARANCE], graph.nodes[second][ATOM_APPEARANCE]
         config = left.style if style == BondStyle.SOLID and left.style is right.style else cfg
         color = edge.get("bond_color_override")
@@ -812,8 +841,8 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         if not explicit_color:
             if flat is not None and style == BondStyle.SOLID:
                 color = bond_color_from_atom(flat)
-            if pair in scalar_bonds:
-                color = scalar_bonds[pair]
+            if source_pair in scalar_bonds:
+                color = scalar_bonds[source_pair]
             if style == BondStyle.SOLID and first in highlights and highlights.get(second) is highlights[first]:
                 color = bond_color_from_atom(highlight_colors[id(highlights[first])])
         by_element = (

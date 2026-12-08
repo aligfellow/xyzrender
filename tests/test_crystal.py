@@ -747,6 +747,8 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
             hy=[first + 2],
             glow=str(first),
             vdw=[first],
+            radius_scale=[(str(first), 1.7)],
+            ts_bonds=[(first, first + 2)],
             highlight=[(str(first + 1), "#22cc55")],
         )
     )
@@ -764,6 +766,7 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
     assert [atom.opacity for atom in bases] == [0.2, 0.75]
     assert bases[0].atom_scale == 1.3
     assert bases[0].stroke_width == 3.0
+    assert np.isclose(bases[0].radius / bases[1].radius, (1.3 * 1.7) / bases[1].atom_scale)
     for _node, data in scene.model.graph.nodes(data=True):
         atom = data[ATOM_APPEARANCE]
         if data["symbol"] == "H":
@@ -777,4 +780,71 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
         assert atom.color == base.color
         assert atom.atom_scale == base.atom_scale
         assert atom.stroke_width == base.stroke_width
+        assert np.isclose(atom.radius, base.radius)
+        assert np.isclose(atom.vdw_radius, base.vdw_radius)
         assert atom.opacity == (min(0.5, base.opacity) if data.get("image") else base.opacity)
+    from xyzrender.types import _STYLE_SOURCE, BOND_APPEARANCE, BondStyle
+
+    first_src = next(
+        data.get(_STYLE_SOURCE, node)
+        for node, data in scene.model.graph.nodes(data=True)
+        if not data.get("image") and np.isclose(data["position"][0], 0.2)
+    )
+    h_src = next(
+        data.get(_STYLE_SOURCE, node) for node, data in scene.model.graph.nodes(data=True) if data["symbol"] == "H"
+    )
+    ts_source_pair = {first_src, h_src}
+    ch_bonds = [
+        (
+            {
+                scene.model.graph.nodes[u].get(_STYLE_SOURCE, u),
+                scene.model.graph.nodes[v].get(_STYLE_SOURCE, v),
+            },
+            edge[BOND_APPEARANCE],
+        )
+        for u, v, edge in scene.model.graph.edges(data=True)
+        if {scene.model.graph.nodes[u]["symbol"], scene.model.graph.nodes[v]["symbol"]} == {"C", "H"}
+    ]
+    assert sum(pair == ts_source_pair for pair, _ in ch_bonds) >= repeats[0]
+    for pair, bond in ch_bonds:
+        assert bond.style == (BondStyle.DASHED if pair == ts_source_pair else BondStyle.SOLID)
+
+
+def test_periodic_copies_inherit_bond_cmap(monkeypatch):
+    """bond_cmap colors carry across supercell replicas via _STYLE_SOURCE."""
+    import networkx as nx
+
+    from xyzrender import api, render
+    from xyzrender.types import BOND_APPEARANCE, CellData, Molecule
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.2, 3.0, 2.0))
+    graph.add_node(1, symbol="H", position=(0.3, 3.9, 2.0))
+    graph.add_edge(0, 1, bond_order=1.0)
+    lattice = np.diag([3.0, 8.0, 8.0])
+    graph.graph.update(lattice=lattice, lattice_origin=np.zeros(3))
+    molecule = Molecule(graph, cell_data=CellData(lattice=lattice))
+    finish = api._finish_scene
+    prepared = []
+
+    def capture(*args, **kwargs):
+        scene = finish(*args, **kwargs)
+        prepared.append(scene)
+        return scene
+
+    monkeypatch.setattr(api, "_finish_scene", capture)
+    render(
+        molecule,
+        config="flat",
+        supercell=(2, 1, 1),
+        ghosts=False,
+        axes=False,
+        no_cell=True,
+        orient=False,
+        bond_cmap={(1, 2): 1.0},
+        cmap_range=(0.0, 1.0),
+    )
+    bonds = [edge[BOND_APPEARANCE] for _, _, edge in prepared[0].model.graph.edges(data=True)]
+    assert len(bonds) == 2
+    assert bonds[0].color is not None
+    assert bonds[0].color == bonds[1].color
