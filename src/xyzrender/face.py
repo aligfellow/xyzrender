@@ -139,10 +139,7 @@ def _rotation_to_align_z(normal: np.ndarray) -> np.ndarray:
 
 
 def _run_multi_projection(
-    sub: nx.Graph,
     positions: np.ndarray,
-    node_list: list[int],
-    node_to_idx: dict[int, int],
     collector: collections.abc.Callable[[np.ndarray], None],
 ) -> None:
     """Run face traversal from 6 icosahedron-vertex projections."""
@@ -238,7 +235,7 @@ def find_2d_faces(
     if is_2d:
         _collect(positions)
     else:
-        _run_multi_projection(sub, positions, node_list, node_to_idx, _collect)
+        _run_multi_projection(positions, _collect)
 
     # Auto-filter oversized artefacts for 3D structures.
     if result and not is_2d:

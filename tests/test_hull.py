@@ -1075,3 +1075,32 @@ def test_hide_metals_keeps_metals_hull():
     assert captured["annotations"] == [(0, "ligand")]
     assert captured["vector"].host_atom == 0
     np.testing.assert_array_equal(captured["vector"].origin, [-2.4, 0.0, 0.0])
+
+
+def test_pore_fractional_coords_non_orthorhombic():
+    """_cycles_to_pore_data converts Cartesian ring centroids with cart @ inv(lattice)."""
+    from xyzrender.pore import _cycles_to_pore_data
+
+    # Strongly skewed monoclinic row-vector lattice: cart = frac @ lattice.
+    lattice = np.array([[10.0, 0.0, 0.0], [15.0, 5.0, 0.0], [0.0, 0.0, 10.0]])
+    # Fractional centroid (0.5, 0.5, 0.5) -> Cartesian (12.5, 2.5, 5.0).
+    # Buggy `inv(lattice) @ cart` yields frac[0] = 1.25 (> 1.1) and drops the ring;
+    # correct `cart @ inv(lattice)` yields (0.5, 0.5, 0.5) and keeps it.
+    center = np.array([0.5, 0.5, 0.5]) @ lattice
+    pts = [
+        center + np.array([2.0, 0.0, 0.0]),
+        center + np.array([0.0, 2.0, 0.0]),
+        center + np.array([-2.0, 0.0, 0.0]),
+        center + np.array([0.0, -2.0, 0.0]),
+    ]
+    pores = _cycles_to_pore_data(
+        cycles={frozenset([0, 1, 2, 3])},
+        cpos_fn=lambda i: pts[i],
+        tiled_pos=None,
+        tiled_src=None,
+        lattice=lattice,
+        min_size=3,
+        max_size=10,
+        min_radius=0.5,
+    )
+    assert len(pores) == 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import itertools
 import logging
 from dataclasses import dataclass
@@ -375,35 +376,40 @@ def _banded_polygon_svg(
         cross_boundary = (
             local_boundary[:, 0] * following_boundary[:, 1] - local_boundary[:, 1] * following_boundary[:, 0]
         )
-        centroid = points[0] + ((local_boundary + following_boundary) * cross_boundary[:, None]).sum(axis=0) / (
-            3 * cross_boundary.sum()
-        )
-        fraction = np.divide(
-            centroid[1] - points[:, 1],
-            boundary_edges[:, 1],
-            out=np.zeros(len(points)),
-            where=boundary_edges[:, 1] != 0,
-        )
-        crossing = (boundary_edges[:, 1] != 0) & (fraction >= 0) & (fraction <= 1)
-        x = points[:, 0] + fraction * boundary_edges[:, 0]
-        edge = int(np.argmin(np.where(crossing, x, np.inf)))
-        origin = perimeter[edge] + fraction[edge] * lengths[edge]
-        samples = (origin + np.linspace(0, perimeter[-1], 12, endpoint=False)) % perimeter[-1]
-        controls = np.column_stack([np.interp(samples, perimeter, closed[:, axis]) for axis in (0, 1)])
+        boundary_denom = 3 * cross_boundary.sum()
+        if abs(boundary_denom) > 1e-12 and perimeter[-1] > 1e-12:
+            centroid = points[0] + ((local_boundary + following_boundary) * cross_boundary[:, None]).sum(axis=0) / (
+                boundary_denom
+            )
+            fraction = np.divide(
+                centroid[1] - points[:, 1],
+                boundary_edges[:, 1],
+                out=np.zeros(len(points)),
+                where=boundary_edges[:, 1] != 0,
+            )
+            crossing = (boundary_edges[:, 1] != 0) & (fraction >= 0) & (fraction <= 1)
+            x = points[:, 0] + fraction * boundary_edges[:, 0]
+            edge = int(np.argmin(np.where(crossing, x, np.inf)))
+            origin = perimeter[edge] + fraction[edge] * lengths[edge]
+            samples = (origin + np.linspace(0, perimeter[-1], 12, endpoint=False)) % perimeter[-1]
+            controls = np.column_stack([np.interp(samples, perimeter, closed[:, axis]) for axis in (0, 1)])
     # Work relative to one vertex to avoid cancellation in the area centroid.
     midpoints = (controls + np.roll(controls, -1, axis=0)) / 2
     local = midpoints - midpoints[0]
     following = np.roll(local, -1, axis=0)
     cross = local[:, 0] * following[:, 1] - local[:, 1] * following[:, 0]
     area = cross.sum()
-    center = ((local + following) * cross[:, None]).sum(axis=0) / (3 * area)
-    direction = np.array([-0.30 * radius, -0.30 * radius])
-    edges = following - local
-    distances = np.sign(area) * (edges[:, 0] * (center[1] - local[:, 1]) - edges[:, 1] * (center[0] - local[:, 0]))
-    rates = np.sign(area) * (edges[:, 0] * direction[1] - edges[:, 1] * direction[0])
-    limits = np.divide(distances, -rates, out=np.full_like(rates, np.inf), where=rates < 0)
-    # Retain the usual offset unless it gets too close to a fragment's edge.
-    anchor = midpoints[0] + center + direction * min(1.0, 0.8 * float(limits.min()))
+    if abs(area) <= 1e-12:
+        anchor = midpoints.mean(axis=0)
+    else:
+        center = ((local + following) * cross[:, None]).sum(axis=0) / (3 * area)
+        direction = np.array([-0.30 * radius, -0.30 * radius])
+        edges = following - local
+        distances = np.sign(area) * (edges[:, 0] * (center[1] - local[:, 1]) - edges[:, 1] * (center[0] - local[:, 0]))
+        rates = np.sign(area) * (edges[:, 0] * direction[1] - edges[:, 1] * direction[0])
+        limits = np.divide(distances, -rates, out=np.full_like(rates, np.inf), where=rates < 0)
+        # Retain the usual offset unless it gets too close to a fragment's edge.
+        anchor = midpoints[0] + center + direction * min(1.0, 0.8 * float(limits.min()))
     svg = [f"<g{group_attr}>"]
     outer_coords = " ".join(f"{x:.3f},{y:.3f}" for x, y in points)
     for index, shade in enumerate(reversed(palette)):
@@ -1718,9 +1724,10 @@ def _draw_arrow_svg(
             sep = fs * 0.65
             lx = tx + nvx * sep
             ly = ty + nvy * sep + fs * 0.35
+            escaped_label = html.escape(label, quote=False)
             svg.append(
                 f'  <text x="{lx:.1f}" y="{ly:.1f}" font-size="{fs:.1f}" fill="{color}" '
-                f'font-family="Arial,sans-serif" text-anchor="middle" font-weight="bold">{label}</text>'
+                f'font-family="Arial,sans-serif" text-anchor="middle" font-weight="bold">{escaped_label}</text>'
             )
 
 
@@ -1730,6 +1737,7 @@ def _text_svg(x: float, y: float, text: str, font_size: float, color: str, *, ha
     Halo is rendered as a separate stroke-only element underneath rather than via
     ``paint-order:stroke`` which is unsupported by CairoSVG (breaks PNG/PDF export).
     """
+    escaped = html.escape(text, quote=False)
     attrs = (
         f'x="{x:.1f}" y="{y:.1f}" font-family="monospace" font-size="{font_size:.1f}px" '
         f'font-weight="bold" text-anchor="middle" dominant-baseline="central"'
@@ -1738,10 +1746,10 @@ def _text_svg(x: float, y: float, text: str, font_size: float, color: str, *, ha
         sw = font_size * 0.35
         return (
             f'  <text {attrs} fill="#ffffff" stroke="#ffffff" '
-            f'stroke-width="{sw:.1f}" stroke-linejoin="round">{text}</text>\n'
-            f'  <text {attrs} fill="{color}">{text}</text>'
+            f'stroke-width="{sw:.1f}" stroke-linejoin="round">{escaped}</text>\n'
+            f'  <text {attrs} fill="{color}">{escaped}</text>'
         )
-    return f'  <text {attrs} fill="{color}">{text}</text>'
+    return f'  <text {attrs} fill="{color}">{escaped}</text>'
 
 
 # Palette for dihedral path segments — distinct, never white

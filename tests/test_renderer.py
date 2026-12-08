@@ -305,3 +305,51 @@ def test_bond_map_respects_explicit_colors_even_when_rgb_matches_molecule_color(
     lines = [element for element in ET.fromstring(svg).iter() if element.tag.endswith("}line")]
     assert any(element.get("stroke") == derived for element in lines)
     assert all(element.get("stroke") != "#fde725" for element in lines)
+
+
+def test_svg_text_escapes_xml_characters():
+    """Annotation and vector labels with <, >, & produce well-formed XML."""
+    import xml.etree.ElementTree as ET
+
+    from xyzrender.renderer import _draw_arrow_svg, _text_svg
+
+    text_el = _text_svg(10.0, 20.0, "d < 2.0 & a > 1", 12.0, "#000000", halo=True)
+    root = ET.fromstring(f"<svg>{text_el}</svg>")
+    assert [el.text for el in root.findall("text")] == ["d < 2.0 & a > 1", "d < 2.0 & a > 1"]
+
+    import numpy as np
+
+    arrow_lines: list[str] = []
+    _draw_arrow_svg(
+        arrow_lines,
+        np.array([0.0, 0.0, 0.0]),
+        np.array([2.0, 0.0, 0.0]),
+        "#000000",
+        "A & B < 1",
+        2.0,
+        12.0,
+        20.0,
+        0.0,
+        0.0,
+        200.0,
+        200.0,
+    )
+    arrow_root = ET.fromstring("<svg>" + "\n".join(arrow_lines) + "</svg>")
+    text_node = arrow_root.find("text")
+    assert text_node is not None
+    assert text_node.text == "A & B < 1"
+
+
+def test_banded_polygon_svg_handles_degenerate_zero_area():
+    """Collinear zero-area polygons do not emit NaN coordinates."""
+    import numpy as np
+
+    from xyzrender.colors import Color
+    from xyzrender.renderer import _banded_polygon_svg
+
+    palette = [Color(200, 50, 50), Color(150, 30, 30)]
+    for n in (5, 16):
+        pts = np.column_stack([np.linspace(0.0, 10.0, n), np.zeros(n)])
+        svg = _banded_polygon_svg(pts, 5.0, palette)
+        assert "nan" not in svg.lower()
+        assert svg.startswith("<g>")

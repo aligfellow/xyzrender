@@ -3,9 +3,9 @@
 
 set -euo pipefail
 
-OUT=$(dirname $(realpath ${BASH_SOURCE[0]}))
-DIR=$OUT/structures
-IMG=$OUT/images
+OUT="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+DIR="$OUT/structures"
+IMG="$OUT/images"
 mkdir -p "$IMG"
 
 echo "=== Presets ==="

@@ -1012,7 +1012,9 @@ def parse_cif(path: str | Path) -> MolData:
         raise ImportError(msg) from None
 
     structure = ase.io.read(str(path), format="cif")
-    assert isinstance(structure, ase.Atoms), f"Expected Atoms from CIF, got {type(structure)}"
+    if not isinstance(structure, ase.Atoms):
+        msg = f"Expected Atoms from CIF, got {type(structure)}"
+        raise ValueError(msg)
 
     symbols: list[str] = list(structure.get_chemical_symbols())
     positions = structure.get_positions()

@@ -140,3 +140,40 @@ def test_parse_cube_synthetic(tmp_path):
     assert cube.mo_index == 42
     assert np.isclose(cube.grid_data[0, 0, 0], 0.1)
     assert np.isclose(cube.grid_data[1, 1, 1], 0.8)
+
+
+def test_parse_cube_data_count_mismatch_raises_value_error(tmp_path):
+    import pytest
+
+    from xyzrender.cube import parse_cube
+
+    bad_cube = tmp_path / "truncated.cube"
+    bad_cube.write_text(
+        "comment 1\n"
+        "comment 2\n"
+        "1 0.0 0.0 0.0\n"
+        "2 0.5 0.0 0.0\n"
+        "2 0.0 0.5 0.0\n"
+        "2 0.0 0.0 0.5\n"
+        "1 1.0 0.0 0.0 0.0\n"
+        "0.1 0.2 0.3\n"
+    )
+    with pytest.raises(ValueError, match="Cube data count mismatch"):
+        parse_cube(str(bad_cube))
+
+
+def test_empty_smi_and_missing_abinit_keywords_raise_value_error(tmp_path):
+    import pytest
+
+    from xyzrender.inputs import parse_abinit_input
+    from xyzrender.readers import load_molecule
+
+    empty_smi = tmp_path / "empty.smi"
+    empty_smi.write_text("\n")
+    with pytest.raises(ValueError, match="Empty SMILES file"):
+        load_molecule(str(empty_smi))
+
+    bad_abinit = tmp_path / "bad.abi"
+    bad_abinit.write_text("# missing natom/ntypat\nacell 5 5 5\n")
+    with pytest.raises(ValueError, match="missing required"):
+        parse_abinit_input(str(bad_abinit))

@@ -338,3 +338,56 @@ def test_selector_l_falls_back_to_all_nonmetals_when_no_metals() -> None:
     atoms = resolve_atom_indices("L", g)
     syms = sorted(g.nodes[n]["symbol"] for n in atoms)
     assert syms == ["C", "C", "H", "O"]
+
+
+def test_hkl_view_pose_negative_and_length_validation() -> None:
+    """Leading '-' flips the viewing direction; non-3-digit strings are rejected."""
+    from xyzrender.align import hkl_view_pose
+    from xyzrender.types import CellData
+
+    g = nx.Graph()
+    g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    g.add_node(1, symbol="C", position=(1.0, 1.0, 0.0))
+    cell = CellData(lattice=np.eye(3) * 5.0)
+
+    pos_pose = hkl_view_pose(g, cell, "110")
+    neg_pose = hkl_view_pose(g, cell, "-110")
+    direction = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
+    assert np.allclose(pos_pose.directions(direction), [0.0, 0.0, 1.0], atol=1e-6)
+    assert np.allclose(neg_pose.directions(direction), [0.0, 0.0, -1.0], atol=1e-6)
+
+    for bad in ("1111", "--110", "12"):
+        with pytest.raises(ValueError, match="3-digit Miller index"):
+            hkl_view_pose(g, cell, bad)
+
+
+def test_align_metal_fragments_deduplicates_metal_sets(monkeypatch) -> None:
+    """Multi-metal clusters do not repeat identical _align_anchored calls k! times."""
+    import xyzrender.align as align_mod
+
+    g = nx.Graph()
+    coords = [
+        ("Fe", (0.0, 0.0, 0.0)),
+        ("Fe", (2.5, 0.0, 0.0)),
+        ("Fe", (1.25, 2.2, 0.0)),
+        ("O", (1.25, 0.7, 1.2)),
+        ("O", (1.25, 0.7, -1.2)),
+    ]
+    for i, (sym, pos) in enumerate(coords):
+        g.add_node(i, symbol=sym, position=pos)
+    for m in (0, 1, 2):
+        g.add_edge(m, 3)
+        g.add_edge(m, 4)
+
+    calls = 0
+    orig = align_mod._align_anchored
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(align_mod, "_align_anchored", spy)
+    align_mod._align_metal_fragments(g, g.copy())
+    # 3 metals -> only 1 unique 3-metal subset pair (not 3! = 6 permutations)
+    assert calls == 1

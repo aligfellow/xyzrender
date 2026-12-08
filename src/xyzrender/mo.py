@@ -263,7 +263,7 @@ def build_mo_contours(
     total_loops = sum(len(lc.loops) for lc in lobe_contours)
     if total_loops == 0:
         logger.warning(
-            "No MO contours at isovalue %.4g — try a smaller value with --isovalue",
+            "No MO contours at isovalue %.4g — try a smaller value with --iso",
             isovalue,
         )
 

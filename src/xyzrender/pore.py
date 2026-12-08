@@ -263,7 +263,7 @@ def _cycles_to_pore_data(
             continue
         ring = [(float(p[0]), float(p[1]), float(p[2])) for p in pts]
         if frac_inv is not None:
-            frac = frac_inv @ np.mean(ring, axis=0)
+            frac = np.mean(ring, axis=0) @ frac_inv
             if not all(-0.1 <= f < 1.1 for f in frac):
                 continue
         pos_rings.append(ring)

@@ -211,12 +211,16 @@ def read_source(
                 origin = centroid - 0.5 * data.pbc_cell.sum(axis=0)
             cell_data = CellData(data.pbc_cell, origin)
     elif p.endswith(".smi"):
-        smi = Path(p).read_text(encoding="utf-8").splitlines()[0].strip()
+        smi_lines = Path(p).read_text(encoding="utf-8").splitlines()
+        smi = smi_lines[0].strip() if smi_lines else ""
+        if not smi:
+            raise ValueError(f"Empty SMILES file: {p}")
         data = fmt.parse_smiles(smi, kekule=kekule)
         resolved_charge = charge if charge != 0 else data.charge
     elif p.endswith((".cif", ".res", ".ins")):
         data = fmt.parse_cif(p) if p.endswith(".cif") else fmt.parse_shelxl(p)
-        assert data.pbc_cell is not None
+        if data.pbc_cell is None:
+            raise ValueError(f"No unit cell found in {p}")
         cell_data = CellData(data.pbc_cell)
         quick = True
     elif _is_vasp_file(p):
@@ -1188,7 +1192,10 @@ def _read_qm_sources(
 
     from xyzrender.parsers import MolData
 
-    symbols = [DATA.n2s[int(number)] for number in data.atomnos]
+    atomnos = getattr(data, "atomnos", None)
+    if atomnos is None:
+        raise ValueError(f"No atomic numbers found in {path}")
+    symbols = [DATA.n2s[int(number)] for number in atomnos]
     file_charge = getattr(data, "charge", 0)
     file_mult = getattr(data, "mult", None)
     return [

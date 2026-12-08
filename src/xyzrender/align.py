@@ -467,11 +467,16 @@ def _align_metal_fragments(
 
     best_score: tuple[float, int] = (float("inf"), 0)
     best_result: tuple[np.ndarray, list[int], list[int], int, float] | None = None
+    seen_metal_sets: set[tuple[frozenset[int], frozenset[int]]] = set()
     for m_ref_ids, m_mob_ids in _token_pairings(
         sorted(metals_ref),
         sorted(metals_mob),
         _MAX_ANCHOR_CANDIDATES,
     ):
+        pair_key = (frozenset(m_ref_ids), frozenset(m_mob_ids))
+        if pair_key in seen_metal_sets:
+            continue
+        seen_metal_sets.add(pair_key)
         m_ref_set, m_mob_set = set(m_ref_ids), set(m_mob_ids)
         l_ref = _coord_shell(ref_graph, m_ref_set, restrict_to=sel_ref_set)
         l_mob = _coord_shell(mob_graph, m_mob_set, restrict_to=sel_mob_set)
@@ -508,12 +513,13 @@ REFERENCE_VIEW = ViewPolicy(min_nodes=2)
 
 def hkl_view_pose(graph: nx.Graph, cell_data: CellData, axis_str: str) -> RigidTransform:
     """Resolve the HKL pose without moving geometry or losing its known matrix."""
-    hkl = axis_str.lstrip("-")
-    if not (hkl.isdigit() and len(hkl) >= 3):
-        msg = f"axis: expected a 3-digit Miller index string (e.g. '111'), got {axis_str!r}"
+    sign = -1.0 if axis_str.startswith("-") else 1.0
+    hkl = axis_str[1:] if axis_str.startswith("-") else axis_str
+    if not (hkl.isdigit() and len(hkl) == 3):
+        msg = f"axis: expected a 3-digit Miller index string (e.g. '111' or '-110'), got {axis_str!r}"
         raise ValueError(msg)
     h, k_idx, l_idx = int(hkl[0]), int(hkl[1]), int(hkl[2])
-    v = h * cell_data.lattice[0] + k_idx * cell_data.lattice[1] + l_idx * cell_data.lattice[2]
+    v = sign * (h * cell_data.lattice[0] + k_idx * cell_data.lattice[1] + l_idx * cell_data.lattice[2])
     v_norm = float(np.linalg.norm(v))
     if v_norm < 1e-10:
         msg = f"axis [{hkl}] has zero length (h={h}, k={k_idx}, l={l_idx})"

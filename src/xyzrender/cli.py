@@ -185,7 +185,7 @@ def main() -> None:
         "--smi",
         default=None,
         metavar="SMILES",
-        help="Parse a SMILES string directly (requires rdkit: pip install 'xyzrender[smiles]')",
+        help="Parse a SMILES string directly (requires rdkit: pip install 'xyzrender[smi]')",
     )
     io_g.add_argument(
         "--mol-frame",
@@ -421,7 +421,7 @@ def main() -> None:
         choices=["solid", "mesh", "contour", "dot"],
         default=None,
         dest="surface_style",
-        help="Surface rendering style: solid (default), mesh (wireframe grid), wire (outline only)",
+        help="Surface rendering style: solid (default), mesh (wireframe grid), contour, dot",
     )
     surf_g.add_argument(
         "--hull",
@@ -1184,16 +1184,20 @@ def main() -> None:
             _hull_arg = "metals"
         elif args.hull in (["faces"], ["face"]):
             _hull_arg = "faces"
+        elif args.hull in (["pores"], ["pore"]):
+            _hull_arg = "pores"
         elif not args.hull:
             _hull_arg = True
         else:
             # Must be numeric atom indices — validate before parsing.
-            _valid_modes = ("rings", "ring", "metals", "metal", "faces", "face")
+            _valid_modes = ("rings", "ring", "metals", "metal", "faces", "face", "pores", "pore")
             for g in args.hull:
                 if g in _valid_modes:
                     p.error(f"--hull {g}: did you mean '--hull {g}'? (no other arguments alongside mode names)")
                 if not any(c.isdigit() for c in g):
-                    p.error(f"--hull {g!r}: expected 'faces', 'rings', 'metals', or atom indices (e.g. '1-6 7-12')")
+                    p.error(
+                        f"--hull {g!r}: expected 'faces', 'rings', 'metals', 'pores', or atom indices (e.g. '1-6 7-12')"
+                    )
             _hull_arg = [parse_atom_indices(g, one_indexed=True) for g in args.hull]
 
     # Pre-load overlay once so render() + render_gif() don't each load it from disk.

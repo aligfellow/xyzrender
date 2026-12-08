@@ -161,7 +161,7 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 | `--overlay-bond PAIR [...]` | Force-show / add bonds on the overlay only (1-indexed, overlay-local) |
 | `--overlay-show SPEC [...]` | Render only these overlay atoms (same selector grammar as `--hl`). Applied after alignment so the fit still uses the full scaffold |
 | `--overlay-ts` | Run graphRC TS detection on the overlay (mirrors `--ts`; soft-fails if overlay has no freq data) |
-| `--overlay-ts-bond PAIR` | Manual TS bond pair(s), 1-indexed in the remaining overlay atom sequence after `--overlay-show` (legacy convention) |
+| `--overlay-ts-bond PAIR` | Manual TS bond pair(s) on the overlay only (1-indexed, overlay-local) |
 | `--align` / `--no-align` | Force / skip Kabsch/MCS alignment for `--overlay` and `--ensemble`. Default: on |
 | `--ensemble` | Ensemble overlay for multi-frame XYZ trajectories; conformers default to the `spectral` palette (pass `--ensemble-color cpk` for per-element atom colours) |
 | `--ensemble-color VALUE` | Palette name (`viridis`, `plasma`, `spectral`, `coolwarm`, `RdBu`, `rainbow`, `batlow`, `roma`, `vik`, `bam`, `managua`), a single colour, comma-separated colours, or `cpk` for per-element atom colours (default: `spectral`) |

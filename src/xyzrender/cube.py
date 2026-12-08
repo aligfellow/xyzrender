@@ -77,18 +77,18 @@ def parse_cube(path: str | Path) -> CubeData:
 
         # MO index line (only for MO cube files)
         mo_index = None
-        data_start = 6 + natoms
         if is_mo:
             mo_parts = f.readline().split()
             if len(mo_parts) >= 2:
                 mo_index = int(mo_parts[1])
-            data_start += 1
 
         # Volumetric data — parse all remaining floats at once
         grid_data = np.fromstring(f.read(), dtype=np.float64, sep=" ")
 
     expected = grid_shape[0] * grid_shape[1] * grid_shape[2]
-    assert grid_data.size == expected, f"Cube data count mismatch: got {grid_data.size}, expected {expected}"
+    if grid_data.size != expected:
+        msg = f"Cube data count mismatch: got {grid_data.size}, expected {expected}"
+        raise ValueError(msg)
     grid_data = grid_data.reshape(grid_shape)
 
     logger.debug(
