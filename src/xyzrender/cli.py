@@ -1040,11 +1040,6 @@ def main() -> None:
     if args.hy is not None:
         hy_spec = True if args.hy == "" else parse_atom_indices(args.hy, one_indexed=True)
 
-    # Preserve the input/viewer request; the API owns view resolution.
-    _orient: bool | None = args.orient
-    if _orient is None and (args.interactive or from_stdin):
-        _orient = False
-
     # Preset data remains unresolved until the API knows the source context.
     definition = load_config(args.config or "default", merge_defaults=False)
     definition.update(
@@ -1326,7 +1321,7 @@ def main() -> None:
         "hy": hy_spec,
         "no_hy": args.no_hy,
         "bo": args.bo,
-        "orient": _orient,
+        "orient": args.orient,
         "ts_bonds": _ts_bonds,
         "nci_bonds": _nci_bonds,
         "vdw": True if args.vdw == "" else args.vdw,

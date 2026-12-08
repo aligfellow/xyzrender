@@ -393,7 +393,7 @@ def _render_vibration_gif(
     frames = [source.to_frame() for source in vibration.sources]
     frequencies = vibration.frequencies
     reference_pose = mol._source().pose
-    known_view = mol.oriented
+    retain_view = mol.oriented and not config.auto_orient
     config = canonical_frame_config(config, reference_pose)
     mol._apply_pose(reference_pose.inverse())
     ts_graph = mol.graph
@@ -458,14 +458,14 @@ def _render_vibration_gif(
         [(data["symbol"], tuple(data["position"])) for _, data in ts_graph.nodes(data=True) if data["symbol"] != "*"],
         np.array(frames[0]["positions"]),
         reference_graph=reference_graph,
-        known_rotation=reference_pose.rotation if known_view else None,
+        known_rotation=reference_pose.rotation if mol.oriented else None,
         auto_orient=config.auto_orient,
     )
     if orientation is not None:
         frames = _transform_frames(
             frames,
             orientation,
-            recenter=is_normal_mode or (reference_graph is None and not known_view),
+            recenter=is_normal_mode or (reference_graph is None and not retain_view),
             center=fixed_frame_center,
         )
     config.auto_orient = False
@@ -749,6 +749,7 @@ def render_trajectory_gif(
 
     reference_pose = _source_pose or RigidTransform(np.eye(3), np.zeros(3), np.zeros(3))
     config = canonical_frame_config(config, reference_pose)
+    retain_view = _source_pose is not None and not config.auto_orient
 
     # The shared resolver chooses the view; trajectory owns its center policy.
     source = frames[reference_frame]
@@ -759,7 +760,7 @@ def render_trajectory_gif(
         known_rotation=reference_pose.rotation if _source_pose is not None else None,
         auto_orient=config.auto_orient,
     )
-    recenter = reference_graph is None and _source_pose is None
+    recenter = reference_graph is None and not retain_view
     if orientation is not None:
         frames = _transform_frames(frames, orientation, recenter=recenter)
     config.auto_orient = False

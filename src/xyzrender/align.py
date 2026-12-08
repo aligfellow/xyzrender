@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
-    from xyzrender.types import Molecule, RenderConfig
+    from xyzrender.types import CellData, Molecule, RenderConfig
 
 
 # Cap anchor-permutation enumeration to bound memory + runtime.
@@ -501,9 +501,40 @@ def _align_metal_fragments(
 
 STATIC_VIEW = ViewPolicy(ts_priority=True, min_nodes=2)
 ROTATION_VIEW = ViewPolicy(real_atoms=False)
-SURFACE_VIEW = ViewPolicy(respect_oriented=True)
+SURFACE_VIEW = ViewPolicy()
 OVERLAY_VIEW = ViewPolicy(min_nodes=2)
-REFERENCE_VIEW = ViewPolicy(respect_oriented=True, min_nodes=2)
+REFERENCE_VIEW = ViewPolicy(min_nodes=2)
+
+
+def hkl_view_pose(graph: nx.Graph, cell_data: CellData, axis_str: str) -> RigidTransform:
+    """Resolve the HKL pose without moving geometry or losing its known matrix."""
+    hkl = axis_str.lstrip("-")
+    if not (hkl.isdigit() and len(hkl) >= 3):
+        msg = f"axis: expected a 3-digit Miller index string (e.g. '111'), got {axis_str!r}"
+        raise ValueError(msg)
+    h, k_idx, l_idx = int(hkl[0]), int(hkl[1]), int(hkl[2])
+    v = h * cell_data.lattice[0] + k_idx * cell_data.lattice[1] + l_idx * cell_data.lattice[2]
+    v_norm = float(np.linalg.norm(v))
+    if v_norm < 1e-10:
+        msg = f"axis [{hkl}] has zero length (h={h}, k={k_idx}, l={l_idx})"
+        raise ValueError(msg)
+    v = v / v_norm
+    z = np.array([0.0, 0.0, 1.0])
+    cos_a = float(np.clip(np.dot(v, z), -1.0, 1.0))
+    if abs(cos_a - 1.0) < 1e-9:
+        rot_view: np.ndarray = np.eye(3)
+    elif abs(cos_a + 1.0) < 1e-9:
+        rot_view = np.diag([1.0, -1.0, -1.0])
+    else:
+        ax = np.cross(v, z)
+        ax = ax / np.linalg.norm(ax)
+        s_a = float(np.sqrt(max(0.0, 1.0 - cos_a**2)))
+        ax_cross = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
+        rot_view = cos_a * np.eye(3) + s_a * ax_cross + (1 - cos_a) * np.outer(ax, ax)
+    node_ids = list(graph.nodes())
+    pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
+    centroid = pos.mean(axis=0)
+    return RigidTransform(rot_view, centroid, centroid)
 
 
 def resolve_frame_rotation(
@@ -514,7 +545,7 @@ def resolve_frame_rotation(
     known_rotation: np.ndarray | None = None,
     auto_orient: bool = True,
 ) -> np.ndarray | None:
-    """Choose explicit reference, known view or first-frame PCA once.
+    """Choose an explicit reference, requested PCA or retained view once.
 
     Reference display centroids do not participate in the physical atom join.
     Mode callers retain their own explicit frame-centering policy.
@@ -531,9 +562,7 @@ def resolve_frame_rotation(
         return kabsch_rotation(
             np.array([point for _, point in reference_atoms]), np.array([data["position"] for data in real])
         )
-    if known_rotation is not None:
-        return known_rotation
-    return pca_matrix(first_positions) if auto_orient else None
+    return pca_matrix(first_positions) if auto_orient else known_rotation
 
 
 def prepare_view(
@@ -548,11 +577,12 @@ def prepare_view(
     The caller owns the model and mutable config. On return geometry, cell,
     vector origins/directions, pore centroids and source registration agree.
     Projection and frame workers consume this view without auto-orientation.
-    Explicit file/reference/viewer poses reach this stage with auto-view off.
+    The caller has resolved whether a known view should be retained. A true
+    automatic-view request is consumed here without a mode-specific veto.
     """
     requested = cfg.auto_orient
     cfg.auto_orient = False
-    if not requested or (policy.respect_oriented and mol.oriented) or len(mol.graph) < policy.min_nodes:
+    if not requested or len(mol.graph) < policy.min_nodes:
         return None
 
     nodes = list(mol.graph)
