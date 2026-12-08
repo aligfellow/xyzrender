@@ -61,7 +61,8 @@ def test_source_volume_retains_known_roll_through_copy_and_filter(atom_count, su
     from unittest.mock import patch
 
     from xyzrender import render_gif
-    from xyzrender.api import Molecule, _filter_molecule_atoms
+    from xyzrender.api import Molecule
+    from xyzrender.scene import _filter_molecule_atoms
 
     cube = cube_from_array(np.zeros((2, 2, 2)))
     cube.atoms = (

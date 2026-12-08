@@ -572,7 +572,7 @@ def test_ring_facets_single_polygon():
 
 def test_tile_supercell_indices():
     """_tile_supercell_indices replicates subsets correctly."""
-    from xyzrender.api import _tile_supercell_indices
+    from xyzrender.scene import _tile_supercell_indices
 
     subsets = [[0, 1], [2, 3]]
     tiled = _tile_supercell_indices(subsets, (2, 1, 1), n_base=10)
@@ -588,7 +588,7 @@ def test_tile_pore_centroids_radii():
     """_tile_pore_centroids_radii tiles centroids and radii across supercell replicas."""
     import numpy as np
 
-    from xyzrender.api import _tile_pore_centroids_radii
+    from xyzrender.scene import _tile_pore_centroids_radii
 
     # Lattice vectors (simple cubic)
     lattice = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]])
@@ -629,7 +629,7 @@ def test_tile_pore_centroids_radii_no_radii():
     """_tile_pore_centroids_radii handles None radii gracefully."""
     import numpy as np
 
-    from xyzrender.api import _tile_pore_centroids_radii
+    from xyzrender.scene import _tile_pore_centroids_radii
 
     lattice = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]])
     centroids = [(1.0, 2.0, 3.0)]
@@ -771,7 +771,7 @@ def test_apply_hull_pore_workflow_subset_list_not_string_mode():
     """CLI --hull 1-6 passes list[list[int]]; workflow must not treat it like 'faces'."""
     import networkx as nx
 
-    from xyzrender.api import _apply_hull_pore_workflow
+    from xyzrender.scene import _apply_hull_pore_workflow
     from xyzrender.types import RenderConfig
 
     g = nx.Graph()
@@ -910,7 +910,7 @@ def test_render_supercell_hull_faces_keeps_per_type_coloring():
         captured["color_graph"] = kwargs.get("color_graph")
         raise SystemExit("captured")  # short-circuit before render_svg
 
-    with patch("xyzrender.api._apply_hull_pore_workflow", side_effect=_spy):
+    with patch("xyzrender.scene._apply_hull_pore_workflow", side_effect=_spy):
         try:
             render(mol, hull="faces", supercell=(2, 1, 1), hull_color_type="type")
         except SystemExit:

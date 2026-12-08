@@ -960,3 +960,87 @@ def render_lobe_svg(
                 )
     lines.append("  </g>")
     return lines
+
+
+@dataclass(frozen=True)
+class CropWindow:
+    """Cropped slice of a 2D projection grid and its mapping back to full grid/world space."""
+
+    r0: int
+    r1: int
+    c0: int
+    c1: int
+    proj_res: int
+    up: int
+
+    @property
+    def res(self) -> int:
+        """Full upsampled grid resolution."""
+        return self.proj_res * self.up
+
+    def slice_of(self, grid: np.ndarray) -> np.ndarray:
+        """Return the cropped sub-array of *grid*."""
+        return grid[self.r0 : self.r1, self.c0 : self.c1]
+
+    def map_loops(self, loops: list[np.ndarray], *, pre_upsampled: bool = False) -> list[np.ndarray]:
+        """Map cropped-grid marching-squares loops into full upsampled grid coordinates."""
+        offset = np.array([self.r0 * self.up, self.c0 * self.up])
+        if pre_upsampled:
+            return [loop + offset for loop in loops]
+        return [loop * self.up + offset for loop in loops]
+
+    def world_bounds(
+        self,
+        bounds: tuple[float, float, float, float],
+        shape: tuple[int, int],
+    ) -> tuple[float, float, float, float]:
+        """Return world-space ``(x_min, x_max, y_min, y_max)`` for a cropped array of *shape* ``(h, w)``."""
+        x_min, x_max, y_min, y_max = bounds
+        h, w = shape
+        denom = max(self.res - 1, 1)
+        off_r, off_c = self.r0 * self.up, self.c0 * self.up
+        return (
+            x_min + off_c / denom * (x_max - x_min),
+            x_min + (off_c + max(w - 1, 0)) / denom * (x_max - x_min),
+            y_min + off_r / denom * (y_max - y_min),
+            y_min + (off_r + max(h - 1, 0)) / denom * (y_max - y_min),
+        )
+
+
+def voxel_projection_setup(
+    positions: np.ndarray,
+    proj_res: int,
+    *,
+    fixed_bounds: tuple[float, float, float, float] | None = None,
+) -> tuple[tuple[float, float, float, float], np.ndarray, np.ndarray]:
+    """Compute 2D projection bounds and clipped integer pixel indices ``(xi, yi)``."""
+    if fixed_bounds is not None:
+        x_min, x_max, y_min, y_max = fixed_bounds
+    else:
+        vx_xmin, vx_xmax = float(positions[:, 0].min()), float(positions[:, 0].max())
+        vx_ymin, vx_ymax = float(positions[:, 1].min()), float(positions[:, 1].max())
+        x_pad = (vx_xmax - vx_xmin) * 0.02 + 1e-9
+        y_pad = (vx_ymax - vx_ymin) * 0.02 + 1e-9
+        x_min, x_max = vx_xmin - x_pad, vx_xmax + x_pad
+        y_min, y_max = vx_ymin - y_pad, vx_ymax + y_pad
+    x_span = max(x_max - x_min, 1e-12)
+    y_span = max(y_max - y_min, 1e-12)
+    xi = np.clip(((positions[:, 0] - x_min) / x_span * (proj_res - 1)).astype(int), 0, proj_res - 1)
+    yi = np.clip(((positions[:, 1] - y_min) / y_span * (proj_res - 1)).astype(int), 0, proj_res - 1)
+    return (x_min, x_max, y_min, y_max), xi, yi
+
+
+def crop_nonzero_grid(grid: np.ndarray, *, pad: int, up: int) -> CropWindow | None:
+    """Return a padded :class:`CropWindow` around non-zero pixels, or ``None`` if empty."""
+    nz_rows, nz_cols = np.nonzero(grid)
+    if len(nz_rows) == 0:
+        return None
+    n_rows, n_cols = grid.shape
+    return CropWindow(
+        r0=max(0, int(nz_rows.min()) - pad),
+        r1=min(n_rows, int(nz_rows.max()) + pad + 1),
+        c0=max(0, int(nz_cols.min()) - pad),
+        c1=min(n_cols, int(nz_cols.max()) + pad + 1),
+        proj_res=n_rows,
+        up=up,
+    )

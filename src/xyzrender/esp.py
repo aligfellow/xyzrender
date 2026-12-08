@@ -24,11 +24,13 @@ from xyzrender.contours import (
     chain_segments,
     combined_path_d,
     compute_grid_positions,
+    crop_nonzero_grid,
     gaussian_blur_2d,
     loop_perimeter,
     marching_squares,
     resample_loop,
     upsample_2d,
+    voxel_projection_setup,
 )
 from xyzrender.utils import transform_points
 
@@ -171,37 +173,10 @@ def build_esp_surface(
     # Rotate positions
     lobe_pos = transform_points(lobe_pos, rot, atom_centroid, target_centroid)
 
-    # Tight bounds
-    vx_xmin = float(lobe_pos[:, 0].min())
-    vx_xmax = float(lobe_pos[:, 0].max())
-    vx_ymin = float(lobe_pos[:, 1].min())
-    vx_ymax = float(lobe_pos[:, 1].max())
-    vx_xpad = (vx_xmax - vx_xmin) * 0.02 + 1e-9
-    vx_ypad = (vx_ymax - vx_ymin) * 0.02 + 1e-9
-
-    if fixed_bounds is not None:
-        x_min, x_max, y_min, y_max = fixed_bounds
-    else:
-        x_min = vx_xmin - vx_xpad
-        x_max = vx_xmax + vx_xpad
-        y_min = vx_ymin - vx_ypad
-        y_max = vx_ymax + vx_ypad
-
     # Use a finer projection grid to avoid Moiré artifacts when tilted.
     proj_res = base_res * _PROJ_MULT
-
-    # Pixel coordinates for all above-isovalue voxels
-    lx, ly = lobe_pos[:, 0], lobe_pos[:, 1]
-    xi = np.clip(
-        ((lx - x_min) / (x_max - x_min) * (proj_res - 1)).astype(int),
-        0,
-        proj_res - 1,
-    )
-    yi = np.clip(
-        ((ly - y_min) / (y_max - y_min) * (proj_res - 1)).astype(int),
-        0,
-        proj_res - 1,
-    )
+    bounds, xi, yi = voxel_projection_setup(lobe_pos, proj_res, fixed_bounds=fixed_bounds)
+    x_min, x_max, y_min, y_max = bounds
 
     # Density max-intensity projection (all voxels — needed for contours)
     grid_2d = np.zeros((proj_res, proj_res))
@@ -250,31 +225,27 @@ def build_esp_surface(
 
     # Crop to non-zero bounding box + blur padding before blur/upsample.
     # Avoids processing large empty regions of the projection grid.
-    nz_rows, nz_cols = np.nonzero(grid_2d)
-    if len(nz_rows) == 0:
-        return ESPSurface(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max)
-    blur_pad = max(3, int(_PROJ_BLUR * 2 * 1.5) + 1)  # accommodate largest blur sigma
-    r0 = max(0, int(nz_rows.min()) - blur_pad)
-    r1 = min(proj_res, int(nz_rows.max()) + blur_pad + 1)
-    c0 = max(0, int(nz_cols.min()) - blur_pad)
-    c1 = min(proj_res, int(nz_cols.max()) + blur_pad + 1)
-
     _up = max(1, upsample // _PROJ_MULT)
+    blur_pad = max(3, int(_PROJ_BLUR * 2 * 1.5) + 1)  # accommodate largest blur sigma
+    crop = crop_nonzero_grid(grid_2d, pad=blur_pad, up=_up)
+    if crop is None:
+        return ESPSurface(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max)
+
     # Normalize by blurred occupancy, floored at its median on occupied pixels.
     # The floor preserves the edge fall-off instead of inflating the outline.
-    hit_crop = hit_2d[r0:r1, c0:c1]
+    hit_crop = crop.slice_of(hit_2d)
     hit_blur = gaussian_blur_2d(hit_crop, _PROJ_BLUR)
     hit_inside = hit_blur[hit_crop]
     hit_norm = max(float(np.median(hit_inside)), 1e-12)
     blurred_dens = np.maximum(
-        gaussian_blur_2d(grid_2d[r0:r1, c0:c1], _PROJ_BLUR) / np.maximum(hit_blur, hit_norm),
+        gaussian_blur_2d(crop.slice_of(grid_2d), _PROJ_BLUR) / np.maximum(hit_blur, hit_norm),
         0.0,
     )
 
     def _weighted_blur(num: np.ndarray, sigma: float, fill: float) -> np.ndarray:
         """Divide blurred sums by blurred weights; fill where weights are negligible."""
-        blurred = gaussian_blur_2d(num[r0:r1, c0:c1], sigma)
-        weight = gaussian_blur_2d(wt_sum[r0:r1, c0:c1], sigma)
+        blurred = gaussian_blur_2d(crop.slice_of(num), sigma)
+        weight = gaussian_blur_2d(crop.slice_of(wt_sum), sigma)
         return np.divide(blurred, weight, out=np.full_like(blurred, fill), where=weight > 1e-12)
 
     blurred_esp = _weighted_blur(esp_sum, _PROJ_BLUR * 1.5, 0.0)
@@ -286,10 +257,7 @@ def build_esp_surface(
     up_z = upsample_2d(blurred_z, _up)
 
     h, w = up_dens.shape
-    # Resolution and offsets for coordinate mapping (contour loops → screen)
-    res = proj_res * _up
-    crop_off_r = r0 * _up
-    crop_off_c = c0 * _up
+    res = crop.res
 
     # --- Build ESP heatmap PNG ---
     esp_above = up_esp[up_dens > isovalue]
@@ -411,10 +379,9 @@ def build_esp_surface(
         upper = float(np.percentile(above, 85))
         upper = max(upper, isovalue * 1.5)
         thresholds = np.geomspace(isovalue, upper, n_layers)
-        crop_offset = np.array([crop_off_r, crop_off_c])
         for threshold in thresholds:
             raw_loops = chain_segments(marching_squares(contour_field, float(threshold)))
-            offset_loops = [loop + crop_offset for loop in raw_loops]
+            offset_loops = crop.map_loops(raw_loops, pre_upsampled=True)
             loops = [resample_loop(lp) for lp in offset_loops if loop_perimeter(lp) >= MIN_LOOP_PERIMETER]
             if loops:
                 layers.append(LobeContour2D(loops=loops, phase="pos", z_depth=0.0))
@@ -438,13 +405,7 @@ def build_esp_surface(
     png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     data_uri = f"data:image/png;base64,{png_b64}"
 
-    # World-space bounds of the cropped PNG window [r0:r1, c0:c1] inside res x res,
-    # matching the pixel-to-world mapping used by combined_path_d().
-    denom = max(res - 1, 1)
-    img_x_min = x_min + crop_off_c / denom * (x_max - x_min)
-    img_x_max = x_min + (crop_off_c + max(w - 1, 0)) / denom * (x_max - x_min)
-    img_y_min = y_min + crop_off_r / denom * (y_max - y_min)
-    img_y_max = y_min + (crop_off_r + max(h - 1, 0)) / denom * (y_max - y_min)
+    img_bounds = crop.world_bounds(bounds, (h, w))
 
     total_loops = sum(len(lc.loops) for lc in layers)
     logger.debug(
@@ -467,7 +428,7 @@ def build_esp_surface(
         layers=layers,
         esp_vmin=esp_vmin,
         esp_vmax=esp_vmax,
-        img_bounds=(img_x_min, img_x_max, img_y_min, img_y_max),
+        img_bounds=img_bounds,
     )
 
 

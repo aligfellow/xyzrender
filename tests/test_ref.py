@@ -153,7 +153,7 @@ def test_ref_corotates_centroid_dummy_nodes(tmp_path):
     Verified via distances from each * to its nearest real atoms — these must
     be invariant under any rigid transform.
     """
-    from xyzrender.api import _apply_reference
+    from xyzrender.scene import _apply_reference
     from xyzrender.types import RenderConfig
 
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=True)

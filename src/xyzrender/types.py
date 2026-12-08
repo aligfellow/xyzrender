@@ -739,7 +739,8 @@ class RenderConfig:
     bond_orders: bool = True
     ts_bonds: list[tuple[int, int]] = field(default_factory=list)  # 0-indexed pairs
     nci_bonds: list[tuple[int, int]] = field(default_factory=list)  # 0-indexed pairs
-    vdw_indices: list[int] | None = None
+    show_vdw: bool | None = None  # draw VdW sphere overlay (None auto-enables iff vdw_indices is non-empty)
+    vdw_indices: list[int] | None = None  # 0-indexed subset when show_vdw=True; None = all atoms
     vdw_opacity: float = 0.5
     vdw_scale: float = 1.0
     vdw_gradient_strength: float = 1.6  # strength for VdW sphere gradient darken
@@ -880,6 +881,11 @@ class RenderConfig:
     style_regions: list[StyleRegion] = field(default_factory=list)
     # Preset-defined regions: {"M": "flat"} or {"M": {"atom_scale": 4.0}} resolved at render time
     region_specs: dict[str, str | dict] | None = None
+
+    def __post_init__(self) -> None:
+        """Resolve omitted ``show_vdw`` from ``vdw_indices``."""
+        if self.show_vdw is None:
+            self.show_vdw = bool(self.vdw_indices)
 
 
 @dataclass

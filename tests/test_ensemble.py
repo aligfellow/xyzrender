@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from xyzrender import SVGResult, load, render, renderer
-from xyzrender.api import EnsembleFrames, _filter_molecule_atoms
+from xyzrender.api import EnsembleFrames
 from xyzrender.ensemble import align, merge_graphs
 from xyzrender.merge import _Z_NUDGE
+from xyzrender.scene import _filter_molecule_atoms
 
 if TYPE_CHECKING:
     from pathlib import Path

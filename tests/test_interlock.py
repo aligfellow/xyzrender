@@ -92,7 +92,8 @@ def test_cartoon_interlock_bands_share_one_material_group(overlay):
 
     cfg = build_config("default" if overlay else "vdw", gradient="bands", gradient_bands=3, fog=False)
     if overlay:
-        cfg.vdw_indices = []
+        cfg.show_vdw = True
+        cfg.vdw_indices = None
         cfg.vdw_opacity = 0.5
         cfg.vdw_outline_width = 1.0
     else:
@@ -157,7 +158,7 @@ def test_render_overlay_with_interlock_emits_polygons(xs, polygon_count):
     for node, x in enumerate(xs):
         graph.add_node(node, symbol="C", position=(x, 0.0, 0.0))
     cfg = build_render_config(
-        {"vdw_indices": [], "vdw_opacity": 1.0, "vdw_interlocking": True, "fog": False, "gradient": False}, {}
+        {"show_vdw": True, "vdw_opacity": 1.0, "vdw_interlocking": True, "fog": False, "gradient": False}, {}
     )
     root = ET.fromstring(str(render(Molecule(graph), config=cfg, cmap={1: 0, 2: 0.5, 3: 1}, orient=False)))
     overlay = root.find("{*}g[@opacity='1.0']")
