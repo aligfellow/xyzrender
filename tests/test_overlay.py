@@ -13,16 +13,6 @@ from xyzrender.overlay import align, kabsch_align, merge_graphs
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
-@pytest.fixture(scope="module")
-def caffeine():
-    return load(STRUCTURES / "caffeine.xyz")
-
-
-@pytest.fixture(scope="module")
-def ethanol():
-    return load(STRUCTURES / "ethanol.xyz")
-
-
 # ---------------------------------------------------------------------------
 # align()
 # ---------------------------------------------------------------------------

@@ -40,30 +40,14 @@ _CORONENE_ATOMS = 36  # C24H12
 
 
 class TestParseMol:
-    def test_atom_count(self):
+    def test_parse_mol_caffeine(self):
         from xyzrender.parsers import parse_mol
 
         d = parse_mol(_CAFFEINE_SDF)
         assert len(d.atoms) == _CAFFEINE_ATOMS
-
-    def test_element_symbols(self):
-        from xyzrender.parsers import parse_mol
-
-        d = parse_mol(_CAFFEINE_SDF)
-        symbols = {sym for sym, _ in d.atoms}
-        assert {"C", "N", "O", "H"} == symbols
-
-    def test_bonds_present(self):
-        from xyzrender.parsers import parse_mol
-
-        d = parse_mol(_CAFFEINE_SDF)
+        assert {sym for sym, _ in d.atoms} == {"C", "N", "O", "H"}
         assert d.bonds is not None
         assert len(d.bonds) > 0
-
-    def test_no_pbc_cell(self):
-        from xyzrender.parsers import parse_mol
-
-        d = parse_mol(_CAFFEINE_SDF)
         assert d.pbc_cell is None
 
     def test_v2000_fixed_width_bonds_over_99_atoms(self, tmp_path):
@@ -104,43 +88,24 @@ class TestParseMol:
 
 
 class TestParseSdf:
-    def test_atom_count(self):
+    def test_parse_sdf_single_and_multiframe(self):
         from xyzrender.parsers import parse_sdf
 
         d = parse_sdf(_CAFFEINE_SDF, frame=0)
         assert len(d.atoms) == _CAFFEINE_ATOMS
-
-    def test_bonds_present(self):
-        from xyzrender.parsers import parse_sdf
-
-        d = parse_sdf(_CAFFEINE_SDF, frame=0)
         assert d.bonds is not None
         assert len(d.bonds) > 0
+
+        d0 = parse_sdf(_MULTI_SDF, frame=0)
+        d1 = parse_sdf(_MULTI_SDF, frame=1)
+        assert len(d0.atoms) == _CAFFEINE_ATOMS
+        assert len(d1.atoms) == 3  # water
 
     def test_frame_out_of_range(self):
         from xyzrender.parsers import parse_sdf
 
         with pytest.raises(IndexError):
             parse_sdf(_CAFFEINE_SDF, frame=99)
-
-    def test_multi_frame0(self):
-        from xyzrender.parsers import parse_sdf
-
-        d = parse_sdf(_MULTI_SDF, frame=0)
-        assert len(d.atoms) == _CAFFEINE_ATOMS
-
-    def test_multi_frame1(self):
-        from xyzrender.parsers import parse_sdf
-
-        d = parse_sdf(_MULTI_SDF, frame=1)
-        assert len(d.atoms) == 3  # water
-
-    def test_multi_frame_selects_different_molecules(self):
-        from xyzrender.parsers import parse_sdf
-
-        d0 = parse_sdf(_MULTI_SDF, frame=0)
-        d1 = parse_sdf(_MULTI_SDF, frame=1)
-        assert len(d0.atoms) != len(d1.atoms)
 
 
 # ---------------------------------------------------------------------------
@@ -149,23 +114,12 @@ class TestParseSdf:
 
 
 class TestParseMol2:
-    def test_atom_count(self):
+    def test_parse_mol2_water(self):
         from xyzrender.parsers import parse_mol2
 
         d = parse_mol2(_WATER_MOL2)
         assert len(d.atoms) == 3
-
-    def test_element_symbols(self):
-        from xyzrender.parsers import parse_mol2
-
-        d = parse_mol2(_WATER_MOL2)
-        symbols = {sym for sym, _ in d.atoms}
-        assert symbols == {"O", "H"}
-
-    def test_bonds_present(self):
-        from xyzrender.parsers import parse_mol2
-
-        d = parse_mol2(_WATER_MOL2)
+        assert {sym for sym, _ in d.atoms} == {"O", "H"}
         assert d.bonds is not None
         assert len(d.bonds) == 2
 
@@ -176,40 +130,18 @@ class TestParseMol2:
 
 
 class TestParsePdb:
-    def test_atom_count(self):
+    def test_parse_pdb_and_cryst1(self):
         from xyzrender.parsers import parse_pdb
 
         d = parse_pdb(_WATER_PDB)
         assert len(d.atoms) == 3
-
-    def test_element_symbols(self):
-        from xyzrender.parsers import parse_pdb
-
-        d = parse_pdb(_WATER_PDB)
-        symbols = {sym for sym, _ in d.atoms}
-        assert symbols == {"O", "H"}
-
-    def test_no_cryst1(self):
-        from xyzrender.parsers import parse_pdb
-
-        d = parse_pdb(_WATER_PDB)
+        assert {sym for sym, _ in d.atoms} == {"O", "H"}
         assert d.pbc_cell is None
 
-    def test_cryst1_parsed(self):
-        from xyzrender.parsers import parse_pdb
-
-        d = parse_pdb(_WATER_PDB_CRYST)
-        assert d.pbc_cell is not None
-        assert d.pbc_cell.shape == (3, 3)
-
-    def test_cryst1_orthorhombic(self):
-        from xyzrender.parsers import parse_pdb
-
-        d = parse_pdb(_WATER_PDB_CRYST)
-        assert d.pbc_cell is not None
-        # Cubic cell -> diagonal matrix with all 10 A
-        diag = np.diag(d.pbc_cell)
-        np.testing.assert_allclose(diag, [10.0, 10.0, 10.0], atol=1e-2)
+        dc = parse_pdb(_WATER_PDB_CRYST)
+        assert dc.pbc_cell is not None
+        assert dc.pbc_cell.shape == (3, 3)
+        np.testing.assert_allclose(np.diag(dc.pbc_cell), [10.0, 10.0, 10.0], atol=1e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -481,64 +413,37 @@ class TestParseCjson:
 
 
 class TestLoaders:
-    def test_load_sdf_nodes(self):
+    def test_load_sdf_graph_and_rebuild(self):
         from xyzrender.readers import load_molecule
 
         g, _ = load_molecule(_CAFFEINE_SDF)
         assert g.number_of_nodes() == _CAFFEINE_ATOMS
-
-    def test_load_sdf_edges(self):
-        from xyzrender.readers import load_molecule
-
-        g, _ = load_molecule(_CAFFEINE_SDF)
         assert g.number_of_edges() > 0
+        for i in g.nodes:
+            assert "symbol" in g.nodes[i]
+            assert len(g.nodes[i]["position"]) == 3
+        for _, _, d in g.edges(data=True):
+            assert d["bond_order"] > 0
 
-    def test_load_sdf_rebuild(self):
-        from xyzrender.readers import load_molecule
+        g_rebuilt, _ = load_molecule(_CAFFEINE_SDF, rebuild=True)
+        assert g_rebuilt.number_of_nodes() == _CAFFEINE_ATOMS
 
-        g, _ = load_molecule(_CAFFEINE_SDF, rebuild=True)
-        assert g.number_of_nodes() == _CAFFEINE_ATOMS
-
-    def test_load_mol2_nodes(self):
-        from xyzrender.readers import load_molecule
-
-        g, _ = load_molecule(_WATER_MOL2)
-        assert g.number_of_nodes() == 3
-
-    def test_load_pdb_no_crystal(self):
-        from xyzrender.readers import load_molecule
-
-        g, crystal = load_molecule(_WATER_PDB)
-        assert g.number_of_nodes() == 3
-        assert crystal is None
-
-    def test_load_pdb_with_crystal(self):
+    def test_load_mol2_and_pdb(self):
         from xyzrender.readers import load_molecule
         from xyzrender.types import CellData
 
-        g, crystal = load_molecule(_WATER_PDB_CRYST)
-        assert g.number_of_nodes() == 3
-        assert isinstance(crystal, CellData)
-        assert crystal.lattice.shape == (3, 3)
-        # Cubic 10 A cell
-        np.testing.assert_allclose(np.diag(crystal.lattice), [10.0, 10.0, 10.0], atol=1e-2)
+        g_mol2, _ = load_molecule(_WATER_MOL2)
+        assert g_mol2.number_of_nodes() == 3
 
-    def test_node_attributes(self):
-        from xyzrender.readers import load_molecule
+        g_pdb, crystal = load_molecule(_WATER_PDB)
+        assert g_pdb.number_of_nodes() == 3
+        assert crystal is None
 
-        g, _ = load_molecule(_CAFFEINE_SDF)
-        for i in g.nodes:
-            assert "symbol" in g.nodes[i]
-            assert "position" in g.nodes[i]
-            assert len(g.nodes[i]["position"]) == 3
-
-    def test_edge_attributes(self):
-        from xyzrender.readers import load_molecule
-
-        g, _ = load_molecule(_CAFFEINE_SDF)
-        for _, _, d in g.edges(data=True):
-            assert "bond_order" in d
-            assert d["bond_order"] > 0
+        g_cryst, cell = load_molecule(_WATER_PDB_CRYST)
+        assert g_cryst.number_of_nodes() == 3
+        assert isinstance(cell, CellData)
+        assert cell.lattice.shape == (3, 3)
+        np.testing.assert_allclose(np.diag(cell.lattice), [10.0, 10.0, 10.0], atol=1e-2)
 
     def test_load_cjson_graph(self):
         from xyzrender.readers import load_molecule

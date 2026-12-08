@@ -1955,3 +1955,40 @@ def test_render_gif_temp_output_closes_fd(monkeypatch):
         assert created_fds[0] in closed
     finally:
         result.path.unlink(missing_ok=True)
+
+
+def test_diffuse_frames_anchor_pinning_bonds_and_reverse():
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.diffuse import diffuse_frames, parse_anchor
+
+    assert parse_anchor(None) is None
+    assert parse_anchor("1-3,5") == {0, 1, 2, 4}
+    assert parse_anchor([1, 4]) == {0, 3}
+
+    g = nx.Graph()
+    # Include an atom exactly at the centroid (0, 0, 0) to exercise the at_center branch
+    g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    g.add_node(1, symbol="H", position=(1.0, 0.0, 0.0))
+    g.add_node(2, symbol="H", position=(-1.0, 0.0, 0.0))
+    g.add_edges_from([(0, 1), (0, 2)])
+
+    # Forward scatter with anchor={0}: frame 0 is exact equilibrium, anchor 0 never moves
+    fwd = diffuse_frames(g, n_frames=6, noise=0.2, bonds="fade", reverse=False, seed=7, anchor={0})
+    assert len(fwd) == 6
+    np.testing.assert_allclose(fwd[0]["positions"], [(0, 0, 0), (1, 0, 0), (-1, 0, 0)], atol=1e-12)
+    assert fwd[0]["hull_opacity_factor"] == pytest.approx(1.0)
+    assert fwd[-1]["hull_opacity_factor"] == pytest.approx(0.0)
+    for frame in fwd:
+        np.testing.assert_allclose(frame["positions"][0], (0.0, 0.0, 0.0), atol=1e-12)
+    assert any(op < 1.0 for op in fwd[-1]["bond_opacities"].values())
+
+    # Reverse assembly: final frame matches equilibrium
+    rev = diffuse_frames(g, n_frames=6, noise=0.2, bonds="fade", reverse=True, seed=7, anchor={0})
+    np.testing.assert_allclose(rev[-1]["positions"], [(0, 0, 0), (1, 0, 0), (-1, 0, 0)], atol=1e-12)
+
+    # bonds="hide" zeroes every bond opacity and omits hull_opacity_factor
+    hidden = diffuse_frames(g, n_frames=4, noise=0.1, bonds="hide", reverse=False, seed=7)
+    assert all(op == 0.0 for op in hidden[0]["bond_opacities"].values())
+    assert "hull_opacity_factor" not in hidden[0]

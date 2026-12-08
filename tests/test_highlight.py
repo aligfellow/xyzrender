@@ -1,19 +1,9 @@
 """Tests for --hl (highlight) atom group coloring."""
 
-from pathlib import Path
-
 import pytest
 
-from xyzrender import load, render
+from xyzrender import render
 from xyzrender.colors import Color, resolve_color
-
-STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
-
-
-@pytest.fixture(scope="module")
-def caffeine():
-    return load(STRUCTURES / "caffeine.xyz")
-
 
 # ---------------------------------------------------------------------------
 # Single-group highlight (backward compat)

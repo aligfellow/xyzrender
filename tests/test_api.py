@@ -23,21 +23,6 @@ STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
 # ---------------------------------------------------------------------------
-# Fixtures — loaded once per module to avoid repeated file I/O
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def caffeine():
-    return load(STRUCTURES / "caffeine.xyz")
-
-
-@pytest.fixture(scope="module")
-def ethanol():
-    return load(STRUCTURES / "ethanol.xyz")
-
-
-# ---------------------------------------------------------------------------
 # load()
 # ---------------------------------------------------------------------------
 

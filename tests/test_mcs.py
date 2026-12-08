@@ -26,11 +26,6 @@ def anthracene():
     return load(STRUCTURES / "anthracene.xyz")
 
 
-@pytest.fixture(scope="module")
-def ethanol():
-    return load(STRUCTURES / "ethanol.xyz")
-
-
 # ---------------------------------------------------------------------------
 # Core matching tests
 # ---------------------------------------------------------------------------
