@@ -261,10 +261,10 @@ If you find yourself repeating the same `--config + flag` combination across man
    scalar overlay shortcuts take precedence. Fog and canvas remain global.
 
    Crystal replicas and periodic ghost atoms inherit source-selected atom
-   colormaps, opacity, regions, highlights, glow, VdW selection and explicit
-   hydrogen visibility. Ghost opacity remains capped by `ghost_opacity`.
-   Bond requests, bond-property pairs, annotations and late radius selectors
-   retain their separate index rules; they are not expanded by this inheritance.
+   colormaps, opacity, regions, highlights, glow, VdW selection, radius scales,
+   explicit hydrogen visibility, bond colormaps, and manual TS/NCI bond styles.
+   Ghost opacity remains capped by `ghost_opacity`. Annotations remain anchored
+   to primary source atoms.
 
 6. **Tweak fields not exposed as kwargs.** `build_config()`'s kwargs cover the common style knobs only. For everything else (e.g. `vdw_interlocking`, `skeletal_label_color`, the `overlay` block) set the value in your JSON file, or edit the `RenderConfig` directly:
 
