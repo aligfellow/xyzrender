@@ -161,3 +161,83 @@ def test_rotate_with_viewer_preserves_atom_lattice_fractional_coords(monkeypatch
         f"rotate_with_viewer drifted atoms relative to lattice. "
         f"before={frac_before.tolist()}, after={frac_after.tolist()}"
     )
+
+
+@pytest.mark.parametrize("ensemble", [False, True])
+def test_viewer_wrapping_rebases_source_without_losing_known_view(tmp_path, monkeypatch, ensemble):
+    import copy
+
+    from xyzrender import load, orient
+    from xyzrender.cube import CubeData
+    from xyzrender.utils import RigidTransform
+
+    path = tmp_path / "hydrogen.xyz"
+    comment = 'Lattice="10 0 0 0 10 0 0 0 10" charge=0 multiplicity=1'
+    path.write_text(f"2\n{comment}\nH 0 0 -.37\nH 0 0 .37\n2\n{comment}\nH 1 0 -.37\nH 1 0 .37\n")
+    mol = load(
+        path,
+        ensemble=ensemble,
+        reference_frame=1 if ensemble else 0,
+        auto_align=False,
+        charge=0,
+        kekule=True,
+        rebuild=True,
+        nci_detect="hb",
+    )
+    assert mol._input is not None
+    parsed = mol._input
+    mol.graph.nodes[0]["custom"] = "kept"
+    atoms = copy.deepcopy(mol._input.data.atoms)
+    cube = CubeData(atoms, np.zeros(3), np.eye(3), (1, 1, 1), np.ones((1, 1, 1)), None)
+    mol.cube_data = cube
+    mol.orient(tilt_degrees=17)
+    before = mol.copy()
+    source = mol._source()
+    positions = np.array([data["position"] for _, data in mol.graph.nodes(data=True)])
+    rotation = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    assert mol.cell_data is not None
+    wrapped = (positions - positions.mean(axis=0)) @ rotation.T + positions.mean(axis=0)
+    wrapped[0] += mol.cell_data.lattice[0] @ rotation.T
+    pose = RigidTransform(rotation, positions.mean(axis=0), wrapped.mean(axis=0))
+    output = "rot:" + ",".join(str(v) for v in rotation.ravel()) + "\n2\nviewer\n"
+    output += "".join(f"H {p[0]} {p[1]} {p[2]}\n" for p in wrapped)
+    monkeypatch.setattr("xyzrender.viewer._run_ase_viewer", lambda *_a, **_kw: output)
+
+    orient(mol, viewer="ase")
+
+    frame = mol._source()
+    assert mol._input is not None
+    assert mol._input.charge == 0
+    assert mol._input.chemistry == parsed.chemistry
+    assert mol._input.rebuild == parsed.rebuild
+    assert mol._input.data.bonds == parsed.data.bonds
+    assert mol._input.data.formal_charges == parsed.data.formal_charges
+    assert mol._input.nci_types == parsed.nci_types
+    assert mol._input.data.atoms == list(frame.atoms)
+    assert mol.graph.nodes[0]["custom"] == "kept"
+    assert list(mol.graph.edges(data=True)) == list(before.graph.edges(data=True))
+    assert not frame.volume_compatible
+    np.testing.assert_allclose(frame.pose.rotation, rotation @ source.pose.rotation, atol=1e-9)
+    np.testing.assert_allclose(frame.pose.points(np.array([p for _, p in frame.atoms])), wrapped, atol=1e-9)
+    assert source.volume_compatible
+    assert parsed.data.atoms == atoms
+    assert cube.atoms == atoms
+    assert before._source() is source
+    before._surface_pose(cube)
+    with pytest.raises(ValueError, match="non-rigid physical preparation"):
+        mol._surface_pose(cube)
+    if ensemble:
+        assert mol.ensemble is not None
+        assert before.ensemble is not None
+        ref = mol.ensemble.reference_idx
+        other = 1 - ref
+        np.testing.assert_allclose(mol.ensemble.positions[ref], wrapped, atol=1e-9)
+        np.testing.assert_allclose(
+            mol.ensemble.positions[other], pose.points(before.ensemble.positions[other]), atol=1e-9
+        )
+        assert mol.ensemble._sources[ref].data.atoms == list(frame.atoms)
+        assert mol.ensemble._sources[other] is before.ensemble._sources[other]
+        assert mol.ensemble._nci_types == before.ensemble._nci_types
+        np.testing.assert_allclose(
+            mol.ensemble._poses[other].rotation, rotation @ before.ensemble._poses[other].rotation
+        )

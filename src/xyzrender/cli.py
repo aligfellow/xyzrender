@@ -1026,16 +1026,10 @@ def main() -> None:
             p.error(str(exc))
 
     from xyzrender import configure_logging
-    from xyzrender.api import (
-        Molecule,
-        _apply_render_overlays,
-        load,
-        orient,
-        render,
-        render_gif,
-    )
+    from xyzrender.api import load, orient, render, render_gif
     from xyzrender.config import build_config
     from xyzrender.readers import load_stdin
+    from xyzrender.types import Molecule
 
     configure_logging(verbose=True, debug=args.debug)
 
@@ -1262,9 +1256,22 @@ def main() -> None:
                 # explicit request for a frame, so a camera saved in the file
                 # (CJSON modelView) only applies when neither was given.
                 camera=args.orient is None,
+                ensemble=args.ensemble and not needs_ts,
+                align_atoms=args.align_atoms,
+                ensemble_color=args.ensemble_color,
+                ensemble_opacity=args.opacity,
+                auto_align=True if args.align is None else args.align,
             )
         except ValueError as e:
             p.error(str(e))
+
+    # Physical preparation belongs to the API, before selectors or annotations.
+    from xyzrender.api import _prepare_model
+
+    try:
+        mol = _prepare_model(mol, unwrap=args.unwrap)
+    except ValueError as e:
+        p.error(str(e))
 
     if (args.only or args.exclude) and (has_vibration or args.gif_trj):
         p.error("--only/--exclude are not supported with vibration modes or --gif-trj")
@@ -1276,7 +1283,7 @@ def main() -> None:
         except (TypeError, ValueError) as e:
             p.error(str(e))
 
-    # Resolve atom-spec driven options now that atom symbols are available.
+    # VdW selection is still resolved here; maps, regions and glow go to the API.
     from xyzrender.selectors import resolve_atom_indices
 
     if args.vdw is not None:
@@ -1299,13 +1306,6 @@ def main() -> None:
         cfg.h_scale = args.h_scale
     if args.vdw_h_scale is not None:
         cfg.vdw_h_scale = args.vdw_h_scale
-    if args.glow is not None:
-        cfg.glow_indices = sorted(resolve_atom_indices(args.glow, mol.graph))
-
-    # Style regions (user-defined + preset-defined from JSON)
-    from xyzrender.api import _apply_style_regions
-
-    _apply_style_regions(cfg, mol.graph, regions=args.region)
 
     # Resolve hull argument string → type for render().
     # Actual detection happens inside render() after crystal images / supercell.
@@ -1385,12 +1385,6 @@ def main() -> None:
         except ValueError as e:
             p.error(str(e))
 
-    # Resolve scalar maps through the same validation/loading path as render().
-    try:
-        _apply_render_overlays(cfg, mol.graph, cmap=args.cmap, bond_cmap=args.bond_cmap)
-    except (ValueError, FileNotFoundError) as e:
-        p.error(str(e))
-
     if args.cbar_unit:
         cfg.cbar_unit = args.cbar_unit
 
@@ -1412,25 +1406,19 @@ def main() -> None:
                 args.ref,
             )
         else:
-            # Unwrap before the viewer opens so it shows whole molecules;
-            # render(unwrap=True) re-runs it for the output image.
-            if args.unwrap and mol.cell_data is not None:
-                from xyzrender.crystal import unwrap_molecules
-
-                unwrap_molecules(mol.graph, mol.cell_data)
-
             # Pre-loaded overlay (if any) receives the same rigid rotation so its
             # geometry tracks the base under --no-align.  With Kabsch alignment
             # this is a harmless no-op (Kabsch re-aligns).
-            from xyzrender.api import Molecule as _Molecule
+            from xyzrender.types import Molecule as _Molecule
 
             _also = [args.overlay] if isinstance(args.overlay, _Molecule) else None
             orient(mol, also=_also, viewer=args.viewer)
             if not mol.oriented:
                 sys.exit(1)
 
-    # --- Ensemble: load all frames, align onto (possibly oriented) reference ---
-    if args.ensemble:
+    # graphRC's separately requested TS reference still enters through its
+    # analysis boundary; ordinary ensembles were loaded once above.
+    if args.ensemble and needs_ts:
         mol = load(
             args.input,
             ensemble=True,
@@ -1445,10 +1433,6 @@ def main() -> None:
             kekule=args.kekule,
             reference_mol=mol,
         )
-    # --- Crystal ghost resolution ---
-    # Ghosts default: on whenever the molecule carries cell_data (auto-detected or explicit)
-    _show_ghosts = args.ghosts if args.ghosts is not None else mol.cell_data is not None
-
     # Validate supercell usage: allowed for any input that has a valid lattice.
     if _supercell != (1, 1, 1):
         if mol.cell_data is None:
@@ -1461,19 +1445,6 @@ def main() -> None:
         lat = np.array(lat, dtype=float)
         if lat.shape != (3, 3) or np.allclose(lat, 0.0):
             p.error("--supercell requires a non-zero 3x3 lattice matrix.")
-
-    # --- Bond rules: apply once to mol.graph so render() and render_gif() both
-    #     receive the resolved graph; their internal guards then become no-ops.
-    #     Skip when an overlay is active — render() applies rules after merging
-    #     so the rules see both molecules' atoms / aromatic rings (needed for
-    #     haptic on the overlay, for example).
-    if (cfg.unbond or cfg.bond or cfg.haptic) and not args.overlay:
-        from xyzrender.bond_rules import apply_bond_rules
-
-        apply_bond_rules(mol.graph, cfg)
-        cfg.unbond = []
-        cfg.bond = []
-        cfg.haptic = False
 
     # Per-atom opacity: validate numeric values up-front, then hand selector specs
     # to the shared resolver (same path the Python API uses).  Later specs overwrite
@@ -1517,11 +1488,14 @@ def main() -> None:
             config=cfg,
             mol_color=args.mol_color,
             highlight=_highlight,
+            cmap=args.cmap,
+            bond_cmap=args.bond_cmap,
+            regions=args.region,
             no_cell=args.no_cell,
             axes=args.axes,
             axis=args.axis,
             supercell=_supercell,
-            ghosts=_show_ghosts,
+            ghosts=args.ghosts,
             cell_color=args.cell_color,
             cell_width=args.cell_width,
             ghost_opacity=args.ghost_opacity,
@@ -1568,7 +1542,7 @@ def main() -> None:
             output=args.output,
             ref=args.ref,
         )
-    except ValueError as e:
+    except (ValueError, FileNotFoundError) as e:
         p.error(str(e))
 
     # --- GIF output ---
@@ -1600,6 +1574,9 @@ def main() -> None:
                 config=cfg,
                 mol_color=args.mol_color,
                 highlight=_highlight,
+                cmap=args.cmap,
+                bond_cmap=args.bond_cmap,
+                regions=args.region,
                 gif_rot=args.gif_rot or None,
                 gif_bounce=args.gif_bounce,
                 gif_trj=args.gif_trj,
@@ -1647,7 +1624,7 @@ def main() -> None:
                 axes=args.axes,
                 axis=args.axis,
                 supercell=_supercell,
-                ghosts=_show_ghosts,
+                ghosts=args.ghosts,
                 cell_color=args.cell_color,
                 cell_width=args.cell_width,
                 ghost_opacity=args.ghost_opacity,
@@ -1671,7 +1648,7 @@ def main() -> None:
                 pore_opacity=args.pore_opacity,
                 hide_metals=args.hide_metals,
             )
-        except ValueError as e:
+        except (ValueError, FileNotFoundError) as e:
             p.error(str(e))
 
 

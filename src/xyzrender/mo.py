@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from xyzrender.cube import CubeData
     from xyzrender.types import MOParams, RenderConfig
+    from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
 
@@ -483,13 +484,16 @@ def recompute_mo(
     cube: CubeData,
     surface_opacity: float,
     _cache: dict,
+    *,
+    _pose: RigidTransform | None = None,
 ) -> None:
     """Recompute MO contours for the current graph orientation (GIF frames).
 
     *_cache* is a mutable dict managed by the caller across frames.  On the
     first call it is populated with pre-computed 3D lobes, grid positions,
-    and a bounding sphere radius.  Subsequent calls reuse these cached values
-    and only update the Kabsch rotation.
+    and a bounding sphere radius. Subsequent calls reuse these cached values
+    and apply the supplied pose. Direct calls without a pose use the shared
+    initial-registration adapter.
 
     Parameters
     ----------
@@ -506,18 +510,24 @@ def recompute_mo(
         Opacity to apply to the MO surface.
     _cache:
         Mutable dict for inter-frame caching.  Populated on first call.
+    _pose:
+        Resolved cube-to-frame pose with the cube atom centroid as its source
+        center. Rotation workers supply this known pose instead of fitting
+        atom coordinates. Omit only for direct calls with untracked geometry.
     """
-    from xyzrender.utils import kabsch_rotation
+    from xyzrender.utils import align_cube_to_atoms
 
     # Cache lobes and positions on first call
     if "lobes_3d" not in _cache:
         _cache["lobes_3d"] = find_3d_lobes(cube.grid_data, params.isovalue, steps=cube.steps)
         _cache["pos_flat_ang"] = compute_grid_positions(cube)
 
-    orig = np.array([p for _, p in cube.atoms], dtype=float)
-    curr = np.array([graph.nodes[i]["position"] for i in graph.nodes()], dtype=float)
-    atom_centroid = orig.mean(axis=0)
-    target_centroid = curr.mean(axis=0)
+    if _pose is None:
+        rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, graph)
+    else:
+        rot = _pose.rotation
+        atom_centroid = _pose.source_center
+        target_centroid = _pose.target_center
 
     # Cache bounding sphere: rotation-invariant bounds from cube corners.
     if "_bounding_radius" not in _cache:
@@ -532,8 +542,6 @@ def recompute_mo(
         float(target_centroid[1] - r),
         float(target_centroid[1] + r),
     )
-
-    rot = kabsch_rotation(orig, curr)
 
     config.mo_contours = build_mo_contours(
         cube,

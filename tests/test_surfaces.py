@@ -54,6 +54,49 @@ def cube_from_array(
     )
 
 
+@pytest.mark.parametrize("atom_count", [1, 2])
+@pytest.mark.parametrize("surface", ["mo", "dens"])
+def test_source_volume_retains_known_roll_through_copy_and_filter(atom_count, surface, tmp_path):
+    """Atom symmetry must not erase a known camera roll of an attached volume."""
+    from unittest.mock import patch
+
+    from xyzrender import render_gif
+    from xyzrender.api import Molecule, _filter_molecule_atoms
+
+    cube = cube_from_array(np.zeros((2, 2, 2)))
+    cube.atoms = (
+        [("H", (0.0, 0.0, 0.0))]
+        if atom_count == 1
+        else [
+            ("H", (0.0, 0.0, -1.0)),
+            ("H", (0.0, 0.0, 1.0)),
+        ]
+    )
+    mol = Molecule(graph_from_cube(cube), cube_data=cube)
+    rotation = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    mol._apply_camera(rotation)
+    rotation[:] = np.eye(3)  # Retained provenance must own its pose arrays.
+    selected = _filter_molecule_atoms(mol.copy(), only="1")
+    point = np.array([[1.0, 0.0, 0.0]])
+    assert np.allclose(selected._surface_pose(cube).points(point), [[0.0, 1.0, 0.0]])
+    selected._apply_camera(np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+    assert np.allclose(selected._surface_pose(cube).points(point), [[-1.0, 0.0, atom_count - 1.0]])
+    assert np.allclose(mol._surface_pose(cube).points(point), [[0.0, 1.0, 0.0]])
+    assert cube.atoms[0][1] == (0.0, 0.0, -(atom_count - 1.0))
+    ref = tmp_path / "view.xyz"
+    selected.to_xyz(ref)
+    with patch("xyzrender.gif.render_rotation_gif") as worker:
+        render_gif(
+            selected, gif_rot="y", ref=ref, mo=surface == "mo", dens=surface == "dens", output=tmp_path / "view.gif"
+        )
+    payload = worker.call_args.kwargs
+    assert payload[f"{surface}_cube"] is cube
+    assert payload[f"{surface}_params"] is not None
+    np.testing.assert_allclose(
+        payload["_surface_pose"].points(np.eye(3)), np.diag([-1, -1, 1]) + np.array([0, 0, atom_count - 1]), atol=1e-8
+    )
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

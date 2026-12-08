@@ -25,6 +25,14 @@ render(mol, output="caffeine.png")   # save as PNG
 render("caffeine.xyz")
 ```
 
+`load()` establishes the source geometry and settings used by later renders.
+Internal preparation trusts this loaded source; it does not reconstruct and
+revalidate the source at each handoff.
+Use API operations on loaded models to keep their geometry, cell and attached
+volumes in the same frame. For geometry edited outside the API, construct a new
+`Molecule(graph=graph, cell_data=cell_data)` from independently owned raw data to
+declare a new source. Rendering keeps the caller's model unchanged.
+
 ### Load-time vs render-time options
 
 The CLI runs everything in one command, but the Python API separates **parsing** from **drawing**:
@@ -268,7 +276,7 @@ render(mol, unwrap=True)                 # reassemble molecules split across bou
 render(mol, supercell=(2, 2, 1))         # 2×2×1 supercell with ghost atoms
 ```
 
-`unwrap=True` moves atoms by integer lattice translations so each molecule is drawn whole, anchoring every molecule at the image where most of its atoms already sat (it is **not** a centre-of-mass wrap). Ghost (periodic-image) atoms default off when `unwrap` is on, since molecules are already contiguous. Fully-connected frameworks (ionic or covalent networks) have no discrete molecules to reassemble and are left unchanged, with a warning. This is the primary entry point — the CLI `--unwrap` flag simply forwards here. The underlying transform is also exposed as [`xyzrender.crystal.unwrap_molecules(graph, cell_data)`](#) if you want to apply it to a graph directly.
+`unwrap=True` moves atoms by integer lattice translations so each molecule is drawn whole, anchoring every molecule at the image where most of its atoms already sat (it is **not** a centre-of-mass wrap). Ghost (periodic-image) atoms default off when `unwrap` is on, since molecules are already contiguous. Fully-connected frameworks (ionic or covalent networks) have no discrete molecules to reassemble and are left unchanged, with a warning. Use this option for loaded models; the CLI `--unwrap` flag forwards here. The standalone `xyzrender.crystal.unwrap_molecules(graph, cell_data)` transform is for independently owned raw graphs. Declare its result as a new `Molecule(graph=graph, cell_data=cell_data)` before rendering.
 
 ## Reusing a style config
 
@@ -329,6 +337,11 @@ render(mol)        # renders in the manually chosen orientation
 ```
 
 Requires `pip install xyzrender[v]` (Linux only).
+
+Viewer output changes geometry and orientation while retaining the loaded
+chemistry settings and declared topology. If the viewer wraps atoms across a
+periodic cell, the returned coordinates become the new physical source; a
+previously attached volume is no longer compatible with that non-rigid change.
 
 ## Orientation reference
 

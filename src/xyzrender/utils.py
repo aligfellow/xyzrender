@@ -45,6 +45,34 @@ class RigidTransform:
     source_center: np.ndarray
     target_center: np.ndarray
 
+    def __post_init__(self) -> None:
+        """Own readonly arrays before a pose is retained or sent to workers."""
+        for name in ("rotation", "source_center", "target_center"):
+            value = np.array(getattr(self, name), dtype=float, copy=True)
+            value.setflags(write=False)
+            object.__setattr__(self, name, value)
+
+    def __deepcopy__(self, memo):
+        """Known immutable poses can be shared across owned model copies."""
+        return self
+
+    def __reduce__(self):
+        """Restore readonly ownership when a worker deserializes a pose."""
+        return type(self), (self.rotation, self.source_center, self.target_center)
+
+    @classmethod
+    def fit(cls, original: np.ndarray, target: np.ndarray) -> RigidTransform:
+        """Register paired source positions once at a source boundary."""
+        return cls(kabsch_rotation(original, target), original.mean(axis=0), target.mean(axis=0))
+
+    def then(self, after: RigidTransform) -> RigidTransform:
+        """Compose a known subsequent pose without inferring it from atoms."""
+        return RigidTransform(after.rotation @ self.rotation, self.source_center, after.points(self.target_center))
+
+    def inverse(self) -> RigidTransform:
+        """Map a model-space pivot back into its declared source frame."""
+        return RigidTransform(self.rotation.T, self.target_center, self.source_center)
+
     def points(self, points: np.ndarray, *, copy: bool = True) -> np.ndarray:
         """Transform points; ``copy=False`` consumes an owned floating-point buffer."""
         if copy:
@@ -159,7 +187,7 @@ def pca_orient(
     """
     pose = pca_transform(pos, priority_pairs, priority_weight, fit_mask=fit_mask)
     oriented = pose.points(pos)
-    return (oriented, pose.rotation) if return_matrix else oriented
+    return (oriented, pose.rotation.copy()) if return_matrix else oriented
 
 
 def pca_transform(
