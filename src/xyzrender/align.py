@@ -125,7 +125,7 @@ def kabsch_with_pivot(
     pivot_mob = mob_pos[pivot_mob_indices].mean(axis=0)
     anchor_ref = ref_pos[ref_indices] - pivot_ref
     anchor_mob = mob_pos[mob_indices] - pivot_mob
-    rot = kabsch_rotation(anchor_mob, anchor_ref)
+    rot = kabsch_rotation(anchor_mob, anchor_ref, center=False)
     return (mob_pos - pivot_mob) @ rot.T + pivot_ref
 
 
@@ -318,7 +318,7 @@ def _align_anchored(
         else:
             t_ref = sub_r.mean(axis=0)
             t_mob = sub_m.mean(axis=0)
-        rot = kabsch_rotation(sub_m - t_mob, sub_r - t_ref)
+        rot = kabsch_rotation(sub_m - t_mob, sub_r - t_ref, center=False)
         aligned = (pos_mob - t_mob) @ rot.T + t_ref
         _, _, full_rmsd = _greedy_nn(pos_ref, aligned)
         mismatches = sum(1 for r, m in zip(r_rows, m_rows, strict=True) if sym_ref[r] != sym_mob[m])

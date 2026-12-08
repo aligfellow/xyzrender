@@ -177,3 +177,50 @@ def test_empty_smi_and_missing_abinit_keywords_raise_value_error(tmp_path):
     bad_abinit.write_text("# missing natom/ntypat\nacell 5 5 5\n")
     with pytest.raises(ValueError, match="missing required"):
         parse_abinit_input(str(bad_abinit))
+
+
+def test_marching_squares_even_cases():
+    """marching_squares must not early-exit when all crossings have even case indices."""
+    from xyzrender.contours import marching_squares
+
+    # Horizontal step: top row 0, bottom row 1 -> all crossing cells are case 12 (even)
+    horiz = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+    assert len(marching_squares(horiz, 0.5)) == 2
+
+    # Vertical step: left col 0, right col 1 -> all crossing cells are case 6 (even)
+    vert = np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]])
+    assert len(marching_squares(vert, 0.5)) == 2
+
+    # Single bottom-right corner above threshold -> case 4 (even)
+    corner = np.array([[0.0, 0.0], [0.0, 1.0]])
+    assert len(marching_squares(corner, 0.5)) == 1
+
+
+def test_upsample_2d_and_crop_window_exact_world_mapping():
+    """Cropped upsampling preserves exact physical coordinates for contours and rasters."""
+    from xyzrender.contours import CropWindow, marching_squares, upsample_2d
+
+    proj_res = 21  # base indices 0..20 across [0.0, 20.0] -> 1.0 Å per base cell
+    up = 3
+    bounds = (0.0, 20.0, 0.0, 20.0)
+    r0, r1, c0, c1 = 5, 15, 4, 14  # 10x10 crop: base x in [4, 13], y in [5, 14]
+    crop = CropWindow(r0=r0, r1=r1, c0=c0, c1=c1, proj_res=proj_res, up=up)
+
+    # Linear ramp f(y, x) = x in world coords -> contour at 8.5 must lie at x = 8.5 Å
+    xs = np.arange(proj_res, dtype=float)
+    grid = np.broadcast_to(xs[None, :], (proj_res, proj_res)).copy()
+    up_crop = upsample_2d(crop.slice_of(grid), up)
+    assert up_crop.shape == ((r1 - r0 - 1) * up + 1, (c1 - c0 - 1) * up + 1)
+
+    segs = marching_squares(up_crop, 8.5)
+    assert len(segs) > 0
+    full_cols = segs[:, [1, 3]] + c0 * up
+    world_x = bounds[0] + (full_cols / (crop.res - 1)) * (bounds[1] - bounds[0])
+    np.testing.assert_allclose(world_x, 8.5, atol=1e-12)
+
+    img_bounds = crop.world_bounds(bounds, up_crop.shape)
+    np.testing.assert_allclose(img_bounds, (4.0, 13.0, 5.0, 14.0), atol=1e-12)
+
+    # 1-row degenerate crop stays 1 row without stretching
+    row_up = upsample_2d(np.array([[1.0, 2.0, 3.0]]), up)
+    assert row_up.shape == (1, 2 * up + 1)

@@ -163,20 +163,23 @@ def _incremental_3d(points: np.ndarray, _empty: np.ndarray) -> np.ndarray:
 
     live = set(range(4))
     in_hull = set(tet)
+    scale = max(float(np.linalg.norm(points - centroid, axis=1).max()), 1.0)
+    tol = 1e-9 * scale
 
-    # --- Add remaining points one at a time -------------------------------
-    for pi in range(n):
-        if pi in in_hull:
-            continue
+    # --- Add remaining points farthest-first so extremal corners precede coplanar points ---
+    remaining = [pi for pi in range(n) if pi not in in_hull]
+    remaining.sort(key=lambda pi: float(np.linalg.norm(points[pi] - centroid)), reverse=True)
+    for pi in remaining:
         pt = points[pi]
 
-        # Vectorized visibility test.
+        # Scale-invariant signed perpendicular distance to each live face plane.
         live_list = sorted(live)
         face_arr = np.array([faces[fi] for fi in live_list], dtype=np.intp)
         v0 = points[face_arr[:, 0]]
         normals = np.cross(points[face_arr[:, 1]] - v0, points[face_arr[:, 2]] - v0)
-        dots = np.einsum("ij,ij->i", normals, pt - v0)
-        visible = {live_list[i] for i in np.flatnonzero(dots > 1e-15)}
+        n_lens = np.linalg.norm(normals, axis=1)
+        signed_dist = np.einsum("ij,ij->i", normals, pt - v0) / np.maximum(n_lens, 1e-30)
+        visible = {live_list[i] for i in np.flatnonzero(signed_dist > tol)}
         if not visible:
             continue
 

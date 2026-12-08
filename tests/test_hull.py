@@ -1118,3 +1118,31 @@ def test_hull_faces_empty_filter_does_not_fallback_to_defaults():
     cfg = painter.call_args.args[0].config
     assert cfg.show_convex_hull is False
     assert cfg.hull_atom_indices == []
+
+
+def test_convex_hull_3d_coplanar_rotated_cube_invariants():
+    """Rotated cube with coplanar edge/face midpoints keeps exact area=24 and volume=8."""
+    # 8 corners + 12 edge midpoints + 6 face centers of [-1, 1]^3
+    pts = []
+    for x in (-1.0, 0.0, 1.0):
+        for y in (-1.0, 0.0, 1.0):
+            for z in (-1.0, 0.0, 1.0):
+                if (x, y, z) != (0.0, 0.0, 0.0):
+                    pts.append([x, y, z])
+    cube_pts = np.array(pts, dtype=float)
+
+    rng = np.random.default_rng(42)
+    for _ in range(100):
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        if np.linalg.det(q) < 0:
+            q[:, 0] *= -1
+        rot_pts = cube_pts @ q.T
+        faces = _convex_hull_3d(rot_pts)
+        v0 = rot_pts[faces[:, 0]]
+        v1 = rot_pts[faces[:, 1]]
+        v2 = rot_pts[faces[:, 2]]
+        cross = np.cross(v1 - v0, v2 - v0)
+        area = 0.5 * float(np.linalg.norm(cross, axis=1).sum())
+        vol = float(np.einsum("ij,ij->i", v0, cross).sum()) / 6.0
+        assert abs(area - 24.0) < 1e-6
+        assert abs(vol - 8.0) < 1e-6

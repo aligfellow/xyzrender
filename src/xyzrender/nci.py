@@ -31,6 +31,7 @@ from xyzrender.contours import (
     gaussian_blur_2d,
     project_region_to_contours,
     render_lobe_svg,
+    upsampled_resolution,
 )
 from xyzrender.utils import transform_points
 
@@ -630,7 +631,7 @@ def build_nci_contours(
         lobe_y_min = y_min
         lobe_y_max = y_max
 
-    res = base_res * UPSAMPLE_FACTOR
+    res = upsampled_resolution(base_res, UPSAMPLE_FACTOR)
     return NCIContours(
         lobes=lobe_contours,
         resolution=res,

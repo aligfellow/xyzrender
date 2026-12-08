@@ -178,3 +178,21 @@ def test_render_default_emits_no_polygons():
     """Default preset stays circles-only — catches accidental always-on interlocking."""
     svg = str(render(load("examples/structures/benzene.xyz")))
     assert "<polygon" not in svg
+
+
+def test_interlock_coincident_z_aligned_spheres_no_nan():
+    """Near-coincident z-aligned spheres never leak NaN coordinates into polygons."""
+    from xyzrender.interlock import compute_interlock_polygons
+
+    centers = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1e-10],
+            [1.0, 0.0, 0.0],
+        ]
+    )
+    radii = np.array([1.0, 1.0, 1.0])
+    polys = compute_interlock_polygons(centers, radii)
+    for poly in polys:
+        if poly is not None:
+            assert np.all(np.isfinite(poly))
