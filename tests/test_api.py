@@ -333,7 +333,7 @@ def test_render_unwrap_preserves_full_scaffold_chemistry(tmp_path, monkeypatch, 
     import numpy as np
 
     from xyzrender import readers, render_gif
-    from xyzrender.api import _filter_molecule_atoms
+    from xyzrender.scene import _filter_molecule_atoms
 
     path = tmp_path / "wrapped_water.xyz"
     path.write_text('3\nLattice="10 0 0 0 10 0 0 0 10"\nO .2 .2 .2\nH 9.24 .2 .2\nH .2 1.16 .2\n' * 2)
@@ -422,7 +422,7 @@ def test_render_unwrap_preserves_full_scaffold_chemistry(tmp_path, monkeypatch, 
 
 
 def test_filtered_graph_selectors_use_original_indices():
-    from xyzrender.api import _filter_molecule_atoms
+    from xyzrender.scene import _filter_molecule_atoms
     from xyzrender.selectors import resolve_atom_indices
 
     filtered = _filter_molecule_atoms(_linear_test_molecule(), only="2-3")
@@ -434,7 +434,7 @@ def test_filtered_graph_selectors_use_original_indices():
 
 def test_filtered_annotations_use_original_indices():
     from xyzrender.annotations import AtomValueLabel, parse_annotations
-    from xyzrender.api import _filter_molecule_atoms
+    from xyzrender.scene import _filter_molecule_atoms
 
     filtered = _filter_molecule_atoms(_linear_test_molecule(), only="2-3")
 
@@ -445,7 +445,7 @@ def test_filtered_annotations_use_original_indices():
 
 def test_filtered_annotations_reject_excluded_original_index():
     from xyzrender.annotations import parse_annotations
-    from xyzrender.api import _filter_molecule_atoms
+    from xyzrender.scene import _filter_molecule_atoms
 
     filtered = _filter_molecule_atoms(_linear_test_molecule(), exclude="2")
 
@@ -498,7 +498,7 @@ def test_auto_orient_runs_after_atom_filter(monkeypatch):
 
 
 def test_filter_preserves_cell_data_for_periodic():
-    from xyzrender.api import _filter_molecule_atoms
+    from xyzrender.scene import _filter_molecule_atoms
 
     mol = load(STRUCTURES / "caffeine_cell.xyz", vibration_mode=0)
     assert mol.cell_data is not None
@@ -677,7 +677,7 @@ def test_bond_cmap_keeps_original_atom_numbers_after_filtering(ethanol, tmp_path
 
 @pytest.mark.parametrize("from_file", [False, True])
 def test_resolve_bond_cmap_is_topology_readonly(ethanol, tmp_path, from_file):
-    from xyzrender.api import _resolve_bond_cmap
+    from xyzrender.scene import _resolve_bond_cmap
 
     graph = ethanol.graph.copy()
     assert not graph.has_edge(2, 3)
@@ -1180,7 +1180,7 @@ def test_atom_opacity_affects_atom_not_bonds(caffeine):
 @pytest.mark.parametrize("spec", ["all", "*"])
 def test_atom_opacity_all_fades_every_atom(caffeine, spec):
     """`all` / `*` selectors fade every (real) atom in one shot."""
-    from xyzrender.api import _resolve_atom_opacity
+    from xyzrender.scene import _resolve_atom_opacity
 
     resolved = _resolve_atom_opacity(
         [(spec, 0.3)], caffeine.graph, mapping=original_index_map(caffeine.graph, real_atoms=True)
@@ -1216,7 +1216,7 @@ def test_atom_opacity_selector_form(caffeine, spec):
 
 def test_atom_opacity_selector_overwrites_earlier(caffeine):
     """Later selector spec overwrites earlier values for overlapping atoms."""
-    from xyzrender.api import _resolve_atom_opacity
+    from xyzrender.scene import _resolve_atom_opacity
 
     resolved = _resolve_atom_opacity(
         [("1-3", 0.3), ("2", 0.7)], caffeine.graph, mapping=original_index_map(caffeine.graph, real_atoms=True)

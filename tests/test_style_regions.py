@@ -484,7 +484,7 @@ class TestStyleRegions:
         """User region wins over preset region for overlapping atoms."""
         import networkx as nx
 
-        from xyzrender.api import _apply_style_regions
+        from xyzrender.scene import _apply_style_regions
 
         g = nx.Graph()
         g.add_node(0, symbol="Fe")
@@ -502,7 +502,7 @@ class TestStyleRegions:
         """Preset regions cleared after resolution — no duplicates on second call."""
         import networkx as nx
 
-        from xyzrender.api import _apply_style_regions
+        from xyzrender.scene import _apply_style_regions
 
         g = nx.Graph()
         g.add_node(0, symbol="Fe")

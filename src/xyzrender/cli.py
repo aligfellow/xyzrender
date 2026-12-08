@@ -1019,9 +1019,7 @@ def main() -> None:
         p.error(f"No such file or directory: {args.input!r}")
     from xyzrender import configure_logging
     from xyzrender.api import (
-        _load_overlay,
         _needs_ts_detection,
-        _output_converter,
         _resolve_gif_motion,
         load,
         measure,
@@ -1030,6 +1028,7 @@ def main() -> None:
         render_gif,
     )
     from xyzrender.config import load_config
+    from xyzrender.scene import _filter_molecule_atoms, _load_overlay, _output_converter
 
     configure_logging(verbose=True, debug=args.debug)
 
@@ -1164,8 +1163,6 @@ def main() -> None:
         logger.info("3D geometry written to %s", xyz_path)
 
     if args.only or args.exclude:
-        from xyzrender.api import _filter_molecule_atoms
-
         try:
             mol = _filter_molecule_atoms(mol, only=args.only or None, exclude=args.exclude or None)
         except (TypeError, ValueError) as e:
