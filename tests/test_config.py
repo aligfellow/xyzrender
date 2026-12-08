@@ -242,6 +242,25 @@ def test_build_config_vdw_indices():
     cfg_off = build_config("default")
     assert cfg_off.show_vdw is False
     assert cfg_off.vdw_indices is None
+    cfg_explicit_off = build_config("default", show_vdw=False, vdw_indices=[0, 2])
+    assert cfg_explicit_off.show_vdw is False
+    assert cfg_explicit_off.vdw_indices == [0, 2]
+
+
+def test_render_config_vdw_indices_direct():
+    from dataclasses import replace
+
+    from xyzrender.config import build_render_config
+
+    assert RenderConfig().show_vdw is False
+    cfg_sel = RenderConfig(vdw_indices=[0, 2])
+    assert cfg_sel.show_vdw is True
+    assert cfg_sel.vdw_indices == [0, 2]
+    assert RenderConfig(vdw_indices=[]).show_vdw is False
+    assert RenderConfig(show_vdw=False, vdw_indices=[0, 2]).show_vdw is False
+    assert replace(cfg_sel, show_vdw=False).show_vdw is False
+    assert build_render_config(cfg_sel, {}).show_vdw is True
+    assert build_render_config(cfg_sel, {"show_vdw": False}).show_vdw is False
 
 
 def test_build_config_show_indices():

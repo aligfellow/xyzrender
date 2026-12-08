@@ -1321,7 +1321,7 @@ def _prepare_source_style(
         cfg.glow_indices = sorted(set(_resolve_source_indices(glow, graph, what="glow", mapping=mapping)))
     if len(surface_modes) > 1:
         raise ValueError(f"Surface flags are mutually exclusive: {', '.join(surface_modes)}")
-    has_vdw = cfg.show_vdw and (cfg.vdw_indices is None or bool(cfg.vdw_indices))
+    has_vdw = bool(cfg.show_vdw) and (cfg.vdw_indices is None or bool(cfg.vdw_indices))
     if cfg.skeletal_style and surface_modes:
         raise ValueError("skeletal_style is mutually exclusive with surface rendering (mo/dens/esp/nci)")
     if cfg.skeletal_style and has_vdw:

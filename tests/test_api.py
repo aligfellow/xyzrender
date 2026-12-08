@@ -17,7 +17,7 @@ from xyzrender import build_config, config, load, measure, render, renderer
 from xyzrender.api import Molecule, SVGResult
 from xyzrender.config import _stereocenter_hydrogens
 from xyzrender.selectors import original_index_map
-from xyzrender.types import ATOM_APPEARANCE
+from xyzrender.types import ATOM_APPEARANCE, RenderConfig
 
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
@@ -577,6 +577,12 @@ def test_render_vdw_specific(ethanol):
     graph = painter.call_args.args[0].graph
     assert [node for node, data in graph.nodes(data=True) if data[ATOM_APPEARANCE].vdw] == [0, 1]
     assert definition == {"vdw_indices": [2], "colors": {"O": "teal"}}
+
+    direct_cfg = RenderConfig(vdw_indices=[2])
+    with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as painter:
+        direct_svg = str(render(ethanol, config=direct_cfg, orient=False))
+    assert re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', direct_svg)
+    assert [node for node, data in painter.call_args.args[0].graph.nodes(data=True) if data[ATOM_APPEARANCE].vdw] == [2]
 
 
 def test_render_idx(caffeine):
