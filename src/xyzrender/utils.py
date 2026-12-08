@@ -1,7 +1,8 @@
-"""Shared utilities for xyzrender."""
+"""Shared input and geometric utilities for xyzrender."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, overload
 
 import numpy as np
@@ -10,6 +11,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.cube import CubeData
+    from xyzrender.types import CellData
 
 
 def parse_atom_indices(spec: str | list[int], *, one_indexed: bool = False) -> list[int]:
@@ -33,6 +35,88 @@ def parse_atom_indices(spec: str | list[int], *, one_indexed: bool = False) -> l
         else:
             indices.append(int(part) + offset)
     return indices
+
+
+@dataclass(frozen=True, eq=False)
+class RigidTransform:
+    """A known rotation and explicit source/target centers; no pose inference."""
+
+    rotation: np.ndarray
+    source_center: np.ndarray
+    target_center: np.ndarray
+
+    def points(self, points: np.ndarray, *, copy: bool = True) -> np.ndarray:
+        """Transform points; ``copy=False`` consumes an owned floating-point buffer."""
+        if copy:
+            centered = points - self.source_center
+        else:
+            centered = points
+            centered -= self.source_center
+        transformed = centered @ self.rotation.T
+        transformed += self.target_center
+        return transformed
+
+    def directions(self, directions: np.ndarray) -> np.ndarray:
+        """Rotate arrows, normals or lattice vectors without translating."""
+        return directions @ self.rotation.T
+
+    def apply_cell(self, cell: CellData) -> None:
+        """Transform an owned cell's directions and origin."""
+        cell.lattice = self.directions(np.asarray(cell.lattice))
+        cell.cell_origin = self.points(np.asarray(cell.cell_origin))
+
+    def apply_lattice(self, graph: nx.Graph, cell: CellData | None = None) -> None:
+        """Transform owned cell geometry and synchronize its graph metadata."""
+        if cell is not None:
+            self.apply_cell(cell)
+            graph.graph["lattice"] = cell.lattice
+            graph.graph["lattice_origin"] = cell.cell_origin
+        elif "lattice" in graph.graph:
+            graph.graph["lattice"] = self.directions(np.asarray(graph.graph["lattice"]))
+            graph.graph["lattice_origin"] = self.points(np.asarray(graph.graph.get("lattice_origin", np.zeros(3))))
+
+    def apply(
+        self,
+        graph: nx.Graph,
+        cell: CellData | None = None,
+        *,
+        positions: np.ndarray | None = None,
+    ) -> None:
+        """Transform owned atom coordinates and their cell through the same pose."""
+        nodes = list(graph.nodes())
+        if positions is None:
+            positions = np.array([graph.nodes[n]["position"] for n in nodes])
+        for node, position in zip(nodes, self.points(positions), strict=True):
+            graph.nodes[node]["position"] = tuple(position.tolist())
+        self.apply_lattice(graph, cell)
+
+
+def axis_angle_matrix(axis: np.ndarray, angle_deg: float) -> np.ndarray:
+    """Rodrigues rotation about a nonzero axis, with an angle in degrees."""
+    theta = np.radians(angle_deg)
+    k = axis / np.linalg.norm(axis)
+    c, s = np.cos(theta), np.sin(theta)
+    cross = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return c * np.eye(3) + s * cross + (1 - c) * np.outer(k, k)
+
+
+def transform_points(
+    points: np.ndarray,
+    rotation: np.ndarray | None,
+    source_center: np.ndarray | None = None,
+    target_center: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply the optional pose accepted by the existing surface builders.
+
+    The input is an owned grid-point buffer and may be consumed.
+    A missing rotation preserves the original points, including when centers
+    are provided. This adapter retains the builders' existing public behavior.
+    """
+    if rotation is None:
+        return points
+    source = np.zeros(3) if source_center is None else source_center
+    target = np.zeros(3) if target_center is None else target_center
+    return RigidTransform(rotation, source, target).points(points, copy=False)
 
 
 @overload
@@ -73,63 +157,50 @@ def pca_orient(
     axes; the rotation is still applied to all positions.  This prevents NCI
     centroid dummy nodes from influencing the orientation.
     """
+    pose = pca_transform(pos, priority_pairs, priority_weight, fit_mask=fit_mask)
+    oriented = pose.points(pos)
+    return (oriented, pose.rotation) if return_matrix else oriented
+
+
+def pca_transform(
+    pos: np.ndarray,
+    priority_pairs: list[tuple[int, int]] | None = None,
+    priority_weight: float = 5.0,
+    *,
+    fit_mask: np.ndarray | None = None,
+) -> RigidTransform:
+    """Fit the PCA pose without first transforming or mutating atom coordinates."""
     fit = pos[fit_mask] if fit_mask is not None else pos
     centroid = fit.mean(axis=0)
-    c = pos - centroid  # center all positions around fit centroid
     c_fit = fit - centroid
-
-    # Degenerate: single atom or all coincident
-    if len(c_fit) < 2 or np.allclose(c_fit, 0, atol=1e-12):
-        return (c, np.eye(3)) if return_matrix else c
-
-    # Diatomic: align bond along x
-    if len(c_fit) == 2:
-        ax = c_fit[1] - c_fit[0]
-        ax /= np.linalg.norm(ax)
-        ref = np.eye(3)[np.argmin(np.abs(ax))]
-        z = np.cross(ax, ref)
-        z /= np.linalg.norm(z)
-        y = np.cross(z, ax)
-        rot = np.vstack([ax, y, z])
-        oriented = c @ rot.T
-        return (oriented, rot) if return_matrix else oriented
-
+    # Degenerate fits retain the existing convention and ignore priority pairs.
+    if len(c_fit) < 3 or np.allclose(c_fit, 0, atol=1e-12):
+        return RigidTransform(_pca_axes(c_fit), centroid, np.zeros(3))
     if priority_pairs:
-        # Duplicate priority atom positions to bias PCA towards their plane
-        extra = []
-        for i, j in priority_pairs:
-            extra.extend([c_fit[i], c_fit[j]])
-        extra = np.array(extra) * priority_weight
+        extra = np.array([c_fit[i] for pair in priority_pairs for i in pair]) * priority_weight
         c_weighted = np.vstack([c_fit, extra])
     else:
         c_weighted = c_fit
-    _, _, vt = np.linalg.svd(c_weighted, full_matrices=False)
-    # Ensure proper rotation (det=+1); SVD can return a reflection.
-    if np.linalg.det(vt) < 0:
-        vt[-1] *= -1
-    rot = vt  # cumulative rotation matrix
-    oriented = c @ rot.T  # apply rotation to ALL positions
-
-    # For TS bonds: rotate around z to align TS bond vectors along x (horizontal)
+    rot = _pca_axes(c_weighted)
+    # TS priority bonds lie horizontally in the visible plane.
     if priority_pairs:
+        oriented = (pos - centroid) @ rot.T
         vecs = np.array([oriented[j, :2] - oriented[i, :2] for i, j in priority_pairs])
         avg_dir = vecs.mean(axis=0)
-        mag = np.linalg.norm(avg_dir)
-        if mag > 1e-6:
+        if np.linalg.norm(avg_dir) > 1e-6:
             theta = -np.arctan2(avg_dir[1], avg_dir[0])
             ct, st = np.cos(theta), np.sin(theta)
-            rz = np.array([[ct, -st, 0], [st, ct, 0], [0, 0, 1]])
-            rot = rz @ rot
-            oriented = oriented @ rz.T
-
-    if return_matrix:
-        return oriented, rot
-    return oriented
+            rot = np.array([[ct, -st, 0], [st, ct, 0], [0, 0, 1]]) @ rot
+    return RigidTransform(rot, centroid, np.zeros(3))
 
 
 def pca_matrix(pos: np.ndarray) -> np.ndarray:
     """Compute PCA rotation matrix (Vt) without applying it."""
-    c = pos - pos.mean(axis=0)
+    return _pca_axes(pos - pos.mean(axis=0))
+
+
+def _pca_axes(c: np.ndarray) -> np.ndarray:
+    """Proper PCA axes from centered fit positions, including degenerate cases."""
     if len(c) < 2 or np.allclose(c, 0, atol=1e-12):
         return np.eye(3)
     if len(c) == 2:
@@ -181,20 +252,6 @@ def align_cube_to_atoms(
     return rot, atom_centroid, target_centroid
 
 
-def _apply_rot_to_vecs(
-    rot: np.ndarray,
-    directions: np.ndarray,
-    origins: np.ndarray,
-    centroid: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Rotate direction vectors and translate origins around *centroid* by *rot*.
-
-    Works for shape ``(3,)`` (single vector) or ``(N, 3)`` (row-vectors).
-    Returns ``(rotated_directions, rotated_origins)``.
-    """
-    return (rot @ directions.T).T, (rot @ (origins - centroid).T).T + centroid
-
-
 def rotation_to_align(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
     """Return the rotation matrix mapping unit vector *v_from* onto *v_to*.
 
@@ -242,22 +299,9 @@ def apply_axis_angle_rotation(
         Rotation angle in degrees.
     """
     nodes = list(graph.nodes())
-    theta = np.radians(angle)
-    k = axis / np.linalg.norm(axis)
-    c, s = np.cos(theta), np.sin(theta)
-    k_cross = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-    rot = c * np.eye(3) + s * k_cross + (1 - c) * np.outer(k, k)
-
     positions = np.array([graph.nodes[n]["position"] for n in nodes])
     centroid = positions.mean(axis=0) if center is None else np.asarray(center, dtype=float)
-    rotated = (rot @ (positions - centroid).T).T + centroid
-    for i, nid in enumerate(nodes):
-        graph.nodes[nid]["position"] = tuple(rotated[i].tolist())
-    if "lattice" in graph.graph:
-        origin = np.asarray(graph.graph.get("lattice_origin", np.zeros(3)), dtype=float)
-        graph.graph["lattice"], graph.graph["lattice_origin"] = _apply_rot_to_vecs(
-            rot, graph.graph["lattice"], origin, centroid
-        )
+    RigidTransform(axis_angle_matrix(axis, angle), centroid, centroid).apply(graph, positions=positions)
 
 
 def kabsch_rotation(original: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -322,7 +366,7 @@ def kabsch_align(
     c_mob = mob_sub.mean(axis=0)
     # kabsch_rotation(mobile, ref) → h = mobile_centered.T @ ref_centered → R s.t. mobile @ R.T ≈ ref
     rot = kabsch_rotation(mob_sub, ref_sub)
-    return (mobile_positions - c_mob) @ rot.T + c_ref
+    return RigidTransform(rot, c_mob, c_ref).points(mobile_positions)
 
 
 def mcs_kabsch_align(
@@ -355,4 +399,4 @@ def mcs_kabsch_align(
     c_ref = ref_sub.mean(axis=0)
     c_mob = mob_sub.mean(axis=0)
     rot = kabsch_rotation(mob_sub, ref_sub)
-    return (mobile_positions - c_mob) @ rot.T + c_ref
+    return RigidTransform(rot, c_mob, c_ref).points(mobile_positions)
