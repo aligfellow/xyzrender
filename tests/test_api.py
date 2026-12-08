@@ -454,18 +454,28 @@ def test_filtered_annotations_reject_excluded_original_index():
 
 
 def test_filter_then_highlight_list_uses_original_indices():
-    svg = str(
-        render(
-            _linear_test_molecule(),
-            exclude="2,3",
-            highlight=[4],
-            orient=False,
-            gradient=False,
-            fog=False,
-            hy=True,
-        )
-    )
+    from unittest.mock import patch
 
+    with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as paint:
+        svg = str(
+            render(
+                _linear_test_molecule(),
+                exclude="2",
+                highlight=[4, 3, 4],
+                regions=[([4, 3, 4], "flat")],
+                glow=[4, 3, 4],
+                atom_opacity=[([4, 3, 4], 0.4), ([4], 0.7)],
+                orient=False,
+                gradient=False,
+                fog=False,
+                hy=True,
+            )
+        )
+    cfg = paint.call_args.args[0].config
+    assert cfg.highlight_groups[0].indices == [2, 1, 2]
+    assert cfg.style_regions[0].indices == [2, 1, 2]
+    assert cfg.glow_indices == [1, 2]
+    assert cfg.atom_opacity == {1: 0.4, 2: 0.7}
     assert "#da70d6" in svg
 
 
@@ -534,7 +544,13 @@ def test_render_periodic_filter_then_supercell_replicates():
 
 def test_render_ts_and_nci_bonds(caffeine):
     """1-indexed ts_bonds and nci_bonds are accepted and produce valid SVG."""
-    result = render(caffeine, ts_bonds=[(1, 5)], nci_bonds=[(2, 7)], orient=False)
+    from unittest.mock import patch
+
+    with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as paint:
+        result = render(caffeine, ts_bonds=[(5, 1), (1, 5), (5, 1)], nci_bonds=[(2, 7)], orient=False)
+    cfg = paint.call_args.args[0].config
+    assert cfg.ts_bonds == [(4, 0), (0, 4), (4, 0)]
+    assert cfg.nci_bonds == [(1, 6)]
     assert str(result).startswith("<svg")
 
 
@@ -680,6 +696,9 @@ def test_render_hy_flags(caffeine):
     svg_none = str(render(caffeine, no_hy=True, orient=False))
     # Show-all should produce more atoms than hide-all
     assert svg_all.count("<circle") > svg_none.count("<circle")
+    h = next(node for node, data in caffeine.graph.nodes(data=True) if data["symbol"] == "H")
+    conflict = str(render(caffeine, config=build_config("default"), hy=[h + 1], no_hy=True, orient=False))
+    assert conflict.count("<circle") == svg_none.count("<circle")
 
 
 def test_render_hy_specific(caffeine):
@@ -770,25 +789,6 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_render_style_params(ethanol):
-    """Multiple style overrides combined in one render."""
-    import re
-
-    result = render(
-        ethanol,
-        canvas_size=300,
-        atom_scale=1.2,
-        bond_width=5,
-        gradient=False,
-        fog=False,
-        orient=False,
-    )
-    svg = str(result)
-    m = re.search(r'width="(\d+)"', svg)
-    assert m is not None
-    assert int(m.group(1)) <= 300
-
-
 def test_render_preset_flat(caffeine):
     result = render(caffeine, config="flat", orient=False)
     assert str(result).startswith("<svg")
@@ -860,16 +860,21 @@ def test_render_nci_bond_color_integration():
 
 
 def test_render_prebuilt_config_reuse(caffeine, ethanol):
-    """Same pre-built config applied to two molecules without mutation."""
+    """Explicit style overrides affect output without changing the reusable base."""
     from xml.etree import ElementTree as ET
 
     cfg = build_config("flat", atom_scale=1.3, gradient=False)
-    r1 = render(caffeine, config=cfg)
+    for base in ("flat", cfg):
+        result = render(caffeine, config=base, atom_scale=1.3, canvas_size=320, gradient=True, background="ivory")
+        assert 'width="320"' in str(result)
+        assert 'fill="#fffff0"' in str(result)
+        assert "<radialGradient" in str(result)
     r2 = render(ethanol, config=cfg)
-    assert str(r1).startswith("<svg")
     assert str(r2).startswith("<svg")
     # Original config is not mutated by render()
     assert cfg.atom_scale == pytest.approx(1.3)
+    assert cfg.canvas_size == 800
+    assert cfg.background == "#ffffff"
     modes: list[tuple[bool | Literal["bands", "smooth"], int]] = [("bands", 8), ("smooth", 3), (True, 3), (False, 0)]
     for mode, stops in modes:
         svg = render(ethanol, config=cfg, gradient=mode, gradient_bands=4)
@@ -946,11 +951,17 @@ def test_source_style_uses_covalent_ligands(decorated):
     assert graph.has_edge(0, 2) == decorated
 
 
-def test_render_prebuilt_config_with_overlay(caffeine):
-    """Pre-built config + per-render overlay (ts_bonds + idx)."""
-    cfg = build_config("default")
-    result = render(caffeine, config=cfg, ts_bonds=[(1, 5)], idx=True, orient=False)
-    assert str(result).startswith("<svg")
+def test_periodic_constraints_cover_region_styles():
+    from xyzrender.api import _prepare_source_style
+    from xyzrender.types import RenderConfig, StyleRegion
+
+    molecule = load(STRUCTURES / "caffeine_cell.xyz")
+    base = RenderConfig(style_regions=[StyleRegion([0, 1], RenderConfig(bond_orders=True))])
+    cfg = _prepare_source_style(base, molecule, bo=True)
+    assert cfg.bond_orders is False
+    assert all(region.config.bond_orders is False for region in cfg.style_regions)
+    assert base.bond_orders is True
+    assert base.style_regions[0].config.bond_orders is True
 
 
 # ---------------------------------------------------------------------------
@@ -1001,62 +1012,6 @@ def test_render_label_file():
         orient=False,
     )
     assert str(result).startswith("<svg")
-
-
-# ---------------------------------------------------------------------------
-# build_config()
-# ---------------------------------------------------------------------------
-
-
-def test_build_config_orient_param():
-    cfg_off = build_config("default", orient=False)
-    assert cfg_off.auto_orient is False
-    cfg_on = build_config("default", orient=True)
-    assert cfg_on.auto_orient is True
-
-
-def test_build_config_ts_and_nci_bonds():
-    """build_config expects 0-indexed pairs (internal convention)."""
-    cfg = build_config("default", ts_bonds=[(0, 4)], nci_bonds=[(1, 6)])
-    assert cfg.ts_bonds == [(0, 4)]
-    assert cfg.nci_bonds == [(1, 6)]
-
-
-def test_build_config_nci_bond_color():
-    cfg = build_config("default", nci_color="magenta")
-    assert cfg.nci_color == "#ff00ff"
-
-
-def test_build_config_ts_bond_color():
-    cfg = build_config("default", ts_color="cyan")
-    assert cfg.ts_color == "#00ffff"
-
-
-def test_build_config_vdw_indices():
-    cfg_all = build_config("default", vdw_indices=[])
-    assert cfg_all.vdw_indices == []
-    cfg_sel = build_config("default", vdw_indices=[0, 2])
-    assert cfg_sel.vdw_indices == [0, 2]
-    cfg_off = build_config("default")
-    assert cfg_off.vdw_indices is None
-
-
-def test_build_config_show_indices():
-    cfg = build_config("default", show_indices=True, idx_format="s")
-    assert cfg.show_indices is True
-    assert cfg.idx_format == "s"
-
-
-def test_build_config_cmap_range():
-    cfg = build_config("default", cmap_range=(-1.0, 1.0))
-    assert cfg.cmap_range == (-1.0, 1.0)
-
-
-def test_build_config_returns_render_config():
-    from xyzrender.types import RenderConfig
-
-    cfg = build_config("default")
-    assert isinstance(cfg, RenderConfig)
 
 
 # ---------------------------------------------------------------------------

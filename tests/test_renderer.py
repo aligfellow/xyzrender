@@ -65,6 +65,53 @@ def test_render_svg_rejects_conflicting_maps():
         render_svg(mol.graph, config)
 
 
+def test_raw_render_owns_cell_vectors_and_pores_while_applying_view():
+    import copy
+
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.renderer import render_svg
+    from xyzrender.types import CellData, RenderConfig, VectorArrow
+    from xyzrender.utils import pca_transform
+
+    graph = nx.Graph()
+    points = np.array([[10.0, 0.0, 2.0], [11.0, 3.0, 4.0], [12.0, -1.0, 8.0]])
+    for node, point in enumerate(points):
+        graph.add_node(node, symbol="C", position=tuple(point))
+    cell = CellData(lattice=np.diag([6.0, 7.0, 8.0]), cell_origin=np.array([0.1, 0.2, 0.3]))
+    arrow = VectorArrow(vector=np.array([1.0, 2.0, 3.0]), origin=np.array([10.0, 0.0, 2.0]))
+    pore = (11.0, 1.0, 3.0)
+    cfg = RenderConfig(
+        auto_orient=True,
+        cell_data=cell,
+        vectors=[arrow],
+        pore_spheres=True,
+        pore_centroids=[pore],
+        pore_radii=[0.35],
+        canvas_size=160,
+    )
+    before = copy.deepcopy(cfg)
+    expected_graph, expected_cfg = copy.deepcopy(graph), copy.deepcopy(cfg)
+    pose = pca_transform(points)
+    assert not np.allclose(pose.points(points), points)
+    pose.apply(expected_graph, expected_cfg.cell_data)
+    expected_cfg.vectors[0].origin = pose.points(arrow.origin)
+    expected_cfg.vectors[0].vector = pose.directions(arrow.vector)
+    expected_cfg.pore_centroids = [tuple(pose.points(np.array(pore)))]
+    expected_cfg.auto_orient = False
+    actual = render_svg(graph, cfg, _unique_ids=False)
+    assert actual == render_svg(expected_graph, expected_cfg, _unique_ids=False)
+    np.testing.assert_array_equal([graph.nodes[node]["position"] for node in graph], points)
+    assert before.cell_data is not None
+    np.testing.assert_array_equal(cell.lattice, before.cell_data.lattice)
+    np.testing.assert_array_equal(cell.cell_origin, before.cell_data.cell_origin)
+    np.testing.assert_array_equal(arrow.origin, before.vectors[0].origin)
+    np.testing.assert_array_equal(arrow.vector, before.vectors[0].vector)
+    assert cfg.pore_centroids == before.pore_centroids
+    assert cfg.auto_orient is True
+
+
 def test_projection_requires_integer_row_ids_independent_of_insertion_order():
     import networkx as nx
 

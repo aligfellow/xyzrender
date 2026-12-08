@@ -334,6 +334,10 @@ def test_gif_ts_manual_bonds_skip_auto_ts_load(monkeypatch, tmp_path):
     definition = mock_render.call_args.kwargs["config"]
     assert isinstance(definition, Mapping)
     assert not {"charge", "ts_detect", "gif_ts"} & definition.keys()
+    assert "surface_opacity" not in definition  # API applies mode defaults below explicit values.
+    for key in ("transparent", "hide_bonds", "haptic", "idx", "cmap_symm", "cbar", "dof", "flat_mo"):
+        assert mock_render.call_args.kwargs[key] is None
+        assert mock_gif.call_args.kwargs[key] is None
 
 
 @pytest.mark.parametrize(("mode", "no_hy"), [(7, False), (0, True)])

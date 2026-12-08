@@ -224,13 +224,23 @@ def test_find_bonded_pairs_spatial_hash_rectangular_na_nb():
 # ---------------------------------------------------------------------------
 
 
-def test_build_supercell_node_ordering_matches_ids():
+@pytest.mark.parametrize("reverse", [False, True])
+def test_build_supercell_node_ordering_matches_ids(reverse):
     """Nodes must be inserted in ascending-id order so list(graph.nodes())[:n_base]
     is the unit cell. _add_crystal_images_supercell slices that to find base positions."""
     from xyzrender.crystal import build_supercell
     from xyzrender.readers import load_molecule
+    from xyzrender.types import _STYLE_SOURCE, Molecule
 
     g, _ = load_molecule(EXTXYZ_FILE)
+    if reverse:
+        import networkx as nx
+
+        ordered = nx.Graph()
+        ordered.graph.update(g.graph)
+        ordered.add_nodes_from(reversed(list(g.nodes(data=True))))
+        ordered.add_edges_from(g.edges(data=True))
+        g = ordered
     lat = np.array(g.graph["lattice"], dtype=float)
     from xyzrender.types import CellData
 
@@ -239,6 +249,16 @@ def test_build_supercell_node_ordering_matches_ids():
     sc = build_supercell(g, cd, (2, 2, 1))
     nodes = list(sc.nodes())
     assert nodes == sorted(nodes), "node insertion order must be ascending id"
+    assert [sc.nodes[node][_STYLE_SOURCE] for node in nodes] == list(g) * 4
+
+    # Public helper output can be declared as a new primary, including without
+    # a cell. Old display origins must not redirect newly bound input requests.
+    from xyzrender.api import _resolve_render_molecule
+
+    for only in (None, "2,3"):
+        primary = _resolve_render_molecule(Molecule(sc), unwrap=False, only=only)
+        assert all(_STYLE_SOURCE not in data for data in primary.graph.nodes.values())
+    assert all(_STYLE_SOURCE in data for data in sc.nodes.values())
 
 
 def test_add_crystal_images_supercell_matches_generic():
@@ -677,3 +697,154 @@ def test_unwrap_framework_is_noop_and_warns(caplog):
     for n in g.nodes():
         assert np.allclose(g.nodes[n]["position"], pos0[n])
     assert any("periodic" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(("repeats", "reverse"), [((1, 1, 1), False), ((2, 1, 1), False), ((2, 1, 1), True)])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse, filtered):
+    """Source requests survive filtering, replication and periodic ghosting."""
+    import networkx as nx
+
+    from xyzrender import api, build_config, render
+    from xyzrender.types import ATOM_APPEARANCE, CellData, Molecule
+
+    graph = nx.Graph()
+    atoms = [("C", (0.2, 3.0, 2.0)), ("C", (2.8, 3.5, 2.0)), ("H", (0.3, 3.9, 2.0))]
+    if filtered:
+        atoms.insert(0, ("N", (1.5, 6.0, 3.0)))
+    entries = list(enumerate(atoms))
+    for node, (symbol, position) in reversed(entries) if reverse else entries:
+        graph.add_node(node, symbol=symbol, position=position, source="external metadata")
+    first = 2 if filtered else 1
+    graph.add_edge(first - 1, first + 1, bond_order=1.0)
+    lattice = np.diag([3.0, 8.0, 8.0])
+    graph.graph.update(lattice=lattice, lattice_origin=np.zeros(3))
+    molecule = Molecule(graph, cell_data=CellData(lattice=lattice))
+    region = build_config("flat", atom_scale=1.3, atom_stroke_width=3.0)
+    finish = api._finish_scene
+    prepared = []
+
+    def capture(*args, **kwargs):
+        scene = finish(*args, **kwargs)
+        prepared.append(scene)
+        return scene
+
+    monkeypatch.setattr(api, "_finish_scene", capture)
+    svg = str(
+        render(
+            molecule,
+            config="flat",
+            only="2-4" if filtered else None,
+            supercell=repeats,
+            ghosts=True,
+            axes=False,
+            no_cell=True,
+            orient=False,
+            cmap={first: -1.0, first + 1: 1.0},
+            cmap_palette="coolwarm",
+            atom_opacity={first: 0.2, first + 1: 0.75},
+            regions=[(str(first), region)],
+            hy=[first + 2],
+            glow=str(first),
+            vdw=[first],
+            radius_scale=[(str(first), 1.7)],
+            ts_bonds=[(first, first + 2)],
+            highlight=[(str(first + 1), "#22cc55")],
+        )
+    )
+    scene = prepared[0]
+    assert svg.startswith("<svg")
+    assert len(scene.model.graph) == 3 * repeats[0] + 2
+    assert sum(bool(data.get("image")) for _, data in scene.model.graph.nodes(data=True)) == 2
+    primary = {
+        round(data["position"][0], 1): data[ATOM_APPEARANCE]
+        for _, data in scene.model.graph.nodes(data=True)
+        if not data.get("image") and 0 <= data["position"][0] < 3
+    }
+    bases = [primary[x] for x in (0.2, 2.8)]
+    assert [atom.color.hex for atom in bases] == ["#b40426", "#22cc55"]
+    assert [atom.opacity for atom in bases] == [0.2, 0.75]
+    assert bases[0].atom_scale == 1.3
+    assert bases[0].stroke_width == 3.0
+    assert np.isclose(bases[0].radius / bases[1].radius, (1.3 * 1.7) / bases[1].atom_scale)
+    for _node, data in scene.model.graph.nodes(data=True):
+        atom = data[ATOM_APPEARANCE]
+        if data["symbol"] == "H":
+            assert not atom.hidden
+            continue
+        # Coordinates identify the physical atom, independently of relabeling.
+        source = 0 if np.isclose(data["position"][0] % 3, 0.2) else 1
+        base = bases[source]
+        assert atom.glow is (source == 0)
+        assert atom.vdw is (source == 0)
+        assert atom.color == base.color
+        assert atom.atom_scale == base.atom_scale
+        assert atom.stroke_width == base.stroke_width
+        assert np.isclose(atom.radius, base.radius)
+        assert np.isclose(atom.vdw_radius, base.vdw_radius)
+        assert atom.opacity == (min(0.5, base.opacity) if data.get("image") else base.opacity)
+    from xyzrender.types import _STYLE_SOURCE, BOND_APPEARANCE, BondStyle
+
+    first_src = next(
+        data.get(_STYLE_SOURCE, node)
+        for node, data in scene.model.graph.nodes(data=True)
+        if not data.get("image") and np.isclose(data["position"][0], 0.2)
+    )
+    h_src = next(
+        data.get(_STYLE_SOURCE, node) for node, data in scene.model.graph.nodes(data=True) if data["symbol"] == "H"
+    )
+    ts_source_pair = {first_src, h_src}
+    ch_bonds = [
+        (
+            {
+                scene.model.graph.nodes[u].get(_STYLE_SOURCE, u),
+                scene.model.graph.nodes[v].get(_STYLE_SOURCE, v),
+            },
+            edge[BOND_APPEARANCE],
+        )
+        for u, v, edge in scene.model.graph.edges(data=True)
+        if {scene.model.graph.nodes[u]["symbol"], scene.model.graph.nodes[v]["symbol"]} == {"C", "H"}
+    ]
+    assert sum(pair == ts_source_pair for pair, _ in ch_bonds) >= repeats[0]
+    for pair, bond in ch_bonds:
+        assert bond.style == (BondStyle.DASHED if pair == ts_source_pair else BondStyle.SOLID)
+
+
+def test_periodic_copies_inherit_bond_cmap(monkeypatch):
+    """bond_cmap colors carry across supercell replicas via _STYLE_SOURCE."""
+    import networkx as nx
+
+    from xyzrender import api, render
+    from xyzrender.types import BOND_APPEARANCE, CellData, Molecule
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.2, 3.0, 2.0))
+    graph.add_node(1, symbol="H", position=(0.3, 3.9, 2.0))
+    graph.add_edge(0, 1, bond_order=1.0)
+    lattice = np.diag([3.0, 8.0, 8.0])
+    graph.graph.update(lattice=lattice, lattice_origin=np.zeros(3))
+    molecule = Molecule(graph, cell_data=CellData(lattice=lattice))
+    finish = api._finish_scene
+    prepared = []
+
+    def capture(*args, **kwargs):
+        scene = finish(*args, **kwargs)
+        prepared.append(scene)
+        return scene
+
+    monkeypatch.setattr(api, "_finish_scene", capture)
+    render(
+        molecule,
+        config="flat",
+        supercell=(2, 1, 1),
+        ghosts=False,
+        axes=False,
+        no_cell=True,
+        orient=False,
+        bond_cmap={(1, 2): 1.0},
+        cmap_range=(0.0, 1.0),
+    )
+    bonds = [edge[BOND_APPEARANCE] for _, _, edge in prepared[0].model.graph.edges(data=True)]
+    assert len(bonds) == 2
+    assert bonds[0].color is not None
+    assert bonds[0].color == bonds[1].color

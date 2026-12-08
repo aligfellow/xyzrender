@@ -235,7 +235,7 @@ def main() -> None:
     style_g.add_argument("--bond-outline-color", default=None, help="Bond outline color (hex or named)")
     style_g.add_argument("--bond-outline-width", type=float, default=None, help="Bond outline width in px (0 = off)")
     style_g.add_argument("-B", "--background", default=None)
-    style_g.add_argument("-t", "--transparent", action="store_true", help="Transparent background")
+    style_g.add_argument("-t", "--transparent", action="store_true", default=None, help="Transparent background")
     style_g.add_argument("-Hls", "--hue-shift-factor", type=float, default=None, help="Hue gradient contrast")
     style_g.add_argument("-hLs", "--light-shift-factor", type=float, default=None, help="Lightness gradient contrast")
     style_g.add_argument(
@@ -316,7 +316,7 @@ def main() -> None:
         ),
     )
     disp_g.add_argument(
-        "--no-bonds", action="store_true", default=False, help="Hide all bonds (e.g. space-filling style)"
+        "--no-bonds", action="store_true", default=None, help="Hide all bonds (e.g. space-filling style)"
     )
     disp_g.add_argument(
         "--unbond",
@@ -339,7 +339,7 @@ def main() -> None:
     disp_g.add_argument(
         "--haptic",
         action="store_true",
-        default=False,
+        default=None,
         help="Replace pi-coordination bonds with single metal-to-centroid bond",
     )
     disp_g.add_argument(
@@ -401,7 +401,7 @@ def main() -> None:
     surf_g.add_argument(
         "--flat-mo",
         action="store_true",
-        default=False,
+        default=None,
         help="Disable depth-fog colour blend on MO lobes (textbook-style flat colours)",
     )
     surf_g.add_argument("--mo-blur", type=float, default=None, help="MO Gaussian blur sigma (default: 0.8)")
@@ -803,7 +803,7 @@ def main() -> None:
     # --- Depth of field ---
     dof_g = p.add_argument_group("depth of field")
     dof_g.add_argument(
-        "--dof", action="store_true", default=False, help="Depth-of-field blur (does not affect bonds/lines)"
+        "--dof", action="store_true", default=None, help="Depth-of-field blur (does not affect bonds/lines)"
     )
     dof_g.add_argument(
         "--dof-strength", type=float, default=None, metavar="FLOAT", help="DoF max blur strength (default: 3.0)"
@@ -912,7 +912,7 @@ def main() -> None:
     annot_g.add_argument(
         "--cbar",
         action="store_true",
-        default=False,
+        default=None,
         help="Add a vertical colorbar on the right for --cmap, --bond-cmap, or --esp data",
     )
     annot_g.add_argument(
@@ -924,7 +924,7 @@ def main() -> None:
     annot_g.add_argument(
         "--cmap-symm",
         action="store_true",
-        default=False,
+        default=None,
         help="Symmetric colormap range about zero: [-max(|v|), +max(|v|)]",
     )
     annot_g.add_argument(
@@ -1046,7 +1046,7 @@ def main() -> None:
         _orient = False
 
     # Preset data remains unresolved until the API knows the source context.
-    definition = load_config(args.config or "default")
+    definition = load_config(args.config or "default", merge_defaults=False)
     definition.update(
         {
             key: value
@@ -1330,7 +1330,7 @@ def main() -> None:
         "ts_bonds": _ts_bonds,
         "nci_bonds": _nci_bonds,
         "vdw": True if args.vdw == "" else args.vdw,
-        "idx": (args.idx or "sn") if args.idx is not None else False,
+        "idx": (args.idx or "sn") if args.idx is not None else None,
         "atom_opacity": _opacity_specs,
         "labels": args.label_specs,
         "label_file": args.label,

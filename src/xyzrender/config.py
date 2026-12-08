@@ -6,8 +6,8 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import dataclass
+from copy import copy, deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -19,6 +19,7 @@ from xyzrender.colors import DEFAULT_CMAP_PALETTE, Color, bond_color_from_atom, 
 from xyzrender.selectors import resolve_atom_indices
 from xyzrender.types import (
     _HIDDEN_HYDROGEN,
+    _STYLE_SOURCE,
     ATOM_APPEARANCE,
     BOND_APPEARANCE,
     AtomAppearance,
@@ -47,8 +48,8 @@ class SurfaceOverrides:
     :func:`build_surface_params`.
 
     ``nci_mode`` accepts ``'avg'``, ``'pixel'``, ``'uniform'``, or a colour
-    name/hex (implying uniform mode).  ``flat_mo=True`` overrides
-    ``cfg.flat_mo``; ``False`` defers to it.
+    name/hex (implying uniform mode). ``flat_mo=None`` preserves the base;
+    explicit ``True`` or ``False`` overrides it.
     """
 
     iso: float | None = None
@@ -56,7 +57,7 @@ class SurfaceOverrides:
     mo_neg_color: str | None = None
     mo_blur: float | None = None
     mo_upsample: int | None = None
-    flat_mo: bool = False
+    flat_mo: bool | None = None
     dens_color: str | None = None
     nci_mode: str | None = None
     nci_cutoff: float | None = None
@@ -66,6 +67,13 @@ logger = logging.getLogger(__name__)
 
 _PRESET_DIR = Path(__file__).parent / "presets"
 _DEFAULT_CONFIG: dict | None = None
+_FIELD_ALIASES = (
+    ("mo_iso", "mo_isovalue"),
+    ("mo_blur", "mo_blur_sigma"),
+    ("mo_upsample", "mo_upsample_factor"),
+    ("dens_iso", "dens_isovalue"),
+    ("nci_iso", "nci_isovalue"),
+)
 
 
 def _load_default() -> dict:
@@ -81,6 +89,15 @@ def _load_default() -> dict:
 def _merge_onto_default(overrides: dict) -> dict:
     """Merge *overrides* on top of default.json, deep-merging nested dicts."""
     base = _load_default()
+    # A supplied field must replace its default regardless of alias spelling.
+    for old, new in (
+        *_FIELD_ALIASES,
+        ("colors", "color_overrides"),
+        ("regions", "region_specs"),
+        ("highlight_color", "highlight_colors"),
+    ):
+        if old in overrides or new in overrides:
+            base.pop(new if old in overrides else old, None)
     for k, v in overrides.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
             base[k].update(v)
@@ -89,30 +106,35 @@ def _merge_onto_default(overrides: dict) -> dict:
     return base
 
 
-def load_config(name_or_path: str | Mapping[str, Any]) -> dict:
+def load_config(name_or_path: str | Mapping[str, Any], *, merge_defaults: bool = True) -> dict:
     """Own a preset definition from a name, JSON file or mapping.
 
     All presets (including named built-ins like ``"flat"`` or ``"paton"``) are
     merged on top of ``default.json`` so unspecified keys always inherit the
-    standard defaults.  The ``"default"`` preset itself is returned as-is.
+    standard defaults. ``merge_defaults=False`` returns only the owned preset
+    definition, so API context defaults can be applied below explicit values.
+    The raw ``"default"`` definition is empty.
     """
     if isinstance(name_or_path, Mapping):
-        return _merge_onto_default(deepcopy(dict(name_or_path)))
+        definition = deepcopy(dict(name_or_path))
+        return _merge_onto_default(definition) if merge_defaults else definition
     # Built-in default — returned as-is (it IS the base)
     if name_or_path == "default":
-        return _load_default()
+        return _load_default() if merge_defaults else {}
 
     # Other built-in presets — merge on top of default
     preset_file = _PRESET_DIR / f"{name_or_path}.json"
     if preset_file.exists():
         logger.debug("Loading preset: %s (on top of default)", preset_file)
-        return _merge_onto_default(json.loads(preset_file.read_text()))
+        definition = json.loads(preset_file.read_text())
+        return _merge_onto_default(definition) if merge_defaults else definition
 
     # User-provided file path — same merge
     path = Path(name_or_path)
     if path.exists():
         logger.debug("Loading config file: %s (on top of default)", path)
-        return _merge_onto_default(json.loads(path.read_text()))
+        definition = json.loads(path.read_text())
+        return _merge_onto_default(definition) if merge_defaults else definition
 
     available = ", ".join(p.stem for p in sorted(_PRESET_DIR.glob("*.json")) if p.stem != "named_colors")
     msg = f"Config not found: {name_or_path!r} (built-in presets: {available})"
@@ -165,17 +187,9 @@ def validate_gradient(cfg: RenderConfig) -> None:
         raise ValueError("gradient_bands must be an integer of at least 2")
 
 
-def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
-    """Merge config dict with CLI overrides into a RenderConfig.
-
-    ``config_data`` is the base layer (from JSON).
-    ``cli_overrides`` contains only explicitly-set CLI values (non-None).
-    CLI values win over config file values.
-    """
-    merged = {**config_data}
-    for k, v in cli_overrides.items():
-        if v is not None:
-            merged[k] = v
+def _render_config_fields(config_data: dict) -> dict:
+    """Normalize one incoming layer without reinterpreting an admitted config."""
+    merged = dict(config_data)
 
     # style_regions can't be deserialised from plain JSON dicts
     merged.pop("style_regions", None)
@@ -191,15 +205,13 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
         merged["color_overrides"] = {sym: resolve_color(c) for sym, c in colors.items()}
 
     # Rename JSON keys → RenderConfig field names
-    for old, new in (
-        ("mo_iso", "mo_isovalue"),
-        ("mo_blur", "mo_blur_sigma"),
-        ("mo_upsample", "mo_upsample_factor"),
-        ("dens_iso", "dens_isovalue"),
-        ("nci_iso", "nci_isovalue"),
-    ):
+    for old, new in _FIELD_ALIASES:
         if old in merged:
-            merged[new] = merged.pop(old)
+            merged.setdefault(new, merged.pop(old))
+
+    for key in ("ts_bonds", "nci_bonds", "unbond", "bond"):
+        if key in merged and merged[key] is not None:
+            merged[key] = list(merged[key])
 
     # Normalise dash specs: JSON arrays / CLI strings → (float, float) tuple
     for k in ("ts_dash", "nci_dash"):
@@ -224,6 +236,7 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
         "mo_neg_color",
         "dens_color",
         "mol_color",
+        "vector_color",
     )
     _resolve_color_fields(merged, _color_fields)
 
@@ -231,13 +244,15 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
     # Colour fields go through the same CSS-name → hex resolution as the top-level
     # fields above; a nested "config" sub-block is built through this same
     # preset machinery so any RenderConfig key is valid inside it.
-    overlay_raw = merged.pop("overlay", None)
-    if isinstance(overlay_raw, dict):
+    overlay_raw = merged.get("overlay")
+    if overlay_raw is None:
+        merged.pop("overlay", None)
+    elif isinstance(overlay_raw, dict):
         overlay_kw: dict = dict(overlay_raw)
         _resolve_color_fields(overlay_kw, ("color", "atom_stroke_color", "bond_color", "bond_outline_color"))
         ov_inner = overlay_kw.get("config")
-        if isinstance(ov_inner, dict):
-            overlay_kw["config"] = build_render_config(ov_inner, {})
+        if isinstance(ov_inner, (str, Mapping)):
+            overlay_kw["config"] = build_config(ov_inner)
         merged["overlay"] = OverlayConfig(**overlay_kw)
 
     # nci_mode can be a mode name ("avg", "pixel", "uniform") or a color — resolve if color
@@ -269,9 +284,29 @@ def build_render_config(config_data: dict, cli_overrides: dict) -> RenderConfig:
     if "surface_style" in merged and merged["surface_style"] not in ("solid", "mesh", "contour", "dot"):
         msg = f"Invalid surface_style: {merged['surface_style']!r} (must be 'solid', 'mesh', 'contour', or 'dot')"
         raise ValueError(msg)
+    if "glow_strength" in merged and merged["glow_strength"] < 0:
+        raise ValueError("glow_strength must be >= 0")
 
-    cfg = RenderConfig(**merged)
+    return merged
+
+
+def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -> RenderConfig:
+    """Own a config and apply explicit, non-None overrides to its fields.
+
+    Raw base and override layers are normalized separately so aliases in the
+    base cannot overwrite explicit canonical fields. Typed base values and
+    read-only surface assets remain trusted; only preparation-owned mutable
+    state is detached.
+    """
+    fields = {} if isinstance(config_data, RenderConfig) else _render_config_fields(config_data)
+    fields.update(_render_config_fields({key: value for key, value in cli_overrides.items() if value is not None}))
+    cfg = replace(config_data, **fields) if isinstance(config_data, RenderConfig) else RenderConfig(**fields)
     validate_gradient(cfg)
+    cfg.vectors = deepcopy(cfg.vectors)
+    cfg.cell_data = deepcopy(cfg.cell_data)
+    cfg.annotations = list(cfg.annotations)
+    cfg.style_regions = list(cfg.style_regions)
+    cfg.overlay = copy(cfg.overlay)
     return cfg
 
 
@@ -297,7 +332,7 @@ def apply_hydrogen_flags(cfg: RenderConfig, *, hy: bool | list[int] | None, no_h
 
 
 def build_config(
-    config_name: str | Mapping[str, Any] = "default",
+    config_name: str | Mapping[str, Any] | RenderConfig = "default",
     *,
     canvas_size=None,
     atom_scale=None,
@@ -317,7 +352,7 @@ def build_config(
     nci_dash: tuple[float, float] | str | None = None,
     nci_width: float | None = None,
     background=None,
-    transparent: bool = False,
+    transparent: bool | None = None,
     gradient: bool | Literal["smooth", "bands"] | None = None,
     gradient_bands: int | None = None,
     hue_shift_factor=None,
@@ -333,7 +368,7 @@ def build_config(
     atom_gradient_strength=None,
     bond_gradient_strength=None,
     vdw_gradient_strength=None,
-    hide_bonds: bool = False,
+    hide_bonds: bool | None = None,
     unbond: list[str] | None = None,
     bond: list[str] | None = None,
     hy: bool | list[int] | None = None,
@@ -343,13 +378,28 @@ def build_config(
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
     vdw_indices: list[int] | None = None,
-    show_indices: bool = False,
-    idx_format: str = "sn",
+    show_indices: bool | None = None,
+    idx_format: str | None = None,
     atom_cmap: dict[int, float] | None = None,
     cmap_range: tuple[float, float] | None = None,
     cmap_palette: str | None = None,
-    cbar: bool = False,
-    cmap_symm: bool = False,
+    cbar: bool | None = None,
+    cmap_symm: bool | None = None,
+    haptic: bool | None = None,
+    auto_align: bool | None = None,
+    vector_scale: float | None = None,
+    vector_color: str | None = None,
+    cell_color: str | None = None,
+    cell_width: float | None = None,
+    ghost_opacity: float | None = None,
+    mol_color: str | None = None,
+    bond_color_by_element: bool | None = None,
+    bond_gradient: bool | None = None,
+    dof: bool | None = None,
+    dof_strength: float | None = None,
+    glow_strength: float | None = None,
+    radius_scale: list[tuple[str | list[int], float]] | None = None,
+    surface_style: str | None = None,
 ) -> RenderConfig:
     """Build a :class:`~xyzrender.types.RenderConfig` from a preset and style kwargs.
 
@@ -357,12 +407,14 @@ def build_config(
     ----------
     config_name:
         Preset name (``"default"``, ``"flat"``, ``"paton"``, …) or path to a
-        custom JSON config file, or a mapping using the same preset schema.
+        custom JSON config file, a mapping using the same preset schema, or
+        an existing RenderConfig. The returned working config is owned.
     canvas_size, atom_scale, bond_width, …:
         Style overrides; any ``None`` value falls back to the preset default.
     orient:
         ``True`` / ``False`` to force / suppress PCA auto-orientation.
-        ``None`` (default) enables auto-orientation.
+        ``None`` (default) preserves the base; fresh presets enable it unless
+        they specify ``auto_orient``.
     ts_bonds, nci_bonds:
         Manual TS / NCI bond overlays as 0-indexed atom pairs.
     vdw_indices:
@@ -389,82 +441,86 @@ def build_config(
     convention). Source requests passed to render/render_gif instead use
     public 1-indexed numbering and bind against the admitted model there.
     """
-    config_data = load_config(config_name)
-    overrides: dict = {}
-    for key, val in [
-        ("canvas_size", canvas_size),
-        ("atom_scale", atom_scale),
-        ("bond_width", bond_width),
-        ("atom_stroke_width", atom_stroke_width),
-        ("bond_color", bond_color),
-        ("bond_outline_color", bond_outline_color),
-        ("bond_outline_width", bond_outline_width),
-        ("mo_outline_color", mo_outline_color),
-        ("mo_outline_width", mo_outline_width),
-        ("ts_color", ts_color),
-        ("ts_element", ts_element),
-        ("ts_dash", ts_dash),
-        ("ts_width", ts_width),
-        ("nci_color", nci_color),
-        ("nci_element", nci_element),
-        ("nci_dash", nci_dash),
-        ("nci_width", nci_width),
-        ("background", background),
-        ("gradient", gradient),
-        ("gradient_bands", gradient_bands),
-        ("hue_shift_factor", hue_shift_factor),
-        ("light_shift_factor", light_shift_factor),
-        ("saturation_shift_factor", saturation_shift_factor),
-        ("fog", fog),
-        ("fog_strength", fog_strength),
-        ("fog_color", fog_color),
-        ("bond_orders", bo),
-        ("label_font_size", label_font_size),
-        ("vdw_opacity", vdw_opacity),
-        ("vdw_scale", vdw_scale),
-        ("atom_gradient_strength", atom_gradient_strength),
-        ("bond_gradient_strength", bond_gradient_strength),
-        ("vdw_gradient_strength", vdw_gradient_strength),
-    ]:
-        if val is not None:
-            overrides[key] = val
-    if transparent:
-        overrides["transparent"] = True
-    if hide_bonds:
-        overrides["hide_bonds"] = True
-    if bond_color is not None:
+    if isinstance(config_name, RenderConfig):
+        config_data = config_name
+        default_hydrogens = False
+    else:
+        definition = load_config(config_name, merge_defaults=False)
+        default_hydrogens = "hide_h" not in definition
+        config_data = _merge_onto_default(definition)
+        config_data.setdefault("auto_orient", True)
+    overrides = {
+        "canvas_size": canvas_size,
+        "atom_scale": atom_scale,
+        "bond_width": bond_width,
+        "atom_stroke_width": atom_stroke_width,
+        "bond_color": bond_color,
+        "bond_outline_color": bond_outline_color,
+        "bond_outline_width": bond_outline_width,
+        "mo_outline_color": mo_outline_color,
+        "mo_outline_width": mo_outline_width,
+        "ts_color": ts_color,
+        "ts_element": ts_element,
+        "ts_dash": ts_dash,
+        "ts_width": ts_width,
+        "nci_color": nci_color,
+        "nci_element": nci_element,
+        "nci_dash": nci_dash,
+        "nci_width": nci_width,
+        "background": background,
+        "gradient": gradient,
+        "gradient_bands": gradient_bands,
+        "hue_shift_factor": hue_shift_factor,
+        "light_shift_factor": light_shift_factor,
+        "saturation_shift_factor": saturation_shift_factor,
+        "fog": fog,
+        "fog_strength": fog_strength,
+        "fog_color": fog_color,
+        "bond_orders": bo,
+        "label_font_size": label_font_size,
+        "vdw_opacity": vdw_opacity,
+        "vdw_scale": vdw_scale,
+        "atom_gradient_strength": atom_gradient_strength,
+        "bond_gradient_strength": bond_gradient_strength,
+        "vdw_gradient_strength": vdw_gradient_strength,
+        "transparent": transparent,
+        "hide_bonds": hide_bonds,
+        "auto_orient": orient,
+        "surface_opacity": opacity,
+        "ts_bonds": ts_bonds,
+        "nci_bonds": nci_bonds,
+        "unbond": unbond,
+        "bond": bond,
+        "vdw_indices": vdw_indices,
+        "show_indices": show_indices,
+        "idx_format": idx_format,
+        "atom_cmap": atom_cmap,
+        "cmap_range": cmap_range,
+        "cmap_palette": cmap_palette,
+        "cbar": cbar,
+        "cmap_symm": cmap_symm,
+        "haptic": haptic,
+        "auto_align": auto_align,
+        "vector_scale": vector_scale,
+        "vector_color": vector_color,
+        "cell_color": cell_color,
+        "cell_line_width": cell_width,
+        "periodic_image_opacity": ghost_opacity,
+        "mol_color": mol_color,
+        "bond_color_by_element": bond_color_by_element,
+        "bond_gradient": bond_gradient,
+        "dof": dof,
+        "dof_strength": dof_strength,
+        "glow_strength": glow_strength,
+        "radius_scale": radius_scale,
+        "surface_style": surface_style,
+    }
+    if bond_color is not None and bond_color_by_element is None:
         overrides["bond_color_by_element"] = False
 
     cfg = build_render_config(config_data, overrides)
-    cfg.auto_orient = orient if orient is not None else True
-    apply_hydrogen_flags(cfg, hy=hy, no_hy=no_hy)
-
-    if opacity is not None:
-        cfg.surface_opacity = opacity
-    if ts_bonds is not None:
-        cfg.ts_bonds = list(ts_bonds)
-    if nci_bonds is not None:
-        cfg.nci_bonds = list(nci_bonds)
-    if unbond is not None:
-        cfg.unbond = list(unbond)
-    if bond is not None:
-        cfg.bond = list(bond)
-    if vdw_indices is not None:
-        cfg.vdw_indices = vdw_indices
-    if show_indices:
-        cfg.show_indices = True
-        cfg.idx_format = idx_format
-    if atom_cmap is not None:
-        cfg.atom_cmap = atom_cmap
-    if cmap_range is not None:
-        cfg.cmap_range = cmap_range
-    if cmap_palette is not None:
-        cfg.cmap_palette = cmap_palette
-    if cbar:
-        cfg.cbar = True
-    if cmap_symm:
-        cfg.cmap_symm = True
-
+    if hy is not None or no_hy or default_hydrogens:
+        apply_hydrogen_flags(cfg, hy=hy, no_hy=no_hy)
     return cfg
 
 
@@ -475,7 +531,7 @@ def build_region_config(config_name: str = "default", **overrides) -> RenderConf
     surfaces) are ignored by the renderer for region configs.
     """
     config_data = load_config(config_name)
-    return build_render_config(config_data, {k: v for k, v in overrides.items() if v is not None})
+    return build_render_config(config_data, overrides)
 
 
 def build_surface_params(
@@ -506,7 +562,7 @@ def build_surface_params(
             neg_color=overrides.mo_neg_color or cfg.mo_neg_color,
             blur_sigma=overrides.mo_blur if overrides.mo_blur is not None else cfg.mo_blur_sigma,
             upsample_factor=overrides.mo_upsample if overrides.mo_upsample is not None else cfg.mo_upsample_factor,
-            flat=bool(overrides.flat_mo or cfg.flat_mo),
+            flat=overrides.flat_mo if overrides.flat_mo is not None else cfg.flat_mo,
         )
 
     if has_dens:
@@ -595,7 +651,32 @@ def capture_hydrogen_visibility(graph: nx.Graph, cfg: RenderConfig) -> None:
             )
 
 
-def _display_pairs(graph: nx.Graph, cfg: RenderConfig) -> tuple[dict[frozenset[int], BondStyle], set[frozenset[int]]]:
+def _source_style_graph(graph: nx.Graph) -> tuple[nx.Graph, dict[int, int]]:
+    """Return a source-keyed graph and primary display node map for style binding."""
+    if not any(_STYLE_SOURCE in data for _, data in graph.nodes(data=True)):
+        return graph, {node: node for node in graph}
+    primary: dict[int, int] = {}
+    for node, data in graph.nodes(data=True):
+        source = data.get(_STYLE_SOURCE, node)
+        if source not in primary or (graph.nodes[primary[source]].get("image") and not data.get("image")):
+            primary[source] = node
+    source_graph = nx.Graph()
+    source_graph.graph.update(graph.graph)
+    for source, node in primary.items():
+        source_graph.add_node(source, **graph.nodes[node])
+    for u, v in graph.edges():
+        src_u = graph.nodes[u].get(_STYLE_SOURCE, u)
+        src_v = graph.nodes[v].get(_STYLE_SOURCE, v)
+        if src_u != src_v:
+            source_graph.add_edge(src_u, src_v)
+    return source_graph, primary
+
+
+def _display_pairs(
+    graph: nx.Graph,
+    cfg: RenderConfig,
+    primary: dict[int, int],
+) -> tuple[dict[frozenset[int], BondStyle], set[frozenset[int]]]:
     """Materialize display-only pairs after scientific analysis and bond rules."""
     manual_styles = {}
     new_pairs: set[frozenset[int]] = set()
@@ -608,11 +689,12 @@ def _display_pairs(graph: nx.Graph, cfg: RenderConfig) -> tuple[dict[frozenset[i
             label = "bond cmap" if manual_style is None else "Display bond"
             if first == second:
                 raise ValueError(f"{label}: atom indices must differ (got {first + 1} {second + 1})")
-            if first not in graph or second not in graph:
+            if first not in primary or second not in primary:
                 raise ValueError(f"{label}: atom pair ({first + 1}, {second + 1}) not in molecule")
-            if not graph.has_edge(first, second):
-                graph.add_edge(first, second, bond_order=1.0, **({"NCI": True} if manual_style is None else {}))
-                new_pairs.add(frozenset((first, second)))
+            u, v = primary[first], primary[second]
+            if not graph.has_edge(u, v):
+                graph.add_edge(u, v, bond_order=1.0, **({"NCI": True} if manual_style is None else {}))
+                new_pairs.add(frozenset((u, v)))
             if manual_style is not None:
                 manual_styles[frozenset((first, second))] = manual_style
     return manual_styles, new_pairs
@@ -639,7 +721,8 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         from xyzrender.bond_rules import apply_bond_rules
 
         apply_bond_rules(graph, cfg)
-    manual_styles, new_pairs = _display_pairs(graph, cfg)
+    source_graph, primary = _source_style_graph(graph)
+    manual_styles, new_pairs = _display_pairs(graph, cfg, primary)
     scalar_values = cfg.atom_cmap if cfg.atom_cmap is not None else cfg.bond_cmap
     legend = None
     if scalar_values is not None:
@@ -647,29 +730,33 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         legend = ScalarLegend(vmin, vmax, cfg.cmap_palette or DEFAULT_CMAP_PALETTE)
 
     region_styles = {node: region.config for region in cfg.style_regions for node in region._index_set}
-    highlights = {node: group for group in cfg.highlight_groups for node in group._index_set}
+    source_highlights = {node: group for group in cfg.highlight_groups for node in group._index_set}
+    highlights = {}
     highlight_colors = {id(group): Color.from_str(group.color) for group in cfg.highlight_groups}
-    radius_multipliers = dict.fromkeys(graph, 1.0)
+    radius_multipliers = dict.fromkeys(source_graph, 1.0)
     for spec, factor in cfg.radius_scale:
         selector = spec if isinstance(spec, str) else ",".join(str(node) for node in spec)
-        for node in resolve_atom_indices(selector, graph):
-            if node in radius_multipliers:
-                radius_multipliers[node] *= factor
+        for source_node in resolve_atom_indices(selector, source_graph):
+            if source_node in radius_multipliers:
+                radius_multipliers[source_node] *= factor
     show_h = set(cfg.show_h_indices)
     show_h.update(node for pair in (*cfg.nci_bonds, *cfg.ts_bonds) for node in pair)
-    vdw = set(graph) if cfg.vdw_indices == [] else set(cfg.vdw_indices or ())
+    vdw = set(source_graph) if cfg.vdw_indices == [] else set(cfg.vdw_indices or ())
     vdw_stroke_width = cfg.vdw_outline_width if cfg.vdw_outline_width is not None else cfg.atom_stroke_width
     glow = set(cfg.glow_indices)
     flat = Color.from_str(cfg.mol_color) if cfg.mol_color is not None else None
     centroid_sites = {**graph.graph.get("nci_centroid_sites", {}), **graph.graph.get("haptic_centroid_sites", {})}
 
     for node, data in graph.nodes(data=True):
+        # Crystal generation supplies a direct primary-source style key.
+        # Generic node "source" metadata is unrelated and remains untouched.
+        source = data.get(_STYLE_SOURCE, node)
         symbol = data["symbol"]
-        style = cfg if symbol == "*" else region_styles.get(node, cfg)
+        style = cfg if symbol == "*" else region_styles.get(source, cfg)
         if cfg.atom_cmap is not None and legend is not None:
             color = (
-                scalar_color(cfg.atom_cmap[node], legend.palette, legend.vmin, legend.vmax)
-                if node in cfg.atom_cmap
+                scalar_color(cfg.atom_cmap[source], legend.palette, legend.vmin, legend.vmax)
+                if source in cfg.atom_cmap
                 else Color.from_hex(cfg.cmap_unlabeled)
             )
         else:
@@ -681,8 +768,10 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
             color = Color.from_str(structure_color)
         if flat is not None and structure_color is None:
             color = flat
-        if node in highlights:
-            color = highlight_colors[id(highlights[node])]
+        group = source_highlights.get(source)
+        if group is not None:
+            highlights[node] = group
+            color = highlight_colors[id(group)]
         endpoint_hex = color.hex
         members = centroid_sites.get(node)
         if members:
@@ -704,31 +793,30 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         opacity = cfg.periodic_image_opacity if data.get("image") else data.get("structure_opacity")
         if opacity is None:
             opacity = 1.0
-        if node in cfg.atom_opacity:
-            opacity = min(opacity, cfg.atom_opacity[node])
+        if source in cfg.atom_opacity:
+            opacity = min(opacity, cfg.atom_opacity[source])
         hidden = (
             cfg.hide_h
             and symbol == "H"
             and data[_HIDDEN_HYDROGEN]
-            and node not in show_h
+            and source not in show_h
             and not any(graph.nodes[neighbor]["symbol"] != "C" for neighbor in graph.neighbors(node))
         )
         data[ATOM_APPEARANCE] = AtomAppearance(
-            node,
             style,
             color,
             endpoint_hex,
             atom_scale,
             raw_vdw,
-            raw_vdw * atom_scale * ATOM_RADIUS_SCALE * radius_multipliers[node],
-            sphere_vdw * radius_multipliers[node] * cfg.vdw_scale,
+            raw_vdw * atom_scale * ATOM_RADIUS_SCALE * radius_multipliers[source],
+            sphere_vdw * radius_multipliers[source] * cfg.vdw_scale,
             vdw_stroke_width,
             stroke_width,
             color.hex if stroke_color == "atom" else stroke_color,
             opacity,
             hidden,
-            node in glow,
-            node in vdw,
+            source in glow,
+            source in vdw,
         )
 
     scalar_bonds = (
@@ -741,9 +829,11 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
     )
     for first, second, edge in graph.edges(data=True):
         pair = frozenset((first, second))
-        style = manual_styles.get(
-            pair, BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
+        source_pair = frozenset(
+            (graph.nodes[first].get(_STYLE_SOURCE, first), graph.nodes[second].get(_STYLE_SOURCE, second))
         )
+        default_style = BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
+        style = manual_styles.get(source_pair, default_style)
         left, right = graph.nodes[first][ATOM_APPEARANCE], graph.nodes[second][ATOM_APPEARANCE]
         config = left.style if style == BondStyle.SOLID and left.style is right.style else cfg
         color = edge.get("bond_color_override")
@@ -751,8 +841,8 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         if not explicit_color:
             if flat is not None and style == BondStyle.SOLID:
                 color = bond_color_from_atom(flat)
-            if pair in scalar_bonds:
-                color = scalar_bonds[pair]
+            if source_pair in scalar_bonds:
+                color = scalar_bonds[source_pair]
             if style == BondStyle.SOLID and first in highlights and highlights.get(second) is highlights[first]:
                 color = bond_color_from_atom(highlight_colors[id(highlights[first])])
         by_element = (

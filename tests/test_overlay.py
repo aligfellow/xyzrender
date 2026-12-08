@@ -349,15 +349,33 @@ def test_overlay_full_config_attaches_as_style_region(caffeine):
     assert base_default != with_tube
 
 
-def test_overlay_show_filters_mol2_atoms(caffeine):
+def test_overlay_show_filters_mol2_atoms(caffeine, monkeypatch):
     """OverlayConfig.show keeps only matching atoms of the overlay; alignment uses the full scaffold."""
-    from xyzrender import OverlayConfig
+    import networkx as nx
+
+    from xyzrender import Molecule, OverlayConfig
 
     # caffeine has 14 heavy atoms (4 of them nitrogens).
     merged = str(render(caffeine, overlay=caffeine, overlay_config=OverlayConfig(show=["N"]), orient=False))
     import re
 
     assert len(re.findall(r"<circle", merged)) == 14 + 4  # primary + overlay nitrogens
+
+    nodes = list(caffeine.graph)
+    reordered = nx.Graph()
+    reordered.add_nodes_from((node, caffeine.graph.nodes[node]) for node in nodes[1:] + nodes[:1])
+    reordered.add_edges_from(caffeine.graph.edges(data=True))
+    symbols = []
+
+    def capture(scene):
+        symbols.extend(data["symbol"] for node, data in scene.graph.nodes(data=True) if node >= len(caffeine.graph))
+        return "<svg/>"
+
+    monkeypatch.setattr(renderer, "_paint_svg", capture)
+    render(
+        caffeine, overlay=Molecule(reordered), overlay_config=OverlayConfig(show=["N"]), auto_align=False, orient=False
+    )
+    assert symbols == ["N"] * 4
 
 
 def test_render_overlay_inherits_source_state_once(tmp_path, monkeypatch):

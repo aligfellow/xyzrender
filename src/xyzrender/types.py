@@ -478,6 +478,7 @@ class ViewPolicy:
 ATOM_APPEARANCE = "_xyzrender_atom_appearance"
 BOND_APPEARANCE = "_xyzrender_bond_appearance"
 _HIDDEN_HYDROGEN = "_xyzrender_hidden_hydrogen"
+_STYLE_SOURCE = "_xyzrender_style_source"
 
 
 class _SharedAppearance:
@@ -490,7 +491,6 @@ class _SharedAppearance:
 class AtomAppearance(_SharedAppearance):
     """Concrete atom presentation; lengths remain unprojected."""
 
-    identity: int
     style: RenderConfig
     color: Color
     endpoint_hex: str
@@ -663,12 +663,13 @@ class OverlayConfig:
     Scalar fields (``color``, ``atom_scale``, ``bond_width``, stroke / outline
     variants) are the CLI- and preset-friendly shortcuts.  All are absolute —
     same semantics as :class:`RenderConfig` — and ``None``/empty means inherit
-    the primary.  For fields without a dedicated shortcut (``bond_gap``, fog,
+    the primary.  For fields without a dedicated shortcut (``bond_gap``,
     gradient strengths, ``skeletal_style``, ...), set ``config`` to a full
     :class:`RenderConfig`; it's attached as a :class:`StyleRegion` over the
     overlay's node IDs at merge time.  Scalar shortcuts still win over values
     inside ``config`` because the renderer applies per-node / per-edge override
     attributes on top of the style-region config.
+    Canvas, fog and surface settings remain global on the primary config.
     """
 
     color: str = "mediumorchid"

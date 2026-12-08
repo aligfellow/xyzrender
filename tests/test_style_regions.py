@@ -508,10 +508,15 @@ class TestStyleRegions:
         g.add_node(0, symbol="Fe")
         g.add_node(1, symbol="C")
 
-        cfg = RenderConfig(region_specs={"M": {"atom_scale": 5.0}})
+        cfg = RenderConfig(
+            bond_width=12, region_specs={"M": {"atom_scale": 5.0, "bond_width": 0, "colors": {"Fe": "teal"}}}
+        )
         _apply_style_regions(cfg, g, mapping=original_index_map(g, real_atoms=True))
         assert len(cfg.style_regions) == 1
         assert cfg.region_specs is None
+        assert cfg.style_regions[0].config.bond_width == 0
+        assert cfg.style_regions[0].config.color_overrides == {"Fe": "#008080"}
+        assert cfg.bond_width == 12
 
         _apply_style_regions(cfg, g, mapping=original_index_map(g, real_atoms=True))
         assert len(cfg.style_regions) == 1  # not doubled

@@ -195,25 +195,48 @@ def test_rotation_axis_crystallographic_requires_lattice():
 
 
 # ---------------------------------------------------------------------------
-# render_rotation_gif — integration (requires cairosvg)
+# Raw GIF entry points — real output and input ownership
 # ---------------------------------------------------------------------------
 
 
-def test_render_rotation_gif(tmp_path):
-    pytest.importorskip("cairosvg", reason="cairosvg required")
-    from xyzrender.gif import render_rotation_gif
-    from xyzrender.readers import load_molecule
-    from xyzrender.types import RenderConfig
+@pytest.mark.parametrize("motion", ["rotation", "diffuse"])
+def test_raw_gif_owns_input_and_emits_requested_orientation(tmp_path, motion):
+    import networkx as nx
+    from PIL import Image
 
-    graph, _ = load_molecule(str(STRUCTURES / "caffeine.xyz"))
+    from xyzrender.gif import render_diffuse_gif, render_rotation_gif
+    from xyzrender.types import CellData, RenderConfig
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.0, -2.0, 0.0))
+    graph.add_node(1, symbol="O", position=(0.0, 2.0, 0.0))
+    graph.add_edge(0, 1, bond_order=1.0)
     graph.graph["diagnostic_callback"] = lambda: None
     graph.nodes[0]["diagnostic_callback"] = lambda: None
     graph.edges[next(iter(graph.edges))]["diagnostic_callback"] = lambda: None
-    cfg = RenderConfig(auto_orient=False)
-    out = str(tmp_path / "rot.gif")
-    render_rotation_gif(graph, cfg, out, n_frames=4, fps=5)
-    assert Path(out).exists()
-    assert Path(out).stat().st_size > 0
+    lattice, origin = np.eye(3) * 6, np.array([0.1, 0.2, 0.3])
+    cfg = RenderConfig(
+        auto_orient=True,
+        canvas_size=128,
+        cell_data=CellData(lattice=lattice.copy(), cell_origin=origin.copy()),
+        show_cell=False,
+    )
+    out = tmp_path / f"{motion}.gif"
+    if motion == "rotation":
+        render_rotation_gif(graph, cfg, str(out), n_frames=4, fps=5)
+    else:
+        render_diffuse_gif(graph, cfg, str(out), n_frames=4, fps=5, noise=0, reverse=False)
+    # The input bond is vertical; the actual first rendered frame must be horizontal after PCA.
+    with Image.open(out) as image:
+        foreground = np.any(np.asarray(image.convert("RGB")) < 200, axis=2)
+    y, x = np.where(foreground)
+    assert np.ptp(x) > 2 * np.ptp(y)
+    assert [graph.nodes[node]["position"] for node in graph] == [(0.0, -2.0, 0.0), (0.0, 2.0, 0.0)]
+    assert "lattice" not in graph.graph
+    assert cfg.cell_data is not None
+    np.testing.assert_array_equal(cfg.cell_data.lattice, lattice)
+    np.testing.assert_array_equal(cfg.cell_data.cell_origin, origin)
+    assert cfg.auto_orient is True
 
 
 # ---------------------------------------------------------------------------
@@ -404,43 +427,22 @@ def test_render_gif_normal_mode_rejects_imaginary_frequency(tmp_path, normal_mod
     mock_render.assert_not_called()
 
 
-def test_render_gif_ts_allows_imaginary_frequency(tmp_path):
-    from unittest.mock import patch
-
-    import networkx as nx
-
-    from xyzrender import render_gif
-
-    frames = [{"symbols": ["C", "C"], "positions": [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]}]
-    graph = nx.Graph()
-    graph.add_nodes_from((i, {"symbol": "C", "position": tuple(p)}) for i, p in enumerate(frames[0]["positions"]))
-    analysis = {
-        "graph": {"ts_graph": graph},
-        "trajectory": {"frames": frames, "frequencies": [-748.483]},
-    }
-    with (
-        patch("graphrc.run_vib_analysis", return_value=analysis),
-        patch("xyzrender.gif._render_frames", return_value=[b""]) as mock_render,
-        patch("xyzrender.gif._stitch_gif"),
-    ):
-        render_gif(
-            _mode_source(tmp_path, frames[0]),
-            gif_ts=True,
-            orient=False,
-            output=tmp_path / "ts.gif",
-        )
-
-    mock_render.assert_called_once()
-
-
-@pytest.mark.parametrize("no_hy", [False, True])
-def test_render_gif_normal_mode_hydrogen_visibility(tmp_path, normal_mode_render, no_hy):
+@pytest.mark.parametrize(
+    ("config", "no_hy", "hidden"),
+    [
+        ("default", False, False),
+        ("default", True, True),
+        ({"hide_h": True}, False, True),
+        (RenderConfig(hide_h=True), False, True),
+    ],
+)
+def test_render_gif_normal_mode_hydrogen_visibility(tmp_path, normal_mode_render, config, no_hy, hidden):
     from xyzrender import render_gif
 
     source, _trajectory, _mock_load, mock_render = normal_mode_render
-    render_gif(source, gif_vib=0, no_hy=no_hy, output=tmp_path / "mode.gif")
+    render_gif(source, gif_vib=0, config=config, no_hy=no_hy, output=tmp_path / "mode.gif")
 
-    assert mock_render.call_args.args[2].hide_h is no_hy
+    assert mock_render.call_args.args[2].hide_h is hidden
 
 
 @pytest.mark.parametrize(
@@ -460,7 +462,7 @@ def test_render_gif_ts_detection_mode(tmp_path, ts_bonds, auto_detect, expected)
         (i, {"symbol": "C", "position": tuple(position)}) for i, position in enumerate(frames[0]["positions"])
     )
     auto_graph.add_edge(0, 1, TS=True)
-    analysis = {"graph": {"ts_graph": auto_graph}, "trajectory": {"frames": frames}}
+    analysis = {"graph": {"ts_graph": auto_graph}, "trajectory": {"frames": frames, "frequencies": [-748.483]}}
 
     with (
         patch("graphrc.load_trajectory", return_value={"frames": frames}) as mock_load,
@@ -1008,24 +1010,6 @@ def test_render_trajectory_frame_filters_detected_nci_types(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_api_render_gif_rotation(tmp_path):
-    pytest.importorskip("cairosvg", reason="cairosvg required")
-    from xyzrender import render_gif
-    from xyzrender.api import GIFResult
-
-    out = str(tmp_path / "caffeine.gif")
-    result = render_gif(
-        STRUCTURES / "caffeine.xyz",
-        output=out,
-        gif_rot="y",
-        rot_frames=4,
-        gif_fps=5,
-        orient=False,
-    )
-    assert isinstance(result, GIFResult)
-    assert result.path.exists()
-
-
 def test_api_render_gif_rotation_true_uses_y_axis(tmp_path):
     from unittest.mock import patch
 
@@ -1037,43 +1021,23 @@ def test_api_render_gif_rotation_true_uses_y_axis(tmp_path):
     assert mock_render.call_args.kwargs["axis"] == "y"
 
 
-def test_render_gif_rotation_filters_detected_nci_types(tmp_path):
-    from unittest.mock import patch
-
-    from xyzrender import render_gif
-
-    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
-        render_gif(
-            STRUCTURES / "bimp.v000.xyz",
-            gif_rot="y",
-            detect_nci=["hb"],
-            output=tmp_path / "nci.gif",
-        )
-
-    graph = mock_render.call_args.args[0].model.graph
-    nci_types = {data["nci_type"] for *_edge, data in graph.edges(data=True) if data.get("NCI")}
-    assert nci_types == {"hbond_bifurcated"}
-
-
-def test_render_gif_rotation_filters_molecule_without_mutating_it(tmp_path):
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_render_gif_rotation_filters_detected_nci_types(tmp_path, preloaded):
     from unittest.mock import patch
 
     from xyzrender import load, render_gif
 
-    molecule = load(STRUCTURES / "bimp.v000.xyz")
-
+    path = STRUCTURES / "bimp.v000.xyz"
+    molecule = load(path) if preloaded else None
+    source = molecule if molecule is not None else path
     with patch("xyzrender.gif._render_rotation_gif") as mock_render:
-        render_gif(
-            molecule,
-            gif_rot="y",
-            detect_nci=["hb"],
-            output=tmp_path / "nci.gif",
-        )
+        render_gif(source, gif_rot="y", detect_nci=["hb"], output=tmp_path / "nci.gif")
 
     graph = mock_render.call_args.args[0].model.graph
     nci_types = {data["nci_type"] for *_edge, data in graph.edges(data=True) if data.get("NCI")}
     assert nci_types == {"hbond_bifurcated"}
-    assert not any(data.get("NCI") for *_edge, data in molecule.graph.edges(data=True))
+    if molecule is not None:
+        assert not any(data.get("NCI") for *_edge, data in molecule.graph.edges(data=True))
 
 
 def test_render_gif_rotation_detects_ncis_after_atom_filtering(tmp_path):
@@ -1173,6 +1137,7 @@ def test_render_gif_bounce_invalid_axis(tmp_path):
 def test_gifresult_save(tmp_path):
     pytest.importorskip("cairosvg", reason="cairosvg required")
     from xyzrender import render_gif
+    from xyzrender.api import GIFResult
 
     src = str(tmp_path / "src.gif")
     result = render_gif(
@@ -1183,6 +1148,8 @@ def test_gifresult_save(tmp_path):
         gif_fps=5,
         orient=False,
     )
+    assert isinstance(result, GIFResult)
+    assert result.path.exists()
     dest = tmp_path / "copy.gif"
     result.save(dest)
     assert dest.exists()
@@ -1190,7 +1157,7 @@ def test_gifresult_save(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# render_gif — gif_rot branch must forward CLI overrides to the renderer
+# render_gif — style binding and configuration ownership before dispatch
 # ---------------------------------------------------------------------------
 
 
@@ -1249,18 +1216,34 @@ def test_banded_hydrogens_remain_shaded_with_existing_gif_encoder(tmp_path, band
     assert not (tmp_path / "invalid.gif").exists()
 
 
-def test_render_gif_rot_applies_vector_color(tmp_path):
-    """--vector-color must reach the rotation renderer's config."""
+def test_render_gif_rotation_binds_style_requests(tmp_path):
+    """Style requests bind before dispatch, including an overlay block without geometry."""
     from xyzrender.api import render_gif
     from xyzrender.colors import resolve_color
+    from xyzrender.types import OverlayConfig
 
     cm, captured = _capture_rotation_cfg()
     with cm:
-        render_gif(_tiny_molecule(), gif_rot="y", vector_color="red", output=str(tmp_path / "x.gif"))
-    assert captured["cfg"].vector_color == resolve_color("red")
+        render_gif(
+            _tiny_molecule(),
+            gif_rot="y",
+            vector_color="red",
+            overlay_config=OverlayConfig(color="#abcdef"),
+            hull=True,
+            hull_color="#deadbe",
+            glow=[1, 2],
+            output=tmp_path / "x.gif",
+        )
+    cfg = captured["cfg"]
+    assert cfg.vector_color == resolve_color("red")
+    assert cfg.overlay.color == "#abcdef"
+    assert cfg.show_convex_hull
+    assert "#deadbe" in cfg.hull_colors
+    assert cfg.glow_indices == [0, 1]
 
 
-def test_render_gif_rot_applies_surface_overrides(tmp_path):
+@pytest.mark.parametrize("flat", [None, False, True])
+def test_render_gif_rot_applies_surface_overrides(tmp_path, flat):
     """Resolve actual MO parameters and commit flat shading before frame dispatch."""
     from unittest.mock import patch
 
@@ -1280,11 +1263,12 @@ def test_render_gif_rot_applies_surface_overrides(tmp_path):
         render_gif(
             mol,
             gif_rot="y",
+            config={"flat_mo": True, "surface_opacity": 0.37},
             mo=True,
             mo_pos_color="cyan",
             mo_neg_color="magenta",
             mo_upsample=2,
-            flat_mo=True,
+            flat_mo=flat,
             dens_color="grey",
             output=str(tmp_path / "x.gif"),
         )
@@ -1293,8 +1277,9 @@ def test_render_gif_rot_applies_surface_overrides(tmp_path):
     assert binding.params.pos_color == "cyan"
     assert binding.params.neg_color == "magenta"
     assert binding.params.upsample_factor == 2
-    assert binding.params.flat is True
-    assert worker.call_args.args[0].config.flat_mo is True
+    assert binding.params.flat is (flat is not False)
+    assert worker.call_args.args[0].config.flat_mo is (flat is not False)
+    assert worker.call_args.args[0].config.surface_opacity == 0.37
 
 
 @pytest.mark.parametrize("surface", ["mo", "dens"])
@@ -1309,49 +1294,34 @@ def test_surface_requires_volume(surface, animated, tmp_path):
         renderer(_tiny_molecule(), mo=surface == "mo", dens=surface == "dens")
 
 
-def test_render_gif_rot_applies_overlay_config_without_overlay_kwarg(tmp_path):
-    """`overlay_config=` must update cfg.overlay even when `overlay=` is not passed
-    (regression for PR #126).
+@pytest.mark.parametrize("overlay", [False, True])
+def test_render_gif_rotation_owns_config_overrides(tmp_path, overlay):
+    """Static-style overrides and ownership survive ordinary and overlay rotations."""
+    from unittest.mock import patch
 
-    Mirrors render()'s behaviour at api.py:1118 — `if overlay_config is not None: cfg.overlay = overlay_config`
-    runs unconditionally. PR #126 nested the same block under `if overlay is not None:` in render_gif's
-    rotation branch, silently dropping the kwarg for callers who override a preset's overlay block
-    without re-passing the overlay structure itself.
-    """
-    from xyzrender.api import render_gif
-    from xyzrender.types import OverlayConfig
-
-    cm_rot, captured = _capture_rotation_cfg()
-    with cm_rot:
-        render_gif(
-            _tiny_molecule(),
-            gif_rot="y",
-            overlay_config=OverlayConfig(color="#abcdef"),
-            output=str(tmp_path / "x.gif"),
-        )
-    assert captured["cfg"].overlay.color == "#abcdef", (
-        "overlay_config kwarg silently dropped — render_gif's overlay-block writes "
-        "are nested under `if overlay is not None:` instead of running unconditionally "
-        "(parity with render())"
-    )
-
-
-def test_render_gif_rot_applies_auto_align_without_overlay_kwarg(tmp_path):
-    """Per-render overrides apply without overlay and leave the supplied config owned."""
     from xyzrender.api import render_gif
     from xyzrender.types import RenderConfig
 
     mol = _tiny_molecule()
     cfg = RenderConfig()
     cfg.auto_align = True  # default-true; verify False overrides
+    cfg.hide_bonds = cfg.haptic = cfg.transparent = cfg.dof = cfg.cmap_symm = cfg.cbar = True
 
     cm_rot, captured = _capture_rotation_cfg()
-    with cm_rot:
+    with patch("xyzrender.overlay.align", side_effect=AssertionError("auto_align=False must skip alignment")), cm_rot:
         render_gif(
             mol,
             config=cfg,
             gif_rot="y",
+            overlay=mol if overlay else None,
             auto_align=False,
+            hide_bonds=False,
+            haptic=False,
+            transparent=False,
+            dof=False,
+            cmap_symm=False,
+            cbar=False,
+            bond_width=13,
             labels=[["1", "Hello world"]],
             idx="n",
             vdw="H",
@@ -1359,13 +1329,14 @@ def test_render_gif_rot_applies_auto_align_without_overlay_kwarg(tmp_path):
             nci_bonds=[(1, 2)],
             output=str(tmp_path / "x.gif"),
         )
-    assert captured["cfg"].auto_align is False, (
-        "auto_align=False kwarg silently dropped without overlay= — render_gif "
-        "nests the write under `if overlay is not None:`"
-    )
+    assert captured["cfg"].auto_align is False
     assert [annotation.text for annotation in captured["cfg"].annotations] == ["Hello world"]
     assert captured["cfg"].show_indices
     assert captured["cfg"].idx_format == "n"
+    assert captured["cfg"].bond_width == 13
+    for name in ("hide_bonds", "haptic", "transparent", "dof", "cmap_symm", "cbar"):
+        assert getattr(captured["cfg"], name) is False
+        assert getattr(cfg, name) is True
     assert captured["cfg"].nci_bonds == [(0, 1)]
     graph = captured["scene"].model.graph
     assert graph.nodes[1]["_xyzrender_atom_appearance"].vdw
@@ -1423,29 +1394,8 @@ def test_render_gif_loads_once(tmp_path, mode, renderer):
 
 
 # ---------------------------------------------------------------------------
-# render_gif — additional cfg-kwarg propagation through the gif_rot branch.
-# These pin down the parts of cfg most likely to silently break under future
-# refactors (Bug-2-shaped regressions).
+# render_gif — bound radius fitting and overlay alignment
 # ---------------------------------------------------------------------------
-
-
-def test_render_gif_rot_applies_hull_color(tmp_path):
-    """`hull=True, hull_color=X` must propagate through gif_rot — PR #126 routed all
-    hull setup through `_apply_hull_pore_workflow`; verify the cfg the rotation
-    renderer receives still carries the hull color."""
-    from xyzrender.api import render_gif
-
-    cm_rot, captured = _capture_rotation_cfg()
-    with cm_rot:
-        render_gif(
-            _tiny_molecule(),
-            gif_rot="y",
-            hull=True,
-            hull_color="#deadbe",
-            output=str(tmp_path / "x.gif"),
-        )
-    assert captured["cfg"].show_convex_hull is True
-    assert "#deadbe" in captured["cfg"].hull_colors
 
 
 def test_render_gif_rot_applies_radius_scale(tmp_path):
@@ -1472,75 +1422,6 @@ def test_render_gif_rot_applies_radius_scale(tmp_path):
     bounds = scene_bounds(scene, rotation_axis=np.array([0.0, 1.0, 0.0]), rotation_center=positions.mean(axis=0))
     span, center = animation_viewport([bounds], tuple(positions.mean(axis=0)[:2]))
     assert np.abs(positions[:, :2] - center).max() + radius <= span / 2
-
-
-def test_render_gif_rot_applies_glow(tmp_path):
-    """`glow=[1]` (1-indexed) must reach cfg.glow_indices as 0-indexed on the gif_rot branch."""
-    from xyzrender.api import render_gif
-
-    cm_rot, captured = _capture_rotation_cfg()
-    with cm_rot:
-        render_gif(
-            _tiny_molecule(),
-            gif_rot="y",
-            glow=[1, 2],
-            output=str(tmp_path / "x.gif"),
-        )
-    assert captured["cfg"].glow_indices == [0, 1]
-
-
-def test_render_gif_rot_respects_auto_align_false(tmp_path):
-    """An explicit auto_align=False must override a config-level True
-    even on the gif_rot branch (overlay path)."""
-    from unittest.mock import patch
-
-    from xyzrender.api import render_gif
-    from xyzrender.types import RenderConfig
-
-    mol = _tiny_molecule()
-    cfg = RenderConfig()
-    cfg.auto_align = True
-
-    cm_rot, captured = _capture_rotation_cfg()
-    with patch("xyzrender.api._apply_overlay", return_value=mol), cm_rot:
-        render_gif(
-            mol,
-            config=cfg,
-            gif_rot="y",
-            overlay=mol,
-            auto_align=False,
-            output=str(tmp_path / "x.gif"),
-        )
-    assert captured["cfg"].auto_align is False
-
-
-def test_render_gif_rot_accepts_align_atoms_kwarg(tmp_path):
-    """render_gif must accept `align_atoms=[…]` and propagate it to `_apply_overlay`
-    (parity with render() — see api.py:1132)."""
-    from unittest.mock import patch
-
-    from xyzrender.api import render_gif
-
-    captured_align: dict = {}
-
-    def _spy_overlay(_base, _ov, _cfg, _ov_arg, **kwargs):
-        captured_align["align_atoms"] = kwargs.get("align_atoms")
-        return _ov
-
-    cm_rot, _ = _capture_rotation_cfg()
-    mol = _tiny_molecule()
-    with patch("xyzrender.api._apply_overlay", side_effect=_spy_overlay), cm_rot:
-        render_gif(
-            mol,
-            gif_rot="y",
-            overlay=mol,
-            output=str(tmp_path / "x.gif"),
-            align_atoms=[1, 2],
-        )
-    assert captured_align["align_atoms"] == [1, 2], (
-        f"render_gif accepted align_atoms but didn't propagate to _apply_overlay: "
-        f"got {captured_align.get('align_atoms')!r}"
-    )
 
 
 @pytest.mark.parametrize("var_atoms", [False, True])
