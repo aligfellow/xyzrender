@@ -15,7 +15,7 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
 
     graph = nx.Graph()
     graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    cfg = build_config("default", gradient="bands", gradient_bands=bands, fog=False, vdw_indices=[])
+    cfg = build_config("default", gradient="bands", gradient_bands=bands, fog=False, show_vdw=True)
     cfg.color_overrides = {"C": "#3267ab"}
     gradients = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient")
     assert len(gradients) == 2
@@ -208,7 +208,7 @@ def test_primary_and_vdw_overlay_footprints_both_fit(overrides, atom_scale):
 
     graph = nx.Graph()
     graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    cfg = RenderConfig(auto_orient=False, fog=False, gradient=False, vdw_indices=[], **overrides)
+    cfg = RenderConfig(auto_orient=False, fog=False, gradient=False, show_vdw=True, **overrides)
     cfg.style_regions = [StyleRegion([0], replace(cfg, atom_scale=atom_scale, atom_stroke_width=0))]
     root = ET.fromstring(render_svg(graph, cfg))
     _, _, width, height = map(float, root.attrib["viewBox"].split())

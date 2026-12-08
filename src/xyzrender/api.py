@@ -3099,10 +3099,12 @@ def _prepare_source_style(
     if isinstance(hy, list) and not no_hy:
         cfg.show_h_indices = sorted(set(_resolve_source_indices(hy, graph, what="hy", mapping=mapping)))
     if isinstance(vdw, bool):
-        cfg.vdw_indices = [] if vdw else None
+        cfg.show_vdw = vdw
+        cfg.vdw_indices = None
     elif vdw is not None:
-        selected = _resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)
-        cfg.vdw_indices = sorted(set(selected)) if selected else ([] if vdw == [] else None)
+        selected = sorted(set(_resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)))
+        cfg.show_vdw = bool(selected)
+        cfg.vdw_indices = selected if selected else None
     if cmap is not None:
         cfg.atom_cmap = _resolve_cmap(cmap, graph, mapping=mapping)
     if bond_cmap is not None:
@@ -3123,7 +3125,7 @@ def _prepare_source_style(
         cfg.glow_indices = sorted(set(_resolve_source_indices(glow, graph, what="glow", mapping=mapping)))
     if len(surface_modes) > 1:
         raise ValueError(f"Surface flags are mutually exclusive: {', '.join(surface_modes)}")
-    has_vdw = cfg.vdw_indices is not None
+    has_vdw = cfg.show_vdw and (cfg.vdw_indices is None or bool(cfg.vdw_indices))
     if cfg.skeletal_style and surface_modes:
         raise ValueError("skeletal_style is mutually exclusive with surface rendering (mo/dens/esp/nci)")
     if cfg.skeletal_style and has_vdw:

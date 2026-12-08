@@ -230,11 +230,17 @@ def test_build_config_ts_and_nci_bonds():
 
 
 def test_build_config_vdw_indices():
-    cfg_all = build_config("default", vdw_indices=[])
-    assert cfg_all.vdw_indices == []
+    cfg_all = build_config("default", show_vdw=True)
+    assert cfg_all.show_vdw is True
+    assert cfg_all.vdw_indices is None
     cfg_sel = build_config("default", vdw_indices=[0, 2])
+    assert cfg_sel.show_vdw is True
     assert cfg_sel.vdw_indices == [0, 2]
+    cfg_empty = build_config("default", show_vdw=True, vdw_indices=[])
+    assert cfg_empty.show_vdw is True
+    assert cfg_empty.vdw_indices == []
     cfg_off = build_config("default")
+    assert cfg_off.show_vdw is False
     assert cfg_off.vdw_indices is None
 
 

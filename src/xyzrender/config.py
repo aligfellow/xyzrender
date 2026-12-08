@@ -287,6 +287,10 @@ def _render_config_fields(config_data: dict) -> dict:
     if "glow_strength" in merged and merged["glow_strength"] < 0:
         raise ValueError("glow_strength must be >= 0")
 
+    # Non-empty vdw_indices in a raw config enables VdW unless show_vdw is set explicitly.
+    if "vdw_indices" in merged and "show_vdw" not in merged and merged["vdw_indices"] is not None:
+        merged["show_vdw"] = bool(merged["vdw_indices"])
+
     return merged
 
 
@@ -377,6 +381,7 @@ def build_config(
     opacity=None,
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
+    show_vdw: bool | None = None,
     vdw_indices: list[int] | None = None,
     show_indices: bool | None = None,
     idx_format: str | None = None,
@@ -417,8 +422,11 @@ def build_config(
         they specify ``auto_orient``.
     ts_bonds, nci_bonds:
         Manual TS / NCI bond overlays as 0-indexed atom pairs.
+    show_vdw:
+        Enable the translucent VdW sphere overlay.
     vdw_indices:
-        VdW sphere atom list (0-indexed). ``[]`` = all atoms, ``None`` = off.
+        0-indexed atom subset for the VdW sphere overlay. ``None`` selects all
+        atoms when ``show_vdw=True``; an empty list selects no atoms.
     show_indices:
         Enable atom index labels.
     atom_cmap:
@@ -491,6 +499,7 @@ def build_config(
         "nci_bonds": nci_bonds,
         "unbond": unbond,
         "bond": bond,
+        "show_vdw": show_vdw,
         "vdw_indices": vdw_indices,
         "show_indices": show_indices,
         "idx_format": idx_format,
@@ -741,7 +750,12 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
                 radius_multipliers[source_node] *= factor
     show_h = set(cfg.show_h_indices)
     show_h.update(node for pair in (*cfg.nci_bonds, *cfg.ts_bonds) for node in pair)
-    vdw = set(source_graph) if cfg.vdw_indices == [] else set(cfg.vdw_indices or ())
+    if not cfg.show_vdw:
+        vdw: set[int] = set()
+    elif cfg.vdw_indices is None:
+        vdw = set(source_graph)
+    else:
+        vdw = set(cfg.vdw_indices)
     vdw_stroke_width = cfg.vdw_outline_width if cfg.vdw_outline_width is not None else cfg.atom_stroke_width
     glow = set(cfg.glow_indices)
     flat = Color.from_str(cfg.mol_color) if cfg.mol_color is not None else None

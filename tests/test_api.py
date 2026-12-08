@@ -557,8 +557,12 @@ def test_render_ts_and_nci_bonds(caffeine):
 def test_render_vdw_all(ethanol):
     svg = str(render(ethanol, vdw=True, orient=False))
     assert re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', svg)
-    disabled = str(render(ethanol, config={"vdw_indices": []}, vdw=False, orient=False))
+    disabled = str(render(ethanol, config={"show_vdw": True}, vdw=False, orient=False))
     assert not re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', disabled)
+    empty_list = str(render(ethanol, vdw=[], orient=False))
+    assert not re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', empty_list)
+    empty_sel = str(render(ethanol, vdw="Fe", orient=False))
+    assert not re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', empty_sel)
 
 
 def test_render_vdw_specific(ethanol):

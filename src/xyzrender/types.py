@@ -739,7 +739,8 @@ class RenderConfig:
     bond_orders: bool = True
     ts_bonds: list[tuple[int, int]] = field(default_factory=list)  # 0-indexed pairs
     nci_bonds: list[tuple[int, int]] = field(default_factory=list)  # 0-indexed pairs
-    vdw_indices: list[int] | None = None
+    show_vdw: bool = False  # draw VdW sphere overlay (vdw_indices=None -> all atoms)
+    vdw_indices: list[int] | None = None  # 0-indexed subset when show_vdw=True; None = all atoms
     vdw_opacity: float = 0.5
     vdw_scale: float = 1.0
     vdw_gradient_strength: float = 1.6  # strength for VdW sphere gradient darken
