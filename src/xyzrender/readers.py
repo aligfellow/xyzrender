@@ -103,20 +103,16 @@ def _read_qm_input(
     atoms = None
     lattice = None
     file_charge, file_mult = charge, multiplicity
-    # --- Try detected periodic parser (fall through to generic sniffer on failure) ---
-    if detected is not None:
-        try:
-            if detected == "qe":
-                atoms, lattice, file_charge = parse_qe_input(p)
-            elif detected == "siesta":
-                atoms, lattice = parse_siesta_fdf(p)
-            elif detected == "abinit":
-                atoms, lattice = parse_abinit_input(p)
-        except (ValueError, IndexError, KeyError):
-            logger.debug("%s parser failed on %s, falling back to generic sniffer", detected, p)
+    # --- Parse explicitly detected periodic formats without silently falling back ---
+    if detected == "qe":
+        atoms, lattice, file_charge = parse_qe_input(p)
+    elif detected == "siesta":
+        atoms, lattice = parse_siesta_fdf(p)
+    elif detected == "abinit":
+        atoms, lattice = parse_abinit_input(p)
 
     if atoms is None:
-        # Gaussian, ORCA, NWChem, Q-Chem, Psi4, and periodic-parser fallback.
+        # Gaussian, ORCA, NWChem, Q-Chem, Psi4, and CP2K coordinate blocks.
         atoms, file_charge, file_mult = parse_qm_input(p, bohr=bohr)
         # CP2K coordinates come from the generic parser; keep its quick policy.
         if detected == "cp2k":
@@ -185,13 +181,14 @@ def read_source(
     if isinstance(path, TextIOBase):
         return _read_text_source(path, charge, multiplicity, kekule, rebuild, quick), None
     p = str(path)
+    p_lower = p.lower()
     logger.info("Loading %s", p)
     cell_data = None
     resolved_charge: int | None = charge
 
     if Path(p).suffix.lower() in {".cube", ".cub"}:
         return _read_cube_source(p, charge, multiplicity, kekule, rebuild, quick)
-    elif p.endswith(".xyz"):
+    elif p_lower.endswith(".xyz"):
         # Ordinary XYZ loading deliberately selects the first source only.
         with open(p) as f:
             return next(
@@ -199,26 +196,26 @@ def read_source(
                     f, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
                 )
             ), None
-    elif p.endswith((".mol", ".sdf", ".mol2", ".pdb", ".cjson")):
+    elif p_lower.endswith((".mol", ".sdf", ".mol2", ".pdb", ".cjson")):
         data = fmt.parse(p, frame=frame)
         resolved_charge = charge if charge != 0 else data.charge
         if data.pbc_cell is not None:
-            quick = quick or p.endswith((".pdb", ".cjson"))
+            quick = quick or p_lower.endswith((".pdb", ".cjson"))
             origin = np.zeros(3)
-            if p.endswith(".pdb"):
+            if p_lower.endswith(".pdb"):
                 # PDB Cartesian coordinates need not be near the cell origin.
                 centroid = np.array([pos for _, pos in data.atoms], dtype=float).mean(axis=0)
                 origin = centroid - 0.5 * data.pbc_cell.sum(axis=0)
             cell_data = CellData(data.pbc_cell, origin)
-    elif p.endswith(".smi"):
+    elif p_lower.endswith(".smi"):
         smi_lines = Path(p).read_text(encoding="utf-8").splitlines()
         smi = smi_lines[0].strip() if smi_lines else ""
         if not smi:
             raise ValueError(f"Empty SMILES file: {p}")
         data = fmt.parse_smiles(smi, kekule=kekule)
         resolved_charge = charge if charge != 0 else data.charge
-    elif p.endswith((".cif", ".res", ".ins")):
-        data = fmt.parse_cif(p) if p.endswith(".cif") else fmt.parse_shelxl(p)
+    elif p_lower.endswith((".cif", ".res", ".ins")):
+        data = fmt.parse_cif(p) if p_lower.endswith(".cif") else fmt.parse_shelxl(p)
         if data.pbc_cell is None:
             raise ValueError(f"No unit cell found in {p}")
         cell_data = CellData(data.pbc_cell)
@@ -230,7 +227,7 @@ def read_source(
         data = fmt.MolData(atoms, bonds=None, pbc_cell=lattice)
         cell_data = CellData(lattice)
         quick = True
-    elif p.endswith(tuple(_INPUT_EXTS)):
+    elif p_lower.endswith(tuple(_INPUT_EXTS)):
         return _read_qm_input(
             p, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick, bohr=bohr
         ), None
@@ -243,7 +240,7 @@ def read_source(
         except (ValueError, AttributeError, ImportError):
             from xyzrender.inputs import parse_qm_input
 
-            atoms, file_charge, file_mult = parse_qm_input(p)
+            atoms, file_charge, file_mult = parse_qm_input(p, bohr=bohr)
         data = fmt.MolData(atoms, bonds=None, charge=file_charge or 0)
         resolved_charge = charge if charge != 0 else file_charge
         if multiplicity is None:
@@ -312,7 +309,7 @@ def load_molecule(
     graph = build_source(source)
     logger.info("Built graph: %d atoms, %d bonds", graph.number_of_nodes(), graph.number_of_edges())
     # extXYZ historically exposes its cell through graph metadata only.
-    return graph, None if str(path).endswith(".xyz") else source.cell_data
+    return graph, None if str(path).lower().endswith(".xyz") else source.cell_data
 
 
 def load_cube(
@@ -978,7 +975,7 @@ def _read_frame_sources(
     else:
         p = str(path_or_rdkit)
         logger.info("Loading trajectory from %s", p)
-        if p.endswith(".xyz"):
+        if p.lower().endswith(".xyz"):
             with open(p) as f:
                 sources = list(
                     _iter_xyz_sources(
@@ -1306,13 +1303,13 @@ def _parse_extxyz_charge_mult(comment: str) -> tuple[int | None, int | None]:
     charge: int | None = None
     mult: int | None = None
     for key in ("charge", "crg", "c"):
-        m = re.search(rf'\b{key}\s*=\s*"?(-?\d+)"?', comment, re.IGNORECASE)
+        m = re.search(rf'\b{key}\s*=\s*(?:"([+-]?\d+)"|([+-]?\d+)(?=[\s,;]|$))', comment, re.IGNORECASE)
         if m:
-            charge = int(m.group(1))
+            charge = int(m.group(1) or m.group(2))
             break
     for key in ("multiplicity", "mult", "m"):
-        m = re.search(rf'\b{key}\s*=\s*"?(\d+)"?', comment, re.IGNORECASE)
+        m = re.search(rf'\b{key}\s*=\s*(?:"(\d+)"|(\d+)(?=[\s,;]|$))', comment, re.IGNORECASE)
         if m:
-            mult = int(m.group(1))
+            mult = int(m.group(1) or m.group(2))
             break
     return charge, mult

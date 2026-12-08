@@ -205,11 +205,15 @@ def _parse_mol_v2000(lines: list[str], name: str) -> MolData:
                 a1, a2, btype = int(parts[0]) - 1, int(parts[1]) - 1, int(parts[2])
             except (ValueError, IndexError):
                 continue
+        if not (0 <= a1 < n_atoms and 0 <= a2 < n_atoms) or a1 == a2:
+            raise ValueError(f"MOL V2000 bond references out-of-range atom ({a1 + 1}, {a2 + 1}) for {n_atoms} atoms")
         bonds.append((a1, a2, _V2000_BOND_ORDER.get(btype, 1.0)))
 
-    # Override charges from M  CHG lines (more reliable than atom block codes)
-    for ln in lines:
-        if ln.startswith("M  CHG"):
+    # Per MDL V2000 spec, M  CHG supersedes all atom-block charge codes.
+    m_chg_lines = [ln for ln in lines if ln.startswith("M  CHG")]
+    if m_chg_lines:
+        atom_charges = {}
+        for ln in m_chg_lines:
             parts = ln.split()
             # Format: M  CHG  n  a1  c1  a2  c2 ...
             try:
@@ -217,7 +221,8 @@ def _parse_mol_v2000(lines: list[str], name: str) -> MolData:
                 for k in range(n):
                     idx = int(parts[3 + 2 * k]) - 1
                     chg = int(parts[4 + 2 * k])
-                    atom_charges[idx] = chg
+                    if 0 <= idx < n_atoms:
+                        atom_charges[idx] = chg
             except (IndexError, ValueError):
                 pass
 
@@ -230,6 +235,7 @@ def _parse_mol_v3000(lines: list[str], name: str) -> MolData:
     in_atom = False
     in_bond = False
     atoms: list[tuple[str, tuple[float, float, float]]] = []
+    atom_id_to_idx: dict[int, int] = {}
     bonds: list[tuple[int, int, float]] = []
     formal_charges: list[int] = []
 
@@ -261,6 +267,7 @@ def _parse_mol_v3000(lines: list[str], name: str) -> MolData:
             if len(parts) < 5:
                 continue
             try:
+                atom_id = int(parts[0])
                 sym = parts[1].capitalize()
                 x, y, z = float(parts[2]), float(parts[3]), float(parts[4])
             except ValueError:
@@ -273,6 +280,7 @@ def _parse_mol_v3000(lines: list[str], name: str) -> MolData:
                         chg = int(p.split("=", 1)[1])
                     except ValueError:
                         pass
+            atom_id_to_idx[atom_id] = len(atoms)
             formal_charges.append(chg)
             atoms.append((sym, (x, y, z)))
 
@@ -283,10 +291,14 @@ def _parse_mol_v3000(lines: list[str], name: str) -> MolData:
                 continue
             try:
                 btype = int(parts[1])
-                a1 = int(parts[2]) - 1
-                a2 = int(parts[3]) - 1
+                raw_a1 = int(parts[2])
+                raw_a2 = int(parts[3])
             except ValueError:
                 continue
+            a1 = atom_id_to_idx.get(raw_a1)
+            a2 = atom_id_to_idx.get(raw_a2)
+            if a1 is None or a2 is None or a1 == a2:
+                raise ValueError(f"MOL V3000 bond references invalid atom IDs ({raw_a1}, {raw_a2})")
             bonds.append((a1, a2, _V2000_BOND_ORDER.get(btype, 1.0)))
 
     return MolData(atoms=atoms, bonds=bonds, name=name, charge=sum(formal_charges), formal_charges=formal_charges)
@@ -395,6 +407,7 @@ def parse_mol2(path: str | Path) -> MolData:
     name = lines[mol_start + 1].strip() if len(lines) > mol_start + 1 else ""
 
     atoms: list[tuple[str, tuple[float, float, float]]] = []
+    atom_id_to_idx: dict[int, int] = {}
     bonds: list[tuple[int, int, float]] = []
 
     # --- ATOM section ---
@@ -408,6 +421,7 @@ def parse_mol2(path: str | Path) -> MolData:
                 parts = ln.split()
                 if len(parts) >= 5:
                     try:
+                        atom_id = int(parts[0])
                         x, y, z = float(parts[2]), float(parts[3]), float(parts[4])
                     except ValueError:
                         idx += 1
@@ -415,6 +429,7 @@ def parse_mol2(path: str | Path) -> MolData:
                     # atom_type field (index 5) may be "C.ar", "N.am", etc.
                     raw_type = parts[5] if len(parts) > 5 else parts[1]
                     sym = raw_type.split(".")[0].capitalize()
+                    atom_id_to_idx[atom_id] = len(atoms)
                     atoms.append((sym, (x, y, z)))
             idx += 1
 
@@ -429,11 +444,15 @@ def parse_mol2(path: str | Path) -> MolData:
                 parts = ln.split()
                 if len(parts) >= 4:
                     try:
-                        a1 = int(parts[1]) - 1
-                        a2 = int(parts[2]) - 1
+                        raw_a1 = int(parts[1])
+                        raw_a2 = int(parts[2])
                     except ValueError:
                         idx += 1
                         continue
+                    a1 = atom_id_to_idx.get(raw_a1)
+                    a2 = atom_id_to_idx.get(raw_a2)
+                    if a1 is None or a2 is None or a1 == a2:
+                        raise ValueError(f"MOL2 bond references invalid atom IDs ({raw_a1}, {raw_a2})")
                     btype = parts[3].lower()
                     bonds.append((a1, a2, _MOL2_BOND_ORDER.get(btype, 1.0)))
             idx += 1
@@ -464,9 +483,15 @@ def _abc_angles_to_cell(a: float, b: float, c: float, alpha: float, beta: float,
     numpy.ndarray
         Shape ``(3, 3)`` float array; rows are **a**, **b**, **c** vectors.
     """
+    if a <= 0 or b <= 0 or c <= 0:
+        raise ValueError(f"Lattice lengths must be positive, got ({a}, {b}, {c})")
+    if not (0 < alpha < 180 and 0 < beta < 180 and 0 < gamma < 180):
+        raise ValueError(f"Lattice angles must lie in (0, 180) degrees, got ({alpha}, {beta}, {gamma})")
     ar, br, gr = np.radians(alpha), np.radians(beta), np.radians(gamma)
     ca, cb, cg = np.cos(ar), np.cos(br), np.cos(gr)
     sg = np.sin(gr)
+    if abs(sg) < 1e-12:
+        raise ValueError(f"Degenerate lattice angle gamma={gamma}")
 
     ax = a
     bx = b * cg
@@ -477,6 +502,29 @@ def _abc_angles_to_cell(a: float, b: float, c: float, alpha: float, beta: float,
     cz = float(np.sqrt(max(cz_sq, 0.0)))
 
     return np.array([[ax, 0.0, 0.0], [bx, by, 0.0], [cx, cy, cz]], dtype=float)
+
+
+def _pdb_element_from_name(raw_name: str, *, is_hetatm: bool) -> str:
+    """Infer element symbol from PDB columns 13-16 when columns 77-78 are absent."""
+    from xyzgraph import DATA
+
+    padded = raw_name.ljust(4)
+    # Right-justified 1-letter element (e.g. " CA ", " CD1", " NE2", " OE1", " HG ")
+    if padded[0] == " " and padded[1].isalpha():
+        return padded[1].upper()
+    # 4-character hydrogen starting with a digit (e.g. "1HB ", "2HG1")
+    if padded[0].isdigit() and padded[1].isalpha():
+        return padded[1].upper()
+    letters = re.sub(r"[^A-Za-z]", "", padded[:2]).capitalize()
+    # On polymer ATOM records, 4-char names like "HG21" are hydrogens, not mercury.
+    if not is_hetatm and padded[0].upper() == "H" and len(raw_name.strip()) == 4:
+        return "H"
+    if len(letters) == 2 and letters in DATA.s2n:
+        return letters
+    if letters:
+        return letters[0].upper()
+    fallback = re.sub(r"[^A-Za-z]", "", raw_name)
+    return fallback[0].upper() if fallback else ""
 
 
 def parse_pdb(path: str | Path) -> MolData:
@@ -510,11 +558,38 @@ def parse_pdb(path: str | Path) -> MolData:
 
     # CONECT entries: serial → set of connected serials
     conect: dict[int, set[int]] = {}
+    model_done = False
+
+    # Pre-select one altLoc per atom site within the first model:
+    # prefer blank / 'A' / '1', otherwise keep the first seen altLoc (e.g. B-only residues).
+    site_altloc: dict[tuple[str, str, str, str], str] = {}
+    seen_atom = False
+    for ln in lines:
+        rec = ln[:6].strip().upper()
+        if rec == "ENDMDL" and seen_atom:
+            break
+        if rec in ("ATOM", "HETATM"):
+            seen_atom = True
+            altloc = ln[16] if len(ln) > 16 else " "
+            site = (ln[21:22], ln[22:26], ln[26:27], ln[12:16])
+            cur = site_altloc.get(site)
+            if cur is None or (cur not in (" ", "A", "1") and altloc in (" ", "A", "1")):
+                site_altloc[site] = altloc
 
     for ln in lines:
         rec = ln[:6].strip().upper()
 
+        if rec == "ENDMDL" and atoms:
+            model_done = True
+            continue
+
         if rec in ("ATOM", "HETATM"):
+            if model_done:
+                continue
+            altloc = ln[16] if len(ln) > 16 else " "
+            site = (ln[21:22], ln[22:26], ln[26:27], ln[12:16])
+            if altloc != site_altloc.get(site):
+                continue
             # PDB fixed-column format
             try:
                 serial = int(ln[6:11])
@@ -523,13 +598,12 @@ def parse_pdb(path: str | Path) -> MolData:
                 z = float(ln[46:54])
             except (ValueError, IndexError):
                 continue
-            # Element: cols 77-78 (preferred) else infer from atom name
+            # Element: cols 77-78 (preferred) else infer from PDB fixed-column atom name
             elem = ln[76:78].strip() if len(ln) > 76 else ""
-            if not elem:
-                # Atom name in cols 12-16; strip digits and spaces
-                aname = ln[12:16].strip() if len(ln) > 15 else ""
-                elem = re.sub(r"[^A-Za-z]", "", aname)[:2]
-            sym = elem.capitalize()
+            if elem:
+                sym = elem.capitalize()
+            else:
+                sym = _pdb_element_from_name(ln[12:16] if len(ln) > 12 else "", is_hetatm=(rec == "HETATM"))
             idx = len(atoms)
             serial_to_idx[serial] = idx
             atoms.append((sym, (x, y, z)))
@@ -867,15 +941,16 @@ def parse_cjson_dict(root: dict, frame: int = 0) -> MolData:
 def parse(path: str | Path, frame: int = 0) -> MolData:
     """Parse a molecular file, dispatching on extension (.mol, .sdf, .mol2, .pdb, .cjson)."""
     p = str(path)
-    if p.endswith(".mol"):
+    p_lower = p.lower()
+    if p_lower.endswith(".mol"):
         return parse_mol(path)
-    if p.endswith(".sdf"):
+    if p_lower.endswith(".sdf"):
         return parse_sdf(path, frame=frame)
-    if p.endswith(".mol2"):
+    if p_lower.endswith(".mol2"):
         return parse_mol2(path)
-    if p.endswith(".pdb"):
+    if p_lower.endswith(".pdb"):
         return parse_pdb(path)
-    if p.endswith(".cjson"):
+    if p_lower.endswith(".cjson"):
         return parse_cjson(path, frame=frame)
     msg = f"Unsupported format for parsers.parse: {p!r}"
     raise ValueError(msg)

@@ -1099,3 +1099,240 @@ class TestPeriodicInputsConsistent:
         _, crystal = load_molecule(path)
         assert crystal is not None
         np.testing.assert_allclose(np.diag(crystal.lattice), [16.89, 16.47, 15.44], atol=0.1)
+
+
+class TestAdmissionHardening:
+    """Format-admission hardening for extensions, QM coords, periodic inputs, MOL/MOL2, and PDB."""
+
+    def test_case_insensitive_extensions_and_bohr_forwarding(self, tmp_path):
+        import shutil
+
+        from xyzrender.readers import load_molecule
+
+        upper_pdb = tmp_path / "WATER.PDB"
+        shutil.copy(_WATER_PDB, upper_pdb)
+        g, _ = load_molecule(upper_pdb)
+        assert g.number_of_nodes() == 3
+
+        upper_xyz = tmp_path / "H2.XYZ"
+        upper_xyz.write_text("2\nh2\nH 0 0 0\nH 0 0 0.74\n")
+        g_xyz, _ = load_molecule(upper_xyz)
+        assert g_xyz.number_of_nodes() == 2
+
+        # Unknown-extension QM input must forward bohr=True
+        unknown = tmp_path / "h2.customqm"
+        unknown.write_text("H 0.0 0.0 0.0\nH 0.0 0.0 2.0\n")
+        g_bohr, _ = load_molecule(unknown, bohr=True)
+        np.testing.assert_allclose(g_bohr.nodes[1]["position"][2], 2.0 * 0.529177210903, atol=1e-5)
+
+    def test_extxyz_charge_mult_ignores_floats(self):
+        from xyzrender.readers import _parse_extxyz_charge_mult
+
+        assert _parse_extxyz_charge_mult("a=5.0 b=5.0 c=10.5 m=1.5") == (None, None)
+        assert _parse_extxyz_charge_mult('Lattice="10 0 0 0 10 0 0 0 10" c=-1 m=2') == (-1, 2)
+        assert _parse_extxyz_charge_mult('charge="+2" mult="3"') == (2, 3)
+
+    def test_qm_coord_formats_and_charge_mult(self, tmp_path):
+        from xyzrender.inputs import parse_qm_input
+
+        # Standard 5-column line with C at x=6.0 + partial charge must NOT shift coords
+        p_chg = tmp_path / "charges.inp"
+        p_chg.write_text("! HF\n*xyz -2 3\nC 6.0 1.0 2.0 -0.25\nO 0.0 0.0 0.117 -0.834\n*\n")
+        atoms, charge, mult = parse_qm_input(str(p_chg))
+        assert (charge, mult) == (-2, 3)
+        np.testing.assert_allclose(atoms[0][1], (6.0, 1.0, 2.0))
+        np.testing.assert_allclose(atoms[1][1], (0.0, 0.0, 0.117))
+
+        # GAMESS $DATA parses SYMBOL ZNUC X Y Z
+        p_gamess = tmp_path / "gamess.inp"
+        p_gamess.write_text(" $DATA\ntitle\nC1\nC 6.0 1.0 2.0 3.0\nH 1.0 0.0 0.0 0.0\n $END\n")
+        g_atoms, _, g_mult = parse_qm_input(str(p_gamess))
+        np.testing.assert_allclose(g_atoms[0][1], (1.0, 2.0, 3.0))
+        assert g_mult is None
+
+        # MOPAC .mop Cartesian with optimization flags; Z-matrix lines are not misread as Cartesian
+        p_mop = tmp_path / "mol.mop"
+        p_mop.write_text("PM7\ntitle\ncomment\nC 1.0 1 2.0 1 3.0 1\nH 0.0 0 0.0 0 0.0 0\n")
+        m_atoms, _, _ = parse_qm_input(str(p_mop))
+        np.testing.assert_allclose(m_atoms[0][1], (1.0, 2.0, 3.0))
+
+        p_zmat = tmp_path / "zmat.mop"
+        p_zmat.write_text(
+            "PM7\ntitle\ncomment\n"
+            "O 0.0 0 0.0 0 0.0 0\n"
+            "H 0.96 1 1\n"
+            "H 0.96 1 104.5 1 1 2\n"
+            "C 1.5 1 109.5 1 180.0 1 1 2 3\n"
+        )
+        with pytest.raises(ValueError, match="MOPAC Z-matrix"):
+            parse_qm_input(str(p_zmat))
+
+        # Bare-atom MOPAC Z-matrix start lines are also rejected wholesale
+        p_zmat2 = tmp_path / "zmat_short.mop"
+        p_zmat2.write_text("PM7\ntitle\ncomment\nO\nH 0.96 1\nH 0.96 1 104.5 1\n")
+        with pytest.raises(ValueError, match="MOPAC Z-matrix"):
+            parse_qm_input(str(p_zmat2))
+
+        # Gaussian title containing "DFT triplet" / "mult 3" must NOT override explicit "0 1"
+        p_gau = tmp_path / "gaussian.gjf"
+        p_gau.write_text("# B3LYP/6-31G*\n\nDFT triplet mult 3 test\n\n0 1\nC 0.0 0.0 0.0\nH 1.0 0.0 0.0\n")
+        _, gau_chg, gau_mult = parse_qm_input(str(p_gau))
+        assert (gau_chg, gau_mult) == (0, 1)
+
+        # NWChem mult without charge preserves mult
+        p_nw = tmp_path / "triplet.nw"
+        p_nw.write_text("geometry\nO 0 0 0\nO 0 0 1.2\nend\ndft\n  mult 3\nend\n")
+        _, nw_chg, nw_mult = parse_qm_input(str(p_nw))
+        assert (nw_chg, nw_mult) == (0, 3)
+
+    def test_periodic_input_edge_cases(self, tmp_path):
+        from xyzrender.inputs import parse_abinit_input, parse_poscar, parse_qe_input, parse_siesta_fdf
+
+        # POSCAR negative volume scale (-1000 Å³ on unit cube -> 10x10x10 Å)
+        poscar = tmp_path / "POSCAR"
+        poscar.write_text("cube\n-1000.0\n1 0 0\n0 1 0\n0 0 1\nC\n1\nDirect\n0.5 0.5 0.5\n")
+        atoms, lat = parse_poscar(str(poscar))
+        np.testing.assert_allclose(np.diag(lat), [10.0, 10.0, 10.0], atol=1e-6)
+        np.testing.assert_allclose(atoms[0][1], (5.0, 5.0, 5.0), atol=1e-6)
+
+        # Truncated POSCAR raises ValueError (not IndexError)
+        bad_poscar = tmp_path / "BAD_POSCAR"
+        bad_poscar.write_text("short\n1.0\n1 0 0\n")
+        with pytest.raises(ValueError, match="Truncated POSCAR"):
+            parse_poscar(str(bad_poscar))
+
+        # QE unsupported unit / missing CELL_PARAMETERS raises ValueError (also via load())
+        import xyzrender as xr
+
+        qe_alat = tmp_path / "alat.in"
+        qe_alat.write_text("&SYSTEM\n ibrav=0\n/\nATOMIC_POSITIONS alat\nC 0 0 0\n")
+        with pytest.raises(ValueError, match="Unsupported QE"):
+            parse_qe_input(str(qe_alat))
+        with pytest.raises(ValueError, match="Unsupported QE"):
+            xr.load(qe_alat)
+        qe_cell_alat = tmp_path / "cell_alat.in"
+        qe_cell_alat.write_text(
+            "&SYSTEM\n ibrav=0\n/\nCELL_PARAMETERS alat\n1 0 0\n0 1 0\n0 0 1\nATOMIC_POSITIONS angstrom\nC 0 0 0\n"
+        )
+        with pytest.raises(ValueError, match="CELL_PARAMETERS unit 'alat'"):
+            parse_qe_input(str(qe_cell_alat))
+        qe_nocell = tmp_path / "nocell.in"
+        qe_nocell.write_text("&SYSTEM\n ibrav=0\n/\nATOMIC_POSITIONS crystal\nC 0.5 0.5 0.5\n")
+        with pytest.raises(ValueError, match="CELL_PARAMETERS"):
+            parse_qe_input(str(qe_nocell))
+        with pytest.raises(ValueError, match="CELL_PARAMETERS"):
+            xr.load(qe_nocell)
+
+        # SIESTA ScaledCartesian multiplies by LatticeConstant (not full lattice matrix)
+        fdf = tmp_path / "cell.fdf"
+        fdf.write_text(
+            "LatticeConstant 2.0 Ang\n"
+            "%block LatticeVectors\n"
+            "  5.0 0.0 0.0\n"
+            "  0.0 5.0 0.0\n"
+            "  0.0 0.0 5.0\n"
+            "%endblock LatticeVectors\n"
+            "%block ChemicalSpeciesLabel\n"
+            "  1 6 C\n"
+            "%endblock ChemicalSpeciesLabel\n"
+            "AtomicCoordinatesFormat ScaledCartesian\n"
+            "%block AtomicCoordinatesAndAtomicSpecies\n"
+            "  1.5 0.0 0.0 1\n"
+            "%endblock AtomicCoordinatesAndAtomicSpecies\n"
+        )
+        s_atoms, _ = parse_siesta_fdf(str(fdf))
+        np.testing.assert_allclose(s_atoms[0][1], (3.0, 0.0, 0.0), atol=1e-6)
+
+        # ABINIT truncated keyword stops at next keyword; typat=0 raises ValueError
+        abi = tmp_path / "bad.abi"
+        abi.write_text("natom 2\nntypat 1\nznucl 6\ntypat 0 1\nxangst 0 0 0 1 0 0\n")
+        with pytest.raises(ValueError, match="typat index 0"):
+            parse_abinit_input(str(abi))
+
+    def test_mol_v2000_v3000_mol2_validation(self, tmp_path):
+        from xyzrender.parsers import parse_mol, parse_mol2
+
+        # V2000 M  CHG supersedes atom-block charge code
+        v2k = tmp_path / "chg.mol"
+        v2k.write_text(
+            "test\n\n\n"
+            "  2  1  0  0  0  0  0  0  0  0999 V2000\n"
+            "    0.0000    0.0000    0.0000 C   0  3  0  0  0  0  0  0  0  0  0  0\n"
+            "    1.2000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n"
+            "  1  2  1  0\n"
+            "M  CHG  1   2  -1\n"
+            "M  END\n"
+        )
+        d = parse_mol(v2k)
+        assert d.formal_charges == [0, -1]
+        assert d.charge == -1
+
+        # V2000 out-of-range bond raises ValueError
+        bad_v2k = tmp_path / "bad.mol"
+        bad_v2k.write_text(
+            "bad\n\n\n"
+            "  1  1  0  0  0  0  0  0  0  0999 V2000\n"
+            "    0.0000    0.0000    0.0000 C   0  0\n"
+            "  1  5  1  0\n"
+            "M  END\n"
+        )
+        with pytest.raises(ValueError, match="out-of-range"):
+            parse_mol(bad_v2k)
+
+        # V3000 maps non-contiguous atom IDs (10, 20) properly and rejects missing IDs
+        v3k = tmp_path / "v3k.mol"
+        v3k.write_text(
+            "v3k\n\n\n"
+            "  0  0  0     0  0            999 V3000\n"
+            "M  V30 BEGIN CTAB\n"
+            "M  V30 BEGIN ATOM\n"
+            "M  V30 10 C 0.0 0.0 0.0 0\n"
+            "M  V30 20 O 1.2 0.0 0.0 0 CHG=-1\n"
+            "M  V30 END ATOM\n"
+            "M  V30 BEGIN BOND\n"
+            "M  V30 1 2 10 20\n"
+            "M  V30 END BOND\n"
+            "M  V30 END CTAB\n"
+            "M  END\n"
+        )
+        d3 = parse_mol(v3k)
+        assert len(d3.atoms) == 2
+        assert d3.bonds == [(0, 1, 2.0)]
+        assert d3.charge == -1
+
+        # MOL2 out-of-range bond raises ValueError
+        bad_mol2 = tmp_path / "bad.mol2"
+        bad_mol2.write_text(
+            "@<TRIPOS>MOLECULE\nbad\n1 1\n@<TRIPOS>ATOM\n1 C1 0.0 0.0 0.0 C.3\n@<TRIPOS>BOND\n1 1 9 1\n"
+        )
+        with pytest.raises(ValueError, match="invalid atom IDs"):
+            parse_mol2(bad_mol2)
+
+    def test_pdb_multimodel_altloc_elements_and_degenerate_cell(self, tmp_path):
+        from xyzrender.parsers import _abc_angles_to_cell, parse_pdb
+
+        pdb = tmp_path / "protein.pdb"
+        pdb.write_text(
+            "MODEL        1\n"
+            "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00  0.00\n"
+            "ATOM      2  CD1ALEU A   1       2.000   2.000   3.000  0.50  0.00\n"
+            "ATOM      3  CD1BLEU A   1       2.500   2.000   3.000  0.50  0.00\n"
+            "ATOM      4  NE2BGLN A   1       3.000   2.000   3.000  1.00  0.00\n"
+            "ATOM      5 HG21 VAL A   1       4.000   2.000   3.000  1.00  0.00\n"
+            "HETATM    6 CA    CA A   2       5.000   2.000   3.000  1.00  0.00\n"
+            "ENDMDL\n"
+            "MODEL        2\n"
+            "ATOM      1  CA  ALA A   1       9.000   9.000   9.000  1.00  0.00\n"
+            "ENDMDL\n"
+            "CONECT    1    2\n"
+        )
+        d = parse_pdb(pdb)
+        # CD1 keeps A (drops B), while B-only NE2 is preserved instead of dropped
+        assert [sym for sym, _ in d.atoms] == ["C", "C", "N", "H", "Ca"]
+        np.testing.assert_allclose(d.atoms[0][1], (1.0, 2.0, 3.0))
+        np.testing.assert_allclose(d.atoms[1][1], (2.0, 2.0, 3.0))
+        np.testing.assert_allclose(d.atoms[2][1], (3.0, 2.0, 3.0))
+        assert d.bonds == [(0, 1, 1.0)]
+
+        with pytest.raises(ValueError, match="Lattice angles"):
+            _abc_angles_to_cell(10.0, 10.0, 10.0, 90.0, 90.0, 180.0)
