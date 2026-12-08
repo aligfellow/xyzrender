@@ -104,6 +104,14 @@ api/config
 
 ```{toctree}
 :maxdepth: 1
+:caption: Developer Guide
+:hidden:
+
+architecture
+```
+
+```{toctree}
+:maxdepth: 1
 :caption: About
 :hidden:
 

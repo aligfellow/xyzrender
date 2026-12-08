@@ -51,7 +51,11 @@ def resolve_nci_types(selection: bool | str | list[str]) -> frozenset[str] | Non
 
 def filter_ncis(ncis: list[NCIData], selection: bool | str | list[str]) -> list[NCIData]:
     """Return interactions selected by exact type or group alias."""
-    selected = resolve_nci_types(selection)
+    return _filter_nci_types(ncis, resolve_nci_types(selection))
+
+
+def _filter_nci_types(ncis: list[NCIData], selected: frozenset[str] | None) -> list[NCIData]:
+    """Filter admitted intent without reinterpreting names or aliases."""
     if selected is None:
         return ncis
     return [nci for nci in ncis if nci.type in selected]

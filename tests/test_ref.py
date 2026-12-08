@@ -153,7 +153,7 @@ def test_ref_corotates_centroid_dummy_nodes(tmp_path):
     Verified via distances from each * to its nearest real atoms — these must
     be invariant under any rigid transform.
     """
-    from xyzrender.api import _apply_ref_orientation
+    from xyzrender.api import _apply_reference
     from xyzrender.types import RenderConfig
 
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=True)
@@ -181,7 +181,7 @@ def test_ref_corotates_centroid_dummy_nodes(tmp_path):
     ref_path = tmp_path / "ref_rot.xyz"
     ref_mol.to_xyz(ref_path)
 
-    _apply_ref_orientation(mol, ref_path, RenderConfig())
+    _apply_reference(mol, RenderConfig(), ref_path)
 
     for sn in star_nodes:
         after = fingerprint(mol.graph, sn)

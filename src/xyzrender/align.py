@@ -1,4 +1,4 @@
-"""Structural alignment strategies for cross-molecule overlay.
+"""Structural alignment and coordinated render-view preparation.
 
 Public entry points used by :mod:`overlay`:
 
@@ -33,13 +33,7 @@ if TYPE_CHECKING:
     from xyzrender.types import Molecule, RenderConfig
 
 
-STATIC_VIEW = ViewPolicy(ts_priority=True, min_nodes=2)
-ROTATION_VIEW = ViewPolicy(real_atoms=False)
-SURFACE_VIEW = ViewPolicy(respect_oriented=True)
-OVERLAY_VIEW = ViewPolicy(min_nodes=2)
-REFERENCE_VIEW = ViewPolicy(respect_oriented=True, min_nodes=2)
-
-
+# Cap anchor-permutation enumeration to bound memory + runtime.
 _MAX_ANCHOR_CANDIDATES = 1024
 
 
@@ -503,6 +497,13 @@ def _align_metal_fragments(
         msg = "metal-fragment: no viable metal pairing"
         raise ValueError(msg)
     return best_result
+
+
+STATIC_VIEW = ViewPolicy(ts_priority=True, min_nodes=2)
+ROTATION_VIEW = ViewPolicy(real_atoms=False)
+SURFACE_VIEW = ViewPolicy(respect_oriented=True)
+OVERLAY_VIEW = ViewPolicy(min_nodes=2)
+REFERENCE_VIEW = ViewPolicy(respect_oriented=True, min_nodes=2)
 
 
 def resolve_frame_rotation(

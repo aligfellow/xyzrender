@@ -37,7 +37,7 @@ from xyzrender.renderer import (
     scene_bounds,
 )
 from xyzrender.surfaces import BoundSurface, bind_surface, recompute_surface, surface_rotation_bounds
-from xyzrender.types import BOND_APPEARANCE, BondAppearance, Molecule, PreparedScene
+from xyzrender.types import BOND_APPEARANCE, Molecule, PreparedScene
 from xyzrender.utils import RigidTransform
 from xyzrender.utils import axis_angle_matrix as _axis_angle_matrix
 
@@ -83,7 +83,7 @@ ROTATION_AXES = [
 ]
 
 
-def _rotation_axis(axis_str: str, lattice: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+def _rotation_axis(axis_str: str, *, lattice: np.ndarray | None) -> tuple[np.ndarray, float]:
     """Convert axis string to (unit_axis_vector, sign).
 
     Returns a unit vector defining the rotation axis and a sign (+1/-1)
@@ -96,8 +96,8 @@ def _rotation_axis(axis_str: str, lattice: np.ndarray | None = None) -> tuple[np
 
     Crystallographic hkl: a 3-digit string such as ``111``, ``110``, ``001``
     converts Miller indices to a Cartesian axis using the lattice vectors
-    (requires *lattice* to be provided).  Only single-digit Miller indices
-    (0-9) per component are supported.
+    supplied by the caller. Cartesian-only dynamic motion passes None.
+    Only single-digit Miller indices (0-9) per component are supported.
     """
     sign = -1.0 if axis_str.startswith("-") else 1.0
     ax = axis_str.lstrip("-")
@@ -313,8 +313,9 @@ def render_vibration_gif(
 
     Uses graphRC to generate the trajectory, renders each frame as SVG,
     converts to PNG via cairosvg, and stitches the frames into a GIF.
-    Automatic mode uses graphRC's TS identification; manual mode loads only
-    the trajectory and builds ordinary topology with xyzgraph.
+    Normal modes use ordinary topology. TS animations use graphRC's TS
+    identification unless manual TS bonds are configured. ``auto_detect_ts``
+    explicitly overrides either default.
 
     If ``reference_graph`` is provided (e.g. from ``-V`` viewer rotation),
     all frames are rotated to match that orientation.
@@ -331,7 +332,7 @@ def render_vibration_gif(
 
     validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
     if auto_detect_ts is None:
-        auto_detect_ts = not config.ts_bonds
+        auto_detect_ts = gif_vib is None and not config.ts_bonds
     mol = load_vibration_source(
         path,
         charge=charge,
@@ -389,14 +390,7 @@ def _render_vibration_gif(
     is_normal_mode = gif_vib is not None
     mode = vibration.mode
     reference_source = vibration.sources[vibration.reference_idx]
-    frames = [
-        {
-            "symbols": [symbol for symbol, _ in source.data.atoms],
-            "positions": [point for _, point in source.data.atoms],
-            "_source": source,
-        }
-        for source in vibration.sources
-    ]
+    frames = [source.to_frame() for source in vibration.sources]
     frequencies = vibration.frequencies
     reference_pose = mol._source().pose
     known_view = mol.oriented
@@ -407,10 +401,9 @@ def _render_vibration_gif(
     # Contacts are typed reference data; displayed edges/centroids are rebuilt
     # from frame coordinates, independently of fixed chemical topology.
     admitted_ncis = ts_graph.graph.get("ncis")
-    ts_graph.remove_edges_from([(u, v) for u, v, edge in ts_graph.edges(data=True) if edge.get("NCI")])
-    ts_graph.remove_nodes_from(ts_graph.graph.get("nci_centroid", ()))
-    for key in ("ncis", "nci_centroid", "nci_centroid_sites"):
-        ts_graph.graph.pop(key, None)
+    from xyzrender.readers import _clear_nci_decoration
+
+    _clear_nci_decoration(ts_graph)
 
     bind_annotations(config, ts_graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style)
     capture_hydrogen_visibility(ts_graph, config)
@@ -446,19 +439,19 @@ def _render_vibration_gif(
 
     _validate_manual_ts_bonds(ts_graph, config.ts_bonds)
 
-    from xyzrender.nci_filter import resolve_nci_types
+    from xyzrender.nci_filter import _filter_nci_types, resolve_nci_types
 
     if not detect_nci and (reference_source.nci_types is None or reference_source.nci_types):
-        detect_nci = True if reference_source.nci_types is None else sorted(reference_source.nci_types)
-    selected_nci_types = resolve_nci_types(detect_nci)
+        selected_nci_types = reference_source.nci_types
+    else:
+        selected_nci_types = resolve_nci_types(detect_nci)
     fixed_ncis = None
     if admitted_ncis is not None and selected_nci_types == reference_source.nci_types:
         fixed_ncis = admitted_ncis
-    elif detect_nci:
+    elif selected_nci_types is None or selected_nci_types:
         from xyzgraph import detect_ncis
 
-        ncis = detect_ncis(ts_graph)
-        fixed_ncis = ncis if selected_nci_types is None else [nci for nci in ncis if nci.type in selected_nci_types]
+        fixed_ncis = _filter_nci_types(detect_ncis(ts_graph), selected_nci_types)
 
     # Reference atoms stay unscaled; normal/TS centering remains explicit.
     orientation = resolve_frame_rotation(
@@ -501,7 +494,7 @@ def _render_vibration_gif(
     # Cycle vibration frames for the full rotation
     all_frames = [frames[i % n_vib] for i in range(total)]
 
-    axis_vec, axis_sign = _rotation_axis(axis)
+    axis_vec, axis_sign = _rotation_axis(axis, lattice=None)
 
     # Fixed viewport across all frames so every PNG has identical dimensions
     center = _frame_center(
@@ -576,6 +569,9 @@ def render_rotation_gif(
     for each frame to match the rotation.
     If *dens_params* and *dens_cube* are provided, density contours are
     recomputed for each frame to match the rotation.
+
+    Automatic orientation updates the supplied graph and ``config.cell_data``
+    in place. Pass copies to retain their original coordinates.
     """
     validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
     # Graph-only callers register external volumes at this input edge. API
@@ -692,10 +688,9 @@ def render_trajectory_gif(
     over the course of the trajectory. Frames with differing atom counts
     always get a fresh graph per frame, regardless of ``trj_bonds``.
     """
-    if detect_nci:
-        from xyzrender.nci_filter import resolve_nci_types
+    from xyzrender.nci_filter import resolve_nci_types
 
-        resolve_nci_types(detect_nci)
+    selected_nci_types = resolve_nci_types(detect_nci) if detect_nci else frozenset()
 
     from xyzrender.parsers import MolData
     from xyzrender.readers import build_source
@@ -716,6 +711,9 @@ def render_trajectory_gif(
             frame["_source"] = SourceInput(
                 MolData(atoms, bonds=None), charge=charge, multiplicity=multiplicity, kekule=kekule
             )
+    if not detect_nci:
+        selected_nci_types = frames[reference_frame]["_source"].nci_types
+        detect_nci = selected_nci_types is None or bool(selected_nci_types)
     chemistry = frames[-1]["_source"].chemistry
     if not trj_bonds and any(frame["_source"].chemistry != chemistry for frame in frames):
         logger.info("Binding trajectory chemistry per frame: ordered atom identities or source policy differs")
@@ -770,7 +768,7 @@ def render_trajectory_gif(
     axis_vec = None
     axis_sign = 1.0
     if axis:
-        axis_vec, axis_sign = _rotation_axis(axis)
+        axis_vec, axis_sign = _rotation_axis(axis, lattice=None)
 
     # Fixed viewport across all frames so every PNG has identical dimensions
     center = _frame_center(frames, config, rotation_axis=axis_vec)
@@ -783,7 +781,7 @@ def render_trajectory_gif(
         center=center,
         nci_analyzer=nci_analyzer,
         detect_nci_per_frame=bool(detect_nci and trj_bonds),
-        nci_types=detect_nci,
+        nci_types=selected_nci_types,
         rotation_axis=axis_vec,
         rotation_sign=axis_sign,
     )
@@ -812,6 +810,9 @@ def render_diffuse_gif(
 
     *rotation_degrees* controls how far the molecule rotates during the
     animation (default 180°). Only used when *rotation_axis* is set.
+
+    Automatic orientation updates the supplied graph and ``config.cell_data``
+    in place. Pass copies to retain their original coordinates.
     """
     validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
     owned = copy.copy(config)
@@ -871,7 +872,8 @@ def _render_diffuse_gif(
     axis_vec = None
     axis_sign = 1.0
     if rotation_axis:
-        axis_vec, axis_sign = _rotation_axis(rotation_axis)
+        lattice = config.cell_data.lattice if config.cell_data is not None else None
+        axis_vec, axis_sign = _rotation_axis(rotation_axis, lattice=lattice)
 
     center = _frame_center(frames, config, rotation_axis=axis_vec)
 
@@ -880,7 +882,6 @@ def _render_diffuse_gif(
     worker = partial(
         _render_diffuse_frame,
         scene=drawing,
-        base_bonds={(first, second): edge[BOND_APPEARANCE] for first, second, edge in graph.edges(data=True)},
         rotation_axis=axis_vec,
     )
     items = (
@@ -1076,7 +1077,6 @@ def _render_diffuse_frame(
     idx_frame_angle: tuple[int, dict, float | None],
     *,
     scene: DrawingScene,
-    base_bonds: dict[tuple[int, int], BondAppearance],
     rotation_axis: np.ndarray | None,
     spool_dir: str,
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
@@ -1089,11 +1089,11 @@ def _render_diffuse_frame(
     frame_config = copy.copy(config)
     frame_config.cell_data = copy.deepcopy(config.cell_data)
     opacities = frame["bond_opacities"]
-    for pair, bond in base_bonds.items():
-        opacity = opacities.get(pair)
-        graph.edges[pair][BOND_APPEARANCE] = (
-            bond if opacity is None else replace(bond, opacity=min(bond.opacity, opacity))
-        )
+    for first, second, edge in graph.edges(data=True):
+        opacity = opacities.get((first, second))
+        if opacity is not None:
+            bond = edge[BOND_APPEARANCE]
+            edge[BOND_APPEARANCE] = replace(bond, opacity=min(bond.opacity, opacity))
     if "hull_opacity_factor" in frame and config.show_convex_hull:
         frame_config.hull_opacity = config.hull_opacity * frame["hull_opacity_factor"]
     return _prepare_frame(
@@ -1113,7 +1113,7 @@ def _render_traj_frame(
     nci_analyzer: "NCIAnalyzer | None",
     fixed_ncis: list | None,
     detect_nci_per_frame: bool,
-    nci_types: bool | str | list[str] | None,
+    nci_types: frozenset[str] | None,
     rotation_axis: np.ndarray | None,
     spool_dir: str,
     rotation_center: np.ndarray | None = None,
@@ -1134,18 +1134,11 @@ def _render_traj_frame(
     if detect_nci_per_frame:
         from xyzgraph.nci import NCIAnalyzer
 
-        ncis = NCIAnalyzer(graph).detect(np.array(positions))
-        if nci_types is not None:
-            from xyzrender.nci_filter import filter_ncis
+        nci_analyzer = NCIAnalyzer(graph)
+    if nci_analyzer is not None:
+        from xyzrender.nci_filter import _filter_nci_types
 
-            ncis = filter_ncis(ncis, nci_types)
-        render_graph = build_nci_graph(graph, ncis)
-    elif nci_analyzer is not None:
-        ncis = nci_analyzer.detect(np.array(positions))
-        if nci_types is not None:
-            from xyzrender.nci_filter import filter_ncis
-
-            ncis = filter_ncis(ncis, nci_types)
+        ncis = _filter_nci_types(nci_analyzer.detect(np.array(positions)), nci_types)
         render_graph = build_nci_graph(graph, ncis)
     elif fixed_ncis is not None:
         render_graph = build_nci_graph(graph, fixed_ncis)
@@ -1176,7 +1169,7 @@ def _render_frames(
     nci_analyzer: NCIAnalyzer | None = None,
     fixed_ncis: list | None = None,
     detect_nci_per_frame: bool = False,
-    nci_types: bool | str | list[str] | None = None,
+    nci_types: frozenset[str] | None = None,
     rotation_axis: np.ndarray | None = None,
     rotation_center: np.ndarray | None = None,
     rotation_sign: float = 1.0,
@@ -1192,8 +1185,8 @@ def _render_frames(
     (centroids recomputed from current atom positions each frame).
     If *detect_nci_per_frame* is True, a fresh ``NCIAnalyzer`` is built
     inside each worker from ``frame["graph"]`` (trj_bonds + detect_nci).
-    *nci_types* optionally filters the per-frame detections before graph
-    decoration.
+    *nci_types* is admitted canonical intent: ``None`` selects all types;
+    a frozenset filters detections before graph decoration.
     If *rotation_axis* is provided, each frame is incrementally rotated
     around that axis over *rotation_degrees* (default 360°), or, when
     *bounce_degrees* is set, oscillates sinusoidally between ±bounce_degrees

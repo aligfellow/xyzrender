@@ -1,0 +1,120 @@
+# Architecture
+
+The API owns source admission, scientific preparation and rendering order. The
+CLI translates command syntax into API requests and formats results. Selection
+runs before measurement and the viewer. Measurements pass through `api.measure`
+before the viewer; its table formatter does not recalculate geometry. Static/GIF
+output then uses the selected model, including any later viewer edits.
+
+## Owners and boundaries
+
+| Owner | Input → guarantee |
+|-------|-------------------|
+| `api.load` and `readers` | Raw input → canonical Angstrom geometry, resolved state/cell intent and an actual chemical reference. Readers parse, construct chemistry and bind source geometry to models. Declared analysis graphs retain their chemistry. |
+| `api.measure` and `measure._measure_graph` | Admitted graph + canonical modes → numeric result dict; the formatter only adds symbols, 1-based display labels and table text. |
+| `api._prepare_source_style` | Actual primary model + raw requests → owned config, contextual defaults and bound primary-source indices. |
+| `api._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
+| `api._finish_scene` | Admitted model/config → one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
+| Dynamic GIF producers | Admitted frame sources → actual frame topology/contacts, followed by shared appearance and drawing conversion. |
+| `config.bind_appearance` | Scientific graph + config → display bond rules, manual pairs, concrete atom/bond appearance and scalar legend. |
+| `align` and `utils.RigidTransform` | Explicit view/motion → one transform for atom positions, cell origins/directions and attached geometry. |
+| `renderer.scene_bounds` and private paint workers | Finished drawing state → bounds, projection and output; no source loading, chemistry selection or camera inference. |
+
+Core values, including `Molecule` and the scene records, live in `types`;
+`utils` owns geometric math, `align` owns view operations, and `config` owns
+explicit appearance binding. Public `xyzrender.Molecule` and `api.Molecule`
+remain re-exports of the same class. These internal moves change module-qualified
+serialization paths; they do not promise compatibility with earlier unpublished
+model or worker pickles.
+
+Vibration requests enter `readers.load_vibration_source`, which owns source
+context admission and generated-frame correspondence. The API transports load
+options rather than parsing that context independently. Raw GIF helpers retain
+their explicit state defaults and skip file context. The released graphRC file
+adapter still owns native ORCA mode selection, fallback and XYZ conversion;
+QM loading can therefore parse both metadata and the provider's mode source.
+This is one admission owner, not a promise of one physical file parse. Canonical
+manual XYZ input reuses its admitted frames without provider generation.
+
+The retained values describe different data, rather than successive validity flags:
+
+| Value | Responsibility |
+|-------|----------------|
+| `types.SourceInput` | Canonical builder input and charge/spin, connectivity, cell and detection intent. |
+| `types.SourceFrame` | Full physical source atoms, current primary-node correspondence and known pose; filtering remaps correspondence without cropping the source. |
+| `types.PreparedScene` | Owned model/config/legend, retaining source and volume assets needed before projection. |
+| `renderer.DrawingScene` | Drawing graph/config/legend with scientific metadata removed from the graph. This is the terminal worker input. |
+| `BoundSurface` | Admitted scalar field, resolved parameters and known volume pose. |
+
+## Trust and mutation
+
+Source admission preserves supplied chemistry unless rebuilding is requested.
+NCI detection uses that admitted chemistry; format-imposed quick construction
+remains authoritative. It does not promise an extra charge-perception pass.
+
+Validate new input and new joins at their boundaries: parsed files, declared
+graphs, generated/reference correspondence, viewer geometry and attached volumes.
+Ordinary rigid motion composes known poses; selection remaps known rows. Neither
+operation rediscovers the source or refits its pose from atom coordinates.
+
+Read-only means ownership, not deep immutability. Frozen containers can retain
+mutable `MolData`, arrays or configs. Consumers share admitted assets and must
+not mutate them; working graphs/cells are copied. API render calls preserve the
+caller's model/config. Declare externally edited geometry with a new
+`Molecule(graph=...)` so it receives a new source binding.
+
+Static and fixed-GIF preparation enter with owned working geometry. The finisher
+consumes that model instead of copying an already selected graph again. Dynamic
+frame producers retain their own geometry ownership. This ownership boundary
+precedes style validation; an invalid request can therefore fail during copying
+before a later style error is reported.
+
+Raw compatibility entries have narrower contracts. `renderer.render_svg` copies
+the graph but can update a supplied cell and pore centroids. Raw rotation/diffuse
+adapters apply their automatic view to the supplied graph/cell before copying
+the graph. Public `compute_*_surface` helpers mutate the supplied model/config.
+Raw vibration/trajectory adapters admit their limited file/frame inputs through
+shared producers; they do not provide every API load or feature option.
+
+## Mode policy
+
+Static, rotation/bounce and diffuse use the fixed-scene finisher. Fixed motion
+binds appearance once, then moves drawing geometry. Diffuse motion additionally
+deforms display atoms and fades bonds; its reference cell and fixed companions
+do not become a nonrigid physical simulation.
+
+Trajectory/vibration modes need actual frame chemistry/contact work before
+drawing. They retain explicit centering policies: normal modes use the equilibrium
+center, while trajectories retain their frame-centering policy. Annotation values
+are reference snapshots. Dynamic atom filtering, periodic expansion and Miller
+rotation remain unsupported; retained frame cells do not enable those features.
+
+## Index domains
+
+These are separate compatibility contracts; one index convention cannot replace them all.
+
+| Request/data | Domain |
+|--------------|--------|
+| `SourceFrame.nodes` | Current primary real-node ID → full physical source row. Display copies and dummy centroids are separate. |
+| Named primary source requests / raw labels and property maps | User labels are 1-based; binding produces current node IDs. Scalar original-label maps keep the last duplicate; API style excludes dummy nodes, raw annotation readers can address them. |
+| Set-valued selectors | Numeric strings honor original labels when present and retain every matching node. Categories use the supplied graph's topology. |
+| Indexed preset / prebuilt `RenderConfig` fields | Concrete internal 0-based IDs; do not reinterpret them as raw source requests. |
+| Global numeric bond/unbond rules | 1-based current drawing-node IDs, applied after scientific analysis and composition. |
+| `radius_scale` | Resolves late on the composed graph, but numeric selectors still honor preserved original labels and can match multiple copies. |
+| Explicit hull lists / diffuse anchors | Hull lists become current drawing IDs; anchors select final node-enumeration positions. Face/pore analysis retains the unit graph before tiling. |
+| Overlay rules / manual TS pairs | Bond/unbond rules run before `show`. Manual TS pairs index the remaining post-`show` sequence (typed config 0-based, CLI 1-based). This legacy difference must not be assumed for new options. |
+| `align_atoms` | Overlay lists use 0-based positions; selector strings use 1-based labels. Ensemble-load numeric lists use 1-based input. |
+| Missing dynamic anchors | Omit annotations with absent IDs; clear missing vector host hints while retaining fixed arrows. Manual/map bond endpoints must exist in every frame. Variable-count frame rows are not inferred persistent atom identities. |
+
+## Extending the flow
+
+- Add common fixed features to `_finish_scene`; bind primary-source requests
+  before display composition. Keep necessary dynamic frame science before the
+  shared appearance/drawing boundary.
+- Choose and document an option's index domain at admission. Reuse the existing
+  scalar map or set selector according to its cardinality; pass bound values onward.
+- Rebase source geometry only for physical changes. Transport known rigid poses
+  through cells, volumes and companions together.
+- Keep terminal consumers free of admission policy and core modules free of API
+  back-imports. Preserve raw adapter limits explicitly instead of adding another
+  request facade, phase hierarchy or universal index map.
