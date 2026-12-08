@@ -47,7 +47,7 @@ from xyzrender.utils import project_point, ring_side
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from xyzrender.types import VectorArrow
+    from xyzrender.types import AtomAppearance, VectorArrow
     from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
@@ -448,6 +448,844 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     return _paint_svg(drawing_scene(model.graph, owned, legend), _log=_log, _unique_ids=_unique_ids)
 
 
+@dataclass
+class _PaintContext:
+    """Shared read-only projection data and mutable def/layer buffers for one SVG paint."""
+
+    graph: nx.Graph
+    cfg: RenderConfig
+    pos: np.ndarray
+    symbols: list[str]
+    atoms: list[AtomAppearance]
+    colors: list[Color]
+    color_hex: list[str]
+    bond_endpoint_hex: list[str]
+    raw_vdw: np.ndarray
+    radii: np.ndarray
+    px: np.ndarray
+    py: np.ndarray
+    is_image: list[bool]
+    has_solid_bond: set[int]
+    aromatic_rings: list[set[int]]
+    scale: float
+    cx: float
+    cy: float
+    canvas_w: int
+    canvas_h: int
+    ref_scale: float
+    scale_ratio: float
+    bw: float
+    fs_label: float
+    fog_f: np.ndarray
+    fog_col: Color
+    dof_buckets: list[int]
+    glow_indices: set[int]
+    atom_material_ids: dict[tuple, str]
+    atom_material_defs: list[str]
+    bond_outline_layer: list[str]
+    bs_counter: itertools.count
+    shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
+
+
+def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppearance]]) -> list[str]:
+    """Emit convex hull facets and optional non-bond hull edges behind the molecule."""
+    cfg = ctx.cfg
+    if not cfg.show_convex_hull:
+        return []
+
+    n = len(ctx.symbols)
+    palette = [resolve_color(c) for c in cfg.hull_colors]
+    hull_color_hex = palette[0]
+    per_color: list[str] | None = None
+    subsets = normalize_hull_subsets(cfg.hull_atom_indices) if cfg.hull_atom_indices is not None else None
+
+    if subsets:
+        all_facets: list[tuple[np.ndarray, float]] = []
+        subset_indices: list[int] = []
+        for idx, subset in enumerate(subsets):
+            if cfg.hull_ordered:
+                valid = [i for i in subset if 0 <= i < n]
+                sub_facets = get_ring_facets(ctx.pos, valid)
+            else:
+                include_mask = np.zeros(n, dtype=bool)
+                for i in subset:
+                    if 0 <= i < n:
+                        include_mask[i] = True
+                sub_facets = get_silhouette_polygon(ctx.pos, include_mask)
+            all_facets.extend(sub_facets)
+            subset_indices.extend([idx] * len(sub_facets))
+        facets = all_facets
+        if subset_indices:
+            with_idx = sorted(zip(all_facets, subset_indices, strict=True), key=lambda x: x[0][1])
+            facets = [f for f, _ in with_idx]
+            per_color = [palette[si % len(palette)] for _, si in with_idx]
+    elif subsets is None:
+        include_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
+        facets = get_silhouette_polygon(ctx.pos, include_mask)
+    else:
+        facets = []
+
+    out: list[str] = []
+    if facets:
+        out.extend(
+            hull_facets_svg(
+                facets,
+                hull_color_hex,
+                cfg.hull_opacity,
+                ctx.scale,
+                ctx.cx,
+                ctx.cy,
+                ctx.canvas_w,
+                ctx.canvas_h,
+                per_facet_color_hex=per_color,
+            )
+        )
+
+    if not cfg.show_hull_edges:
+        return out
+
+    bond_pairs = {(i, j) for i, j, _ in bonds}
+    hull_edges_with_z: list[tuple[tuple[int, int], float, str]] = []
+    if subsets:
+        for sidx, subset in enumerate(subsets):
+            sub_color = _hull_edge_stroke(palette[sidx % len(palette)])
+            if cfg.hull_ordered:
+                edges = get_ring_edges([i for i in subset if 0 <= i < n])
+            else:
+                include_mask = np.zeros(n, dtype=bool)
+                for i in subset:
+                    if 0 <= i < n:
+                        include_mask[i] = True
+                edges = get_convex_hull_edges_silhouette(ctx.pos, include_mask)
+            for ni, nj in edges:
+                if (ni, nj) in bond_pairs:
+                    continue
+                hull_edges_with_z.append(((ni, nj), (ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, sub_color))
+    elif subsets is None:
+        include_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
+        edge_hex = _hull_edge_stroke(hull_color_hex)
+        for ni, nj in get_convex_hull_edges_silhouette(ctx.pos, include_mask):
+            if (ni, nj) in bond_pairs:
+                continue
+            hull_edges_with_z.append(((ni, nj), (ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, edge_hex))
+
+    hull_edges_with_z.sort(key=lambda x: x[1])
+    hull_lw = max(ctx.bw * cfg.hull_edge_width_ratio, 1.0)
+    for (ni, nj), _, edge_color in hull_edges_with_z:
+        x1, y1 = project_point(ctx.pos[ni], ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
+        x2, y2 = project_point(ctx.pos[nj], ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
+        out.append(
+            f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+            f'stroke="{edge_color}" stroke-width="{hull_lw:.1f}" stroke-linecap="round" '
+            f'stroke-opacity="{cfg.hull_opacity:.3f}"/>'
+        )
+    return out
+
+
+def _cell_box_svg(ctx: _PaintContext) -> list[str]:
+    """Emit the 12 dashed unit-cell box edges behind atoms and bonds."""
+    cfg = ctx.cfg
+    if cfg.cell_data is None or not cfg.show_cell:
+        return []
+
+    a_vec, b_vec, c_vec = cfg.cell_data.lattice[0], cfg.cell_data.lattice[1], cfg.cell_data.lattice[2]
+    orig3d = cfg.cell_data.cell_origin
+    verts = {
+        (i, j, k): project_point(
+            orig3d + i * a_vec + j * b_vec + k * c_vec,
+            ctx.scale,
+            ctx.cx,
+            ctx.cy,
+            ctx.canvas_w,
+            ctx.canvas_h,
+        )
+        for i, j, k in itertools.product((0, 1), repeat=3)
+    }
+    cell_lw = cfg.cell_line_width * ctx.scale_ratio
+    cell_dash = f"{cell_lw * 2.5:.1f},{cell_lw * 3.0:.1f}"
+    out = ["  <!-- cell box -->"]
+    edge_pairs = [
+        *((verts[(0, j, k)], verts[(1, j, k)]) for j, k in itertools.product((0, 1), repeat=2)),
+        *((verts[(i, 0, k)], verts[(i, 1, k)]) for i, k in itertools.product((0, 1), repeat=2)),
+        *((verts[(i, j, 0)], verts[(i, j, 1)]) for i, j in itertools.product((0, 1), repeat=2)),
+    ]
+    for (x1, y1), (x2, y2) in edge_pairs:
+        out.append(
+            f'  <line class="cell-edge" x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+            f'stroke="{cfg.cell_color}" stroke-width="{cell_lw:.1f}" '
+            f'stroke-dasharray="{cell_dash}" stroke-linecap="round"/>'
+        )
+    return out
+
+
+def _build_depth_overlays(
+    ctx: _PaintContext,
+    svg: list[str],
+    mesh_sw: float,
+    mesh_inner_sw: float,
+) -> list[tuple[float, list[str]]]:
+    """Build the z-sorted queue of depth-interleaved overlays (NCI, pore spheres, MO lobes)."""
+    cfg = ctx.cfg
+    n = len(ctx.symbols)
+    overlays: list[tuple[float, list[str]]] = []
+
+    if cfg.nci_contours is not None:
+        from xyzrender.nci import nci_lobe_svg_items, nci_static_svg_defs
+
+        if cfg.nci_contours.raster_png:
+            svg.extend(nci_static_svg_defs(cfg.nci_contours, ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h))
+        overlays.extend(
+            nci_lobe_svg_items(
+                cfg.nci_contours,
+                cfg.surface_opacity,
+                ctx.scale,
+                ctx.cx,
+                ctx.cy,
+                ctx.canvas_w,
+                ctx.canvas_h,
+                surface_style=cfg.surface_style,
+                stroke_width=mesh_sw,
+                mesh_inner_width=mesh_inner_sw,
+            )
+        )
+
+    if cfg.pore_spheres and cfg.pore_node_ids:
+        from xyzrender.hull import pore_size_colors
+
+        fp_colors = pore_size_colors(cfg.pore_node_ids, ctx.graph)
+        pore_colors = fp_colors if len(set(fp_colors)) > 1 else [cfg.pore_sphere_color] * len(cfg.pore_node_ids)
+        pore_grad_cache: dict[str, str] = {}
+        svg.append("  <defs>")
+        for hex_color in set(pore_colors):
+            base = Color.from_hex(hex_color)
+            dark = base.darken(
+                strength=cfg.vdw_gradient_strength,
+                hue_shift_factor=cfg.hue_shift_factor,
+                light_shift_factor=cfg.light_shift_factor,
+                saturation_shift_factor=cfg.saturation_shift_factor,
+            )
+            gid = f"pore_{hex_color[1:]}"
+            pore_grad_cache[hex_color] = gid
+            svg.append(
+                f'    <radialGradient id="{gid}" cx=".5" cy=".5" fx=".33" fy=".33" r=".66">'
+                f'<stop offset="0%" stop-color="{base.hex}"/>'
+                f'<stop offset="100%" stop-color="{dark.hex}"/>'
+                f"</radialGradient>"
+            )
+        svg.append("  </defs>")
+        for pidx, p_node_ids in enumerate(cfg.pore_node_ids):
+            if cfg.pore_centroids and cfg.pore_radii and pidx < len(cfg.pore_centroids):
+                centroid = np.array(cfg.pore_centroids[pidx])
+                radius = cfg.pore_radii[pidx]
+            else:
+                valid = [i for i in p_node_ids if 0 <= i < n]
+                if len(valid) < 3:
+                    continue
+                ring_pos = ctx.pos[valid]
+                centroid = ring_pos.mean(axis=0)
+                radius = float(np.linalg.norm(ring_pos - centroid, axis=1).min()) * 0.7
+            sx, sy = project_point(centroid, ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
+            sr = radius * ctx.scale
+            gid = pore_grad_cache[pore_colors[pidx]]
+            overlays.append(
+                (
+                    float(centroid[2]),
+                    [
+                        f'  <circle cx="{sx:.1f}" cy="{sy:.1f}" r="{sr:.1f}" '
+                        f'fill="url(#{gid})" fill-opacity="{cfg.pore_sphere_opacity:.2f}" stroke="none"/>'
+                    ],
+                )
+            )
+
+    if cfg.mo_contours is not None:
+        mo_fog_z_front = float(ctx.pos[:, 2].max())
+        mo_fog_z_range = float(max(ctx.pos[:, 2].max() - ctx.pos[:, 2].min(), 1e-6))
+        overlays.extend(
+            mo_lobe_svg_items(
+                cfg.mo_contours,
+                cfg.surface_opacity,
+                ctx.scale,
+                ctx.cx,
+                ctx.cy,
+                ctx.canvas_w,
+                ctx.canvas_h,
+                surface_style=cfg.surface_style,
+                stroke_width=mesh_sw,
+                mesh_inner_width=mesh_inner_sw,
+                flat=cfg.flat_mo,
+                outline_width=cfg.mo_outline_width * ctx.scale_ratio,
+                outline_color=cfg.mo_outline_color,
+                atom_pos=ctx.pos,
+                atom_radii=ctx.radii,
+                fog_enabled=cfg.fog,
+                fog_strength=cfg.fog_strength,
+                fog_col=ctx.fog_col,
+                fog_z_front=mo_fog_z_front,
+                fog_z_range=mo_fog_z_range,
+            )
+        )
+
+    # Stable sort preserves insertion order for ties, keeping NCI items coherent.
+    overlays.sort(key=lambda x: x[0])
+    return overlays
+
+
+def _shaded_stroke(
+    ctx: _PaintContext,
+    svg: list[str],
+    color_hex: str,
+    lx1: float,
+    ly1: float,
+    lx2: float,
+    ly2: float,
+    w: float,
+    lpx: float,
+    lpy: float,
+    shade_cfg: RenderConfig | None,
+) -> str:
+    """Return an SVG stroke value — flat colour or perpendicular cylinder-shading gradient."""
+    if shade_cfg is None:
+        return color_hex
+    key = (
+        color_hex,
+        shade_cfg.bond_gradient_strength,
+        shade_cfg.hue_shift_factor,
+        shade_cfg.light_shift_factor,
+        shade_cfg.saturation_shift_factor,
+    )
+    if key not in ctx.shade_color_cache:
+        hi, _me, lo = get_gradient_colors(
+            Color.from_str(color_hex), shade_cfg, strength=shade_cfg.bond_gradient_strength
+        )
+        ctx.shade_color_cache[key] = (hi.hex, lo.hex)
+    hi_hex, lo_hex = ctx.shade_color_cache[key]
+    sid = f"bs{next(ctx.bs_counter)}"
+    half = w * 0.5
+    mx, my = (lx1 + lx2) / 2, (ly1 + ly2) / 2
+    gx1, gy1 = mx - lpx * half, my - lpy * half
+    gx2, gy2 = mx + lpx * half, my + lpy * half
+    svg.append(
+        f'  <defs><linearGradient id="{sid}" x1="{gx1:.1f}" y1="{gy1:.1f}" '
+        f'x2="{gx2:.1f}" y2="{gy2:.1f}" gradientUnits="userSpaceOnUse">'
+        f'<stop offset="0%" stop-color="{lo_hex}"/>'
+        f'<stop offset="50%" stop-color="{hi_hex}"/>'
+        f'<stop offset="100%" stop-color="{lo_hex}"/>'
+        f"</linearGradient></defs>"
+    )
+    return f"url(#{sid})"
+
+
+def _emit_bond_line(
+    ctx: _PaintContext,
+    svg: list[str],
+    lx1: float,
+    ly1: float,
+    lx2: float,
+    ly2: float,
+    w: float,
+    color_hex: str,
+    lpx: float,
+    lpy: float,
+    *,
+    shade: RenderConfig | None,
+    op_attr: str,
+    dash: str,
+    by_element: bool,
+    ci_hex: str,
+    cj_hex: str,
+    ri_vdw: float,
+    rj_vdw: float,
+    fi: float,
+    fj: float,
+    stroke_i: str,
+    stroke_j: str,
+    stroke_w: float,
+    phase: str = "both",
+) -> None:
+    """Emit outline and/or fill for a single bond segment (uniform or half-bond element-colored)."""
+    if phase != "fill" and stroke_i and stroke_w > 0:
+        stroke = stroke_i
+        if stroke_j and stroke_j != stroke_i:
+            sid = f"bo{next(ctx.bs_counter)}"
+            svg.append(
+                f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
+                f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
+                f'<stop offset="0%" stop-color="{stroke_i}"/>'
+                f'<stop offset="100%" stop-color="{stroke_j}"/>'
+                f"</linearGradient></defs>"
+            )
+            stroke = f"url(#{sid})"
+        ow = w + 2 * stroke_w
+        line = (
+            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+            f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+        )
+        if phase == "both":
+            ctx.bond_outline_layer.append(line)
+        else:
+            svg.append(line)
+    if phase == "outline":
+        return
+
+    if not by_element:
+        stroke = _shaded_stroke(ctx, svg, color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
+        svg.append(
+            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+        )
+        return
+
+    avg_fog = (fi + fj) / 2
+    c1 = blend_fog(ci_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else ci_hex
+    c2 = blend_fog(cj_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else cj_hex
+    if c1 == c2:
+        stroke = _shaded_stroke(ctx, svg, c1, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
+        svg.append(
+            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+        )
+        return
+
+    t = ri_vdw / (ri_vdw + rj_vdw) if (ri_vdw + rj_vdw) > 0 else 0.5
+    if dash:
+        # Preserve dash continuity with a single hard-stop gradient line.
+        sid = f"be{next(ctx.bs_counter)}"
+        off = max(0.0, min(100.0, 100.0 * t))
+        svg.append(
+            f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
+            f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
+            f'<stop offset="0%" stop-color="{c1}"/>'
+            f'<stop offset="{off:.4f}%" stop-color="{c1}"/>'
+            f'<stop offset="{off:.4f}%" stop-color="{c2}"/>'
+            f'<stop offset="100%" stop-color="{c2}"/>'
+            f"</linearGradient></defs>"
+        )
+        svg.append(
+            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+            f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+        )
+        return
+
+    xm = lx1 + (lx2 - lx1) * t
+    ym = ly1 + (ly2 - ly1) * t
+    s1 = _shaded_stroke(ctx, svg, c1, lx1, ly1, xm, ym, w, lpx, lpy, shade)
+    svg.append(
+        f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{xm:.1f}" y2="{ym:.1f}" '
+        f'stroke="{s1}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+    )
+    s2 = _shaded_stroke(ctx, svg, c2, xm, ym, lx2, ly2, w, lpx, lpy, shade)
+    svg.append(
+        f'  <line x1="{xm:.1f}" y1="{ym:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+        f'stroke="{s2}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+    )
+
+
+def _paint_bond(
+    ctx: _PaintContext,
+    svg: list[str],
+    ai: int,
+    aj: int,
+    attrs: BondAppearance,
+    geometry: tuple[float, float, float, float, float, float] | None,
+    *,
+    phase: str = "both",
+) -> None:
+    """Paint one resolved bond edge (skeletal, dashed/dotted, aromatic, or solid)."""
+    bo, style, opacity = attrs.order, attrs.style, attrs.opacity
+    bcfg = attrs.config
+    color_override = attrs.color
+    bw = attrs.width * ctx.scale_ratio
+    gap = bcfg.bond_gap * bw
+    bond_color = color_override if color_override is not None else bcfg.bond_color
+    stroke_color = attrs.outline_color
+    stroke_width = attrs.outline_width * ctx.scale_ratio
+    scfg = bcfg if bcfg.bond_gradient else None
+
+    if bcfg.skeletal_style:
+        skeletal_bond_svg(
+            svg,
+            ai,
+            aj,
+            bo,
+            style,
+            opacity,
+            pos=ctx.pos,
+            symbols=ctx.symbols,
+            radii=ctx.radii,
+            bw=bw,
+            gap=gap,
+            fs_label=ctx.fs_label,
+            scale=ctx.scale,
+            cx=ctx.cx,
+            cy=ctx.cy,
+            canvas_w=ctx.canvas_w,
+            canvas_h=ctx.canvas_h,
+            fog_f=ctx.fog_f,
+            fog_col=ctx.fog_col,
+            fog_enabled=ctx.cfg.fog,
+            bond_color=bond_color,
+            color_override=color_override,
+            aromatic_rings=ctx.aromatic_rings,
+        )
+        return
+
+    if geometry is None:
+        return
+    x1, y1, x2, y2, px, py = geometry
+
+    by_element = color_override is None
+    ci_hex = ctx.bond_endpoint_hex[ai] if by_element else ""
+    cj_hex = ctx.bond_endpoint_hex[aj] if by_element else ""
+    color = ""
+    if not by_element:
+        color = color_override if color_override is not None else bond_color
+        if ctx.cfg.fog:
+            color = blend_fog(color, ctx.fog_col, (ctx.fog_f[ai] + ctx.fog_f[aj]) / 2)
+
+    op_attr = f' opacity="{opacity:.2f}"' if opacity < 1.0 else ""
+    fi, fj = ctx.fog_f[ai], ctx.fog_f[aj]
+    si = blend_fog(stroke_color, ctx.fog_col, fi) if stroke_color and ctx.cfg.fog else stroke_color
+    sj = blend_fog(stroke_color, ctx.fog_col, fj) if stroke_color and ctx.cfg.fog else stroke_color
+
+    segments: list[tuple[float, float, float, float, float, RenderConfig | None, str]] = []
+    if style == BondStyle.DASHED:
+        dm, gm = bcfg.ts_dash
+        dash = f' stroke-dasharray="{bw * dm:.1f},{bw * gm:.1f}"'
+        segments.append((x1, y1, x2, y2, bw * bcfg.ts_width, None, dash))
+    elif style == BondStyle.DOTTED:
+        dm, gm = bcfg.nci_dash
+        dash = f' stroke-dasharray="{bw * dm:.1f},{bw * gm:.1f}"'
+        segments.append((x1, y1, x2, y2, bw * bcfg.nci_width, None, dash))
+    elif 1.3 < bo < 1.7:
+        side = ring_side(
+            ctx.pos,
+            ai,
+            aj,
+            ctx.aromatic_rings,
+            x1,
+            y1,
+            x2,
+            y2,
+            px,
+            py,
+            ctx.scale,
+            ctx.cx,
+            ctx.cy,
+            ctx.canvas_w,
+            ctx.canvas_h,
+        )
+        w = bw * 0.7
+        for ib in (-1, 1):
+            ox, oy = px * ib * gap, py * ib * gap
+            dash = f' stroke-dasharray="{w * 1.0:.1f},{w * 2.0:.1f}"' if ib == side else ""
+            segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, scfg if not dash else None, dash))
+    else:
+        nb = max(1, round(bo))
+        w = bw if nb == 1 else bw * 0.7
+        for ib in range(-nb + 1, nb, 2):
+            ox, oy = px * ib * gap, py * ib * gap
+            segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, scfg, ""))
+
+    for lx1, ly1, lx2, ly2, w, shade, dash in segments:
+        _emit_bond_line(
+            ctx,
+            svg,
+            lx1,
+            ly1,
+            lx2,
+            ly2,
+            w,
+            color,
+            px,
+            py,
+            shade=shade,
+            op_attr=op_attr,
+            dash=dash,
+            by_element=by_element,
+            ci_hex=ci_hex,
+            cj_hex=cj_hex,
+            ri_vdw=ctx.raw_vdw[ai],
+            rj_vdw=ctx.raw_vdw[aj],
+            fi=fi,
+            fj=fj,
+            stroke_i=si,
+            stroke_j=sj,
+            stroke_w=stroke_width,
+            phase=phase,
+        )
+
+
+def _schedule_bonds(
+    ctx: _PaintContext,
+    bonds: list[tuple[int, int, BondAppearance]],
+    z_rank: np.ndarray,
+    hidden: set[int],
+) -> dict[int, list[tuple[int, BondAppearance, tuple[float, float, float, float, float, float] | None, str]]]:
+    """Project bond endpoints once and schedule each edge at its deeper atom."""
+    schedule: dict[
+        int, list[tuple[int, BondAppearance, tuple[float, float, float, float, float, float] | None, str]]
+    ] = {}
+    if not bonds:
+        return schedule
+
+    bi = np.array([i for i, _, _ in bonds])
+    bj = np.array([j for _, j, _ in bonds])
+    rij = ctx.pos[bj] - ctx.pos[bi]
+    dist = np.sqrt((rij * rij).sum(axis=1))
+    valid = dist > 1e-6
+    unit = np.zeros_like(rij)
+    unit[valid] = rij[valid] / dist[valid, None]
+    start = ctx.pos[bi] + unit * (ctx.radii[bi] * 0.9)[:, None]
+    end = ctx.pos[bj] - unit * (ctx.radii[bj] * 0.9)[:, None]
+    valid &= ((end - start) * unit).sum(axis=1) > 0
+
+    sx = ctx.canvas_w / 2 + ctx.scale * (start[:, 0] - ctx.cx)
+    sy = ctx.canvas_h / 2 - ctx.scale * (start[:, 1] - ctx.cy)
+    ex = ctx.canvas_w / 2 + ctx.scale * (end[:, 0] - ctx.cx)
+    ey = ctx.canvas_h / 2 - ctx.scale * (end[:, 1] - ctx.cy)
+    ddx, ddy = ex - sx, ey - sy
+    ln = np.sqrt(ddx * ddx + ddy * ddy)
+    valid &= ln >= 1
+    ppx = np.zeros_like(ln)
+    ppy = np.zeros_like(ln)
+    ppx[valid] = -ddy[valid] / ln[valid]
+    ppy[valid] = ddx[valid] / ln[valid]
+
+    for k, (first, second, attrs) in enumerate(bonds):
+        if first == second or first in hidden or second in hidden or attrs.opacity < 0.01:
+            continue
+        geom = (
+            (float(sx[k]), float(sy[k]), float(ex[k]), float(ey[k]), float(ppx[k]), float(ppy[k])) if valid[k] else None
+        )
+        back, front = first, second
+        if z_rank[first] > z_rank[second]:
+            back, front = second, first
+            if geom is not None:
+                x1, y1, x2, y2, px, py = geom
+                geom = (x2, y2, x1, y1, -px, -py)
+        fill_phase = (
+            "fill"
+            if not attrs.config.skeletal_style and ctx.atoms[first].atom_scale > 0 and ctx.atoms[second].atom_scale > 0
+            else "both"
+        )
+        schedule.setdefault(back, []).append((front, attrs, geom, fill_phase))
+
+    for outgoing in schedule.values():
+        outgoing.sort(key=lambda bond: z_rank[bond[0]])
+    return schedule
+
+
+def _paint_atom(
+    ctx: _PaintContext,
+    svg: list[str],
+    ai: int,
+    atom_polys: list[np.ndarray | None] | None,
+    deferred_atom_layers: list[str],
+) -> None:
+    """Paint one atom glyph (skeletal label or sphere/polygon + glow + optional index label)."""
+    cfg = ctx.cfg
+    acfg = ctx.atoms[ai].style
+    is_image = ctx.is_image[ai]
+    xi, yi = ctx.px[ai], ctx.py[ai]
+
+    if acfg.skeletal_style:
+        if not is_image:
+            skeletal_atom_svg(
+                svg,
+                ai,
+                xi,
+                yi,
+                symbols=ctx.symbols,
+                colors=ctx.colors,
+                fs_label=ctx.fs_label,
+                fog_enabled=cfg.fog,
+                fog_col=ctx.fog_col,
+                fog_f=ctx.fog_f,
+                label_color_override=acfg.skeletal_label_color,
+            )
+        return
+
+    atom_layer_start = len(svg)
+    atom_op = ctx.atoms[ai].opacity
+    op_attr = f' opacity="{atom_op:.2f}"' if atom_op < 1.0 else ""
+    dof_attr = f' filter="url(#dof{ctx.dof_buckets[ai]})"' if cfg.dof else ""
+    poly_xy = atom_polys[ai] if atom_polys is not None else None
+    glyph_radius, glyph_stroke, stroke_atom, grad_ai = _atom_glyph(
+        ctx.graph.nodes[ai],
+        cfg,
+        ctx.ref_scale,
+        has_solid_bond=ai in ctx.has_solid_bond,
+        interlocked=poly_xy is not None,
+    )
+    r_px, sw_ai = glyph_radius * ctx.scale, glyph_stroke * ctx.scale_ratio
+
+    pxs: np.ndarray | None = None
+    pys: np.ndarray | None = None
+    if poly_xy is not None:
+        pxs = ctx.canvas_w / 2 + ctx.scale * (poly_xy[:, 0] - ctx.cx)
+        pys = ctx.canvas_h / 2 - ctx.scale * (poly_xy[:, 1] - ctx.cy)
+        pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(pxs, pys, strict=True))
+        shape_geom = f'<polygon points="{pts_str}"'
+    else:
+        shape_geom = f'<circle cx="{xi:.1f}" cy="{yi:.1f}" r="{r_px:.1f}"'
+
+    if ai in ctx.glow_indices:
+        glow_fill = ctx.colors[ai].blend(WHITE, acfg.atom_wash).hex if acfg.atom_wash > 0 else ctx.color_hex[ai]
+        if cfg.fog:
+            glow_fill = blend_fog(glow_fill, ctx.fog_col, ctx.fog_f[ai])
+        svg.append(
+            f'  <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{r_px:.1f}" fill="{glow_fill}" filter="url(#glow)"{op_attr}/>'
+        )
+
+    if grad_ai and acfg.gradient == "bands" and pxs is not None and pys is not None:
+        fs_atom = blend_fog(stroke_atom, ctx.fog_col, ctx.fog_f[ai]) if cfg.fog else stroke_atom
+        svg.append(
+            "  "
+            + _banded_polygon_svg(
+                np.column_stack((pxs, pys)),
+                r_px,
+                get_band_colors(ctx.colors[ai], acfg, acfg.atom_gradient_strength),
+                stroke_attr=f' stroke="{fs_atom}" stroke-width="{sw_ai:.1f}"' if sw_ai > 0 else "",
+                group_attr=op_attr + dof_attr,
+                fog_color=ctx.fog_col if cfg.fog else None,
+                fog_factor=ctx.fog_f[ai] if cfg.fog else 0.0,
+            )
+        )
+    elif grad_ai:
+        if poly_xy is not None or not acfg.gradient:
+            stops = _sphere_gradient_stops(
+                ctx.colors[ai],
+                acfg,
+                acfg.atom_gradient_strength,
+                user_space=True,
+                fog_color=ctx.fog_col if cfg.fog else None,
+                fog_factor=ctx.fog_f[ai] if cfg.fog else 0.0,
+            )
+            grad_id = f"p{ai}"
+            svg.append("  " + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, r_px)))
+            fs_atom = blend_fog(stroke_atom, ctx.fog_col, ctx.fog_f[ai]) if cfg.fog else stroke_atom
+        else:
+            fog_amount = ctx.fog_f[ai] if cfg.fog else 0.0
+            key = (
+                ctx.color_hex[ai],
+                acfg.hue_shift_factor,
+                acfg.light_shift_factor,
+                acfg.saturation_shift_factor,
+                acfg.atom_gradient_strength,
+                acfg.gradient,
+                acfg.gradient_bands,
+                fog_amount,
+            )
+            grad_id = ctx.atom_material_ids.get(key)
+            if grad_id is None:
+                grad_id = f"g{len(ctx.atom_material_ids)}"
+                ctx.atom_material_ids[key] = grad_id
+                stops = _sphere_gradient_stops(
+                    ctx.colors[ai],
+                    acfg,
+                    acfg.atom_gradient_strength,
+                    fog_color=ctx.fog_col if cfg.fog else None,
+                    fog_factor=fog_amount,
+                )
+                ctx.atom_material_defs.append(
+                    "    " + _sphere_gradient_def(grad_id, stops, banded=acfg.gradient == "bands")
+                )
+            fs_atom = blend_fog(ctx.atoms[ai].stroke_color, ctx.fog_col, fog_amount) if cfg.fog else stroke_atom
+        svg.append(
+            f'  {shape_geom} fill="url(#{grad_id})" stroke="{fs_atom}" stroke-width="{sw_ai:.1f}"{op_attr}{dof_attr}/>'
+        )
+    else:
+        fill = ctx.colors[ai].blend(WHITE, acfg.atom_wash).hex if acfg.atom_wash > 0 else ctx.color_hex[ai]
+        stroke = stroke_atom
+        if cfg.fog:
+            fill = blend_fog(fill, ctx.fog_col, ctx.fog_f[ai])
+            stroke = blend_fog(stroke, ctx.fog_col, ctx.fog_f[ai])
+        svg.append(f'  {shape_geom} fill="{fill}" stroke="{stroke}" stroke-width="{sw_ai:.1f}"{op_attr}{dof_attr}/>')
+
+    if cfg.show_indices and not is_image:
+        fmt = cfg.idx_format
+        sym = ctx.symbols[ai]
+        idx_text = f"{sym}{ai + 1}" if fmt == "sn" else (sym if fmt == "s" else str(ai + 1))
+        svg.append(_text_svg(xi, yi, idx_text, ctx.fs_label, cfg.label_color, halo=False))
+
+    if acfg.atoms_above_bonds and len(svg) > atom_layer_start:
+        deferred_atom_layers.extend(svg[atom_layer_start:])
+        del svg[atom_layer_start:]
+
+
+def _paint_vdw_overlay(
+    ctx: _PaintContext,
+    svg: list[str],
+    z_order: np.ndarray,
+    vdw_set: set[int],
+    vdw_radii: np.ndarray,
+) -> None:
+    """Emit the translucent VdW sphere overlay group on top of the molecule."""
+    if not vdw_set:
+        return
+    cfg = ctx.cfg
+    n = len(ctx.symbols)
+    svg.append(f'  <g opacity="{cfg.vdw_opacity}">')
+
+    interlock_polys: list[np.ndarray | None] | None = None
+    if cfg.vdw_interlocking:
+        active = np.array(sorted(vdw_set), dtype=np.intp)
+        if active.size:
+            polys_sub = compute_interlock_polygons(
+                ctx.pos[active], vdw_radii[active], samples=cfg.vdw_interlock_samples
+            )
+            interlock_polys = [None] * n
+            for k, ai in enumerate(active.tolist()):
+                interlock_polys[ai] = polys_sub[k]
+
+    vdw_sc = cfg.vdw_outline_color if cfg.vdw_outline_color is not None else cfg.atom_stroke_color
+    vdw_grad_counter = itertools.count()
+    vdw_material_ids: dict[str, str] = {}
+    for ai in z_order:
+        if ai not in vdw_set:
+            continue
+        vdw_sw = ctx.atoms[ai].vdw_stroke_width * ctx.scale_ratio
+        stroke_attr = ""
+        if vdw_sw > 0:
+            stroke_col = ctx.color_hex[ai] if vdw_sc == "atom" else vdw_sc
+            stroke_attr = f' stroke="{stroke_col}" stroke-width="{vdw_sw:.1f}" stroke-linejoin="round"'
+        vr = vdw_radii[ai] * ctx.scale
+        xi, yi = project_point(ctx.pos[ai], ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
+        poly = interlock_polys[ai] if interlock_polys is not None else None
+        if poly is None:
+            color = ctx.color_hex[ai]
+            gid = vdw_material_ids.get(color)
+            if gid is None:
+                gid = f"vg{len(vdw_material_ids)}"
+                vdw_material_ids[color] = gid
+                stops = _sphere_gradient_stops(ctx.colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True)
+                definition = _sphere_gradient_def(gid, stops, banded=cfg.gradient == "bands")
+                svg.append(f"    <defs>{definition}</defs>")
+            svg.append(f'    <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{vr:.1f}" fill="url(#{gid})"{stroke_attr}/>')
+            continue
+
+        xs = ctx.canvas_w / 2 + ctx.scale * (poly[:, 0] - ctx.cx)
+        ys = ctx.canvas_h / 2 - ctx.scale * (poly[:, 1] - ctx.cy)
+        if cfg.gradient == "bands":
+            svg.append(
+                "    "
+                + _banded_polygon_svg(
+                    np.column_stack((xs, ys)),
+                    vr,
+                    get_band_colors(ctx.colors[ai], cfg, cfg.vdw_gradient_strength),
+                    stroke_attr=stroke_attr,
+                )
+            )
+            continue
+
+        stops = _sphere_gradient_stops(ctx.colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True, user_space=True)
+        gid = f"vgi{next(vdw_grad_counter)}"
+        svg.append("    " + _sphere_gradient_def(gid, stops, sphere=(xi, yi, vr)))
+        pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
+        svg.append(f'    <polygon points="{pts}" fill="url(#{gid})"{stroke_attr}/>')
+    svg.append("  </g>")
+
+
 def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = True) -> str:
     """Project and paint a scene already in its resolved view.
 
@@ -462,101 +1300,101 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     n = len(node_ids)
     symbols = [graph.nodes[i]["symbol"] for i in node_ids]
     pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
-
     atoms = [graph.nodes[node][ATOM_APPEARANCE] for node in node_ids]
-    atom_styles = [atom.style for atom in atoms]
-
-    # Read vector origins/directions already in the resolved view
-    _vec_origins = np.array([va.origin for va in cfg.vectors], dtype=float) if cfg.vectors else np.full((0, 3), np.nan)
-
-    raw_vdw = np.array([atom.raw_vdw for atom in atoms])
+    colors = [atom.color for atom in atoms]
     radii = np.array([atom.radius for atom in atoms])
     vdw_radii = np.array([atom.vdw_radius for atom in atoms])
     vdw_set = {i for i, atom in enumerate(atoms) if atom.vdw}
-    ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
 
-    # scale_ratio: encodes both molecule complexity AND canvas size so that
-    # bond/label widths defined at REFERENCE_CANVAS grow proportionally on larger canvases.
+    ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
     scale_ratio = scale / ref_scale
     bw = cfg.bond_width * scale_ratio
     fs_label = cfg.label_font_size * scale_ratio
-    # Mesh/wire surface stroke widths (scaled with canvas like bond widths)
-    _mesh_sw = max(2.0, 6.0 * scale_ratio)
-    _mesh_inner_sw = max(1.5, 3.5 * scale_ratio)
+    mesh_sw = max(2.0, 6.0 * scale_ratio)
+    mesh_inner_sw = max(1.5, 3.5 * scale_ratio)
 
     if _log:
         logger.debug(
             "Render: %d atoms, %d bonds, scale=%.2f, center=(%.2f, %.2f)", n, graph.number_of_edges(), scale, cx, cy
         )
+
     z_order = np.argsort(pos[:, 2])
-    _z_rank = np.empty(n, dtype=int)  # atom_idx → position in z_order
-    _z_rank[z_order] = np.arange(n)
-
-    # Pre-project all atom positions to 2D (vectorized)
-    _px = canvas_w / 2 + scale * (pos[:, 0] - cx)  # (n,) projected x
-    _py = canvas_h / 2 - scale * (pos[:, 1] - cy)  # (n,) projected y
-
-    # Pre-extract per-atom flags to avoid repeated NetworkX lookups in the render loop
-    _is_image = [graph.nodes[nid].get("image", False) for nid in node_ids]
-    colors = [atom.color for atom in atoms]
-    _color_hex = [color.hex for color in colors]
-    _bond_endpoint_hex = [atom.endpoint_hex for atom in atoms]
-    legend = scene.legend
+    z_rank = np.empty(n, dtype=int)
+    z_rank[z_order] = np.arange(n)
 
     cbar_vmin: float | None = None
     cbar_vmax: float | None = None
     cbar_palette: str | None = None
-    if cfg.cbar and legend is not None:
-        cbar_vmin, cbar_vmax = legend.vmin, legend.vmax
-        cbar_palette = legend.palette
+    if cfg.cbar and scene.legend is not None:
+        cbar_vmin, cbar_vmax, cbar_palette = scene.legend.vmin, scene.legend.vmax, scene.legend.palette
     elif cfg.cbar and cfg.esp_surface is not None:
         cbar_vmin = cfg.esp_surface.esp_vmin
         cbar_vmax = cfg.esp_surface.esp_vmax
         cbar_palette = cfg.cmap_palette or DEFAULT_ESP_PALETTE
 
-    # Reserve space on the right for the cmap colorbar.
-    # canvas_w stays at the molecule width so project_point() keeps the molecule centred there.
-    # _cb_svg_w is the full SVG width used only in the viewBox / width attribute.
     cb_extra_w = (
         colorbar_extra_width(cbar_vmin, cbar_vmax, fs_label, cfg.cbar_unit)
         if cbar_vmin is not None and cbar_vmax is not None
         else 0
     )
-    _cb_svg_w = canvas_w + cb_extra_w
+    cb_svg_w = canvas_w + cb_extra_w
 
-    bonds, _has_solid_bond = _drawing_bonds(scene)
-
+    bonds, has_solid_bond = _drawing_bonds(scene)
     hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
-    aromatic_rings = [] if cfg.hide_bonds else graph.graph["aromatic_rings"]
-
-    # Normalized depth, with a dead-zone near the front. Shared by fog and depth-of-field.
     zr = max(pos[:, 2].max() - pos[:, 2].min(), 1e-6)
     fog_d = np.clip((pos[:, 2].max() - pos[:, 2] - _FOG_NEAR) / zr, 0.0, 1.0)
-
-    # One alpha per depth, for every primitive: fogging bonds less than the atoms they
-    # join makes them read as nearer.
     fog_f = fog_alpha(fog_d, cfg.fog_strength) if cfg.fog else np.zeros(n)
     fog_col = fog_target(cfg.background, cfg.fog_color)
 
-    # Depth-of-field: per-atom blur bucket (0 = sharp front, N-1 = max blur back)
     n_dof_levels = 20
-    dof_buckets: list[int] = []
-    if cfg.dof:
-        dof_buckets = [int(d * (n_dof_levels - 1) + 0.5) for d in fog_d]
+    dof_buckets = [int(d * (n_dof_levels - 1) + 0.5) for d in fog_d] if cfg.dof else []
     glow_indices = {i for i, atom in enumerate(atoms) if atom.glow}
-    glow_strength = cfg.glow_strength
 
-    # --- Build SVG ---
+    ctx = _PaintContext(
+        graph=graph,
+        cfg=cfg,
+        pos=pos,
+        symbols=symbols,
+        atoms=atoms,
+        colors=colors,
+        color_hex=[color.hex for color in colors],
+        bond_endpoint_hex=[atom.endpoint_hex for atom in atoms],
+        raw_vdw=np.array([atom.raw_vdw for atom in atoms]),
+        radii=radii,
+        px=canvas_w / 2 + scale * (pos[:, 0] - cx),
+        py=canvas_h / 2 - scale * (pos[:, 1] - cy),
+        is_image=[graph.nodes[nid].get("image", False) for nid in node_ids],
+        has_solid_bond=has_solid_bond,
+        aromatic_rings=[] if cfg.hide_bonds else graph.graph["aromatic_rings"],
+        scale=scale,
+        cx=cx,
+        cy=cy,
+        canvas_w=canvas_w,
+        canvas_h=canvas_h,
+        ref_scale=ref_scale,
+        scale_ratio=scale_ratio,
+        bw=bw,
+        fs_label=fs_label,
+        fog_f=fog_f,
+        fog_col=fog_col,
+        dof_buckets=dof_buckets,
+        glow_indices=glow_indices,
+        atom_material_ids={},
+        atom_material_defs=[],
+        bond_outline_layer=[],
+        bs_counter=itertools.count(),
+        shade_color_cache={},
+    )
+
+    # --- SVG header, background, and filter defs ---
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
-        f'viewBox="0 0 {_cb_svg_w} {canvas_h}" width="{_cb_svg_w}" height="{canvas_h}"'
+        f'viewBox="0 0 {cb_svg_w} {canvas_h}" width="{cb_svg_w}" height="{canvas_h}"'
         + (' style="background:transparent"' if cfg.transparent else "")
         + ">"
     ]
     if not cfg.transparent:
         svg.append(f'  <rect width="100%" height="100%" fill="{cfg.background}"/>')
-
-    # DoF filter definitions
     if cfg.dof:
         svg.append("  <defs>")
         for lvl in range(n_dof_levels):
@@ -570,942 +1408,138 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         svg.append("  <defs>")
         svg.append(
             f'    <filter id="glow" x="-100%" y="-100%" width="300%" height="300%">'
-            f'<feGaussianBlur stdDeviation="{glow_strength:.2f}"/></filter>'
+            f'<feGaussianBlur stdDeviation="{cfg.glow_strength:.2f}"/></filter>'
         )
         svg.append("  </defs>")
+    atom_defs_index = len(svg)
 
-    # Cache definitions only when a circle requests its fill. Interlock
-    # polygons use their own position-anchored gradients below.
-    atom_material_ids: dict[tuple, str] = {}
-    atom_material_defs: list[str] = []
-    _atom_defs_index = len(svg)
+    # --- Back layers: convex hull, unit cell box, z-sorted surface overlays ---
+    svg.extend(_convex_hull_svg(ctx, bonds))
+    svg.extend(_cell_box_svg(ctx))
+    overlays = _build_depth_overlays(ctx, svg, mesh_sw, mesh_inner_sw)
+    overlay_idx = 0
 
-    # --- Convex hull facets (low-alpha plane behind molecule) ---
-    if cfg.show_convex_hull:
-        palette = [resolve_color(c) for c in cfg.hull_colors]
-        hull_color_hex = palette[0]
-        per_color: list[str] | None = None
-
-        _raw_idx = cfg.hull_atom_indices
-        subsets = normalize_hull_subsets(_raw_idx) if _raw_idx is not None else None
-
-        if subsets:
-            all_facets: list[tuple[np.ndarray, float]] = []
-            subset_indices: list[int] = []
-            for idx, subset in enumerate(subsets):
-                if cfg.hull_ordered:
-                    valid = [i for i in subset if 0 <= i < n]
-                    sub_facets = get_ring_facets(pos, valid)
-                else:
-                    include_mask = np.zeros(n, dtype=bool)
-                    for i in subset:
-                        if 0 <= i < n:
-                            include_mask[i] = True
-                    sub_facets = get_silhouette_polygon(pos, include_mask)
-                all_facets.extend(sub_facets)
-                subset_indices.extend([idx] * len(sub_facets))
-            facets = all_facets
-            # Per-subset colors (cycling palette)
-            if subset_indices:
-                with_idx = list(zip(all_facets, subset_indices, strict=True))
-                with_idx.sort(key=lambda x: x[0][1])
-                sorted_facets = [f for f, _ in with_idx]
-                indices_sorted = [si for _, si in with_idx]
-                per_color = [palette[i % len(palette)] for i in indices_sorted]
-                facets = sorted_facets
-        elif subsets is None:
-            # No indices specified — use all heavy (non-H, non-dummy) atoms
-            include_mask = np.array([s not in ("*", "H") for s in symbols]) if n > 0 else None
-            facets = get_silhouette_polygon(pos, include_mask)
-        else:
-            # Empty indices list — no hull
-            facets = []
-
-        if facets:
-            svg.extend(
-                hull_facets_svg(
-                    facets,
-                    hull_color_hex,
-                    cfg.hull_opacity,
-                    scale,
-                    cx,
-                    cy,
-                    canvas_w,
-                    canvas_h,
-                    per_facet_color_hex=per_color,
-                )
-            )
-
-        # Non-bond hull edges (1-skeleton) — darkened shade of the hull fill
-        if cfg.show_hull_edges:
-            bond_pairs = {(i, j) for i, j, _ in bonds}
-            # Each entry: ((ni, nj), mid_z, edge_color)
-            hull_edges_with_z: list[tuple[tuple[int, int], float, str]] = []
-            if subsets:
-                for sidx, subset in enumerate(subsets):
-                    sub_color = _hull_edge_stroke(palette[sidx % len(palette)])
-                    if cfg.hull_ordered:
-                        valid = [i for i in subset if 0 <= i < n]
-                        edges = get_ring_edges(valid)
-                    else:
-                        include_mask = np.zeros(n, dtype=bool)
-                        for i in subset:
-                            if 0 <= i < n:
-                                include_mask[i] = True
-                        edges = get_convex_hull_edges_silhouette(pos, include_mask)
-                    for ni, nj in edges:
-                        if (ni, nj) not in bond_pairs:
-                            mid_z = (pos[ni][2] + pos[nj][2]) / 2.0
-                            hull_edges_with_z.append(((ni, nj), mid_z, sub_color))
-            elif subsets is None:
-                include_mask = np.array([s not in ("*", "H") for s in symbols]) if n > 0 else None
-                edge_hex = _hull_edge_stroke(hull_color_hex)
-                for ni, nj in get_convex_hull_edges_silhouette(pos, include_mask):
-                    if (ni, nj) not in bond_pairs:
-                        mid_z = (pos[ni][2] + pos[nj][2]) / 2.0
-                        hull_edges_with_z.append(((ni, nj), mid_z, edge_hex))
-            hull_edges_with_z.sort(key=lambda x: x[1])
-            hull_lw = max(bw * cfg.hull_edge_width_ratio, 1.0)
-            for (ni, nj), _, edge_color in hull_edges_with_z:
-                x1, y1 = project_point(pos[ni], scale, cx, cy, canvas_w, canvas_h)
-                x2, y2 = project_point(pos[nj], scale, cx, cy, canvas_w, canvas_h)
-                svg.append(
-                    f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                    f'stroke="{edge_color}" stroke-width="{hull_lw:.1f}" stroke-linecap="round" '
-                    f'stroke-opacity="{cfg.hull_opacity:.3f}"/>'
-                )
-
-    # --- Vector arrows: prepare for z-interleaved drawing ---
-    # Vectors are drawn just before the atom at their depth in the back-to-front
-    # loop below, so each shaft is covered by its own atom while still being
-    # occluded by any atoms closer to the viewer.
-    # Heads protruding in front of their host are redrawn after the atoms.
-    _vec_lw = max(bw * 0.6, 1.5) if cfg.vectors else 0.0
-    _fs_vec = fs_label * 1.2 if cfg.vectors else 0.0
-    # Back-to-front order (ascending z, matching z_order convention)
-    _pending_vecs = sorted(range(len(cfg.vectors)), key=lambda vi: _vec_origins[vi][2]) if cfg.vectors else []
-    _pv_pos = 0  # pointer into _pending_vecs
-    _vec_depth_tolerance = 0.0
-
-    # Test each head against its host's already-bound physical radius.
-    _vec_tip3d: list = []
-    _vec_tail3d: list = []
-    _vec_head_front: list[bool] = []
-    if cfg.vectors:
-        # Atom batches and arrow points can round differently under one pose.
-        # Resolve numerical depth ties here; fixed arrow origins remain fixed.
-        _vec_depth_tolerance = (
-            32 * np.finfo(float).eps * max(np.abs(pos).max(initial=1.0), np.abs(_vec_origins).max(initial=1.0))
+    # --- Prepare z-interleaved vector arrows ---
+    vec_origins = np.array([va.origin for va in cfg.vectors], dtype=float) if cfg.vectors else np.full((0, 3), np.nan)
+    vec_lw = max(bw * 0.6, 1.5) if cfg.vectors else 0.0
+    fs_vec = fs_label * 1.2 if cfg.vectors else 0.0
+    pending_vecs = sorted(range(len(cfg.vectors)), key=lambda vi: vec_origins[vi][2]) if cfg.vectors else []
+    pv_pos = 0
+    vec_depth_tol = (
+        32 * np.finfo(float).eps * max(np.abs(pos).max(initial=1.0), np.abs(vec_origins).max(initial=1.0))
+        if cfg.vectors
+        else 0.0
+    )
+    vec_tail3d: list[np.ndarray] = []
+    vec_tip3d: list[np.ndarray] = []
+    vec_head_front: list[bool] = []
+    for vi, va in enumerate(cfg.vectors):
+        tail3d, tip3d = vector_segment(va, cfg.vector_scale)
+        vec_tail3d.append(tail3d)
+        vec_tip3d.append(tip3d)
+        host_ai = (
+            va.host_atom if va.host_atom is not None else int(np.argmin(np.linalg.norm(pos - vec_origins[vi], axis=1)))
         )
-        for vi in range(len(cfg.vectors)):
-            va = cfg.vectors[vi]
-            tail3d, tip3d = vector_segment(va, cfg.vector_scale)
-            _vec_tip3d.append(tip3d)
-            _vec_tail3d.append(tail3d)
-            # Resolve host atom: use the prescribed index when available (atom-index
-            # origin from JSON), otherwise fall back to a nearest-neighbour search.
-            if va.host_atom is not None:
-                host_ai = va.host_atom
-            else:
-                host_ai = int(np.argmin(np.linalg.norm(pos - _vec_origins[vi], axis=1)))
-            host_z = pos[host_ai][2]
-            host_r = radii[host_ai]
-            # Tip protrudes in front when tip_z > host_z + host_r
-            _vec_head_front.append(bool(tip3d[2] > host_z + host_r))
+        vec_head_front.append(bool(tip3d[2] > pos[host_ai][2] + radii[host_ai]))
 
-    # --- Unit cell box (12 edges, drawn before atoms so bonds/atoms render on top) ---
-    if cfg.cell_data is not None and cfg.show_cell:
-        lat = cfg.cell_data.lattice
-        a_vec, b_vec, c_vec = lat[0], lat[1], lat[2]
-        orig3d = cfg.cell_data.cell_origin
-        # 8 vertices indexed by (i,j,k)
-        verts: dict[tuple[int, int, int], tuple[float, float]] = {}
-        for i, j, k in itertools.product((0, 1), repeat=3):
-            p3d = orig3d + i * a_vec + j * b_vec + k * c_vec
-            verts[(i, j, k)] = project_point(p3d, scale, cx, cy, canvas_w, canvas_h)
-        # 12 edges: 4 along each axis direction
-        cell_lw = cfg.cell_line_width * scale_ratio
-        cell_dash = f"{cell_lw * 2.5:.1f},{cell_lw * 3.0:.1f}"
-        svg.append("  <!-- cell box -->")
-        # Edges along a (vary i, fix j,k)
-        for j, k in itertools.product((0, 1), repeat=2):
-            x1, y1 = verts[(0, j, k)]
-            x2, y2 = verts[(1, j, k)]
-            svg.append(
-                f'  <line class="cell-edge" x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{cfg.cell_color}" stroke-width="{cell_lw:.1f}" '
-                f'stroke-dasharray="{cell_dash}" stroke-linecap="round"/>'
-            )
-        # Edges along b (vary j, fix i,k)
-        for i, k in itertools.product((0, 1), repeat=2):
-            x1, y1 = verts[(i, 0, k)]
-            x2, y2 = verts[(i, 1, k)]
-            svg.append(
-                f'  <line class="cell-edge" x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{cfg.cell_color}" stroke-width="{cell_lw:.1f}" '
-                f'stroke-dasharray="{cell_dash}" stroke-linecap="round"/>'
-            )
-        # Edges along c (vary k, fix i,j)
-        for i, j in itertools.product((0, 1), repeat=2):
-            x1, y1 = verts[(i, j, 0)]
-            x2, y2 = verts[(i, j, 1)]
-            svg.append(
-                f'  <line class="cell-edge" x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{cfg.cell_color}" stroke-width="{cell_lw:.1f}" '
-                f'stroke-dasharray="{cell_dash}" stroke-linecap="round"/>'
-            )
-
-    # Surface overlays (NCI patches, pore spheres, MO lobes) share one z-sorted
-    # queue so each item interleaves with atoms at its own depth.  Drained
-    # back-to-front in the atom loop.
-    _overlays: list[tuple[float, list[str]]] = []
-    _overlay_idx = 0
-
-    if cfg.nci_contours is not None:
-        from xyzrender.nci import nci_lobe_svg_items, nci_static_svg_defs
-
-        if cfg.nci_contours.raster_png:
-            svg.extend(nci_static_svg_defs(cfg.nci_contours, scale, cx, cy, canvas_w, canvas_h))
-        _overlays.extend(
-            nci_lobe_svg_items(
-                cfg.nci_contours,
-                cfg.surface_opacity,
-                scale,
-                cx,
-                cy,
-                canvas_w,
-                canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=_mesh_sw,
-                mesh_inner_width=_mesh_inner_sw,
-            )
-        )
-
-    # --- Pore volume spheres (z-interleaved) ---
-    # Uses cfg.pore_node_ids: list of node-ID lists per pore.
-    # Centroid + radius computed from oriented positions (post-PCA).
-    if cfg.pore_spheres and cfg.pore_node_ids:
-        from xyzrender.hull import pore_size_colors
-
-        fp_colors = pore_size_colors(cfg.pore_node_ids, graph)
-        # Use fingerprint colours only when multiple distinct pore types exist.
-        # Otherwise use the configured pore sphere colour.
-        if len(set(fp_colors)) > 1:
-            pore_colors = fp_colors
-        else:
-            pore_colors = [cfg.pore_sphere_color] * len(cfg.pore_node_ids)
-        _pore_grad_cache: dict[str, str] = {}
-        svg.append("  <defs>")
-        for hex_color in set(pore_colors):
-            base = Color.from_hex(hex_color)
-            dark = base.darken(
-                strength=cfg.vdw_gradient_strength,
-                hue_shift_factor=cfg.hue_shift_factor,
-                light_shift_factor=cfg.light_shift_factor,
-                saturation_shift_factor=cfg.saturation_shift_factor,
-            )
-            gid = f"pore_{hex_color[1:]}"
-            _pore_grad_cache[hex_color] = gid
-            svg.append(
-                f'    <radialGradient id="{gid}" cx=".5" cy=".5" fx=".33" fy=".33" r=".66">'
-                f'<stop offset="0%" stop-color="{base.hex}"/>'
-                f'<stop offset="100%" stop-color="{dark.hex}"/>'
-                f"</radialGradient>"
-            )
-        svg.append("  </defs>")
-        for pidx, node_ids in enumerate(cfg.pore_node_ids):
-            # Use true centroids/radii when available (accurate coarse-grain positions).
-            # Fall back to node-mean for backwards compatibility.
-            if cfg.pore_centroids and cfg.pore_radii and pidx < len(cfg.pore_centroids):
-                centroid = np.array(cfg.pore_centroids[pidx])
-                radius = cfg.pore_radii[pidx]
-            else:
-                valid = [i for i in node_ids if 0 <= i < n]
-                if len(valid) < 3:
-                    continue
-                ring_pos = pos[valid]
-                centroid = ring_pos.mean(axis=0)
-                dists = np.linalg.norm(ring_pos - centroid, axis=1)
-                radius = float(dists.min()) * 0.7
-            sx, sy = project_point(centroid, scale, cx, cy, canvas_w, canvas_h)
-            sr = radius * scale
-            z_depth = float(centroid[2])
-            gid = _pore_grad_cache[pore_colors[pidx]]
-            sphere_svg = [
-                f'  <circle cx="{sx:.1f}" cy="{sy:.1f}" r="{sr:.1f}" '
-                f'fill="url(#{gid})" fill-opacity="{cfg.pore_sphere_opacity:.2f}" stroke="none"/>'
-            ]
-            _overlays.append((z_depth, sphere_svg))
-
-    # --- MO orbital lobes (z-interleaved) ---
-    if cfg.mo_contours is not None:
-        # Each lobe resolves its queue-z against the atoms it overlaps in 2D
-        # (see :func:`_lobe_effective_z`); fog z-range matches the atom loop's.
-        _mo_fog_z_front = float(pos[:, 2].max())
-        _mo_fog_z_range = float(max(pos[:, 2].max() - pos[:, 2].min(), 1e-6))
-        _overlays.extend(
-            mo_lobe_svg_items(
-                cfg.mo_contours,
-                cfg.surface_opacity,
-                scale,
-                cx,
-                cy,
-                canvas_w,
-                canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=_mesh_sw,
-                mesh_inner_width=_mesh_inner_sw,
-                flat=cfg.flat_mo,
-                outline_width=cfg.mo_outline_width * scale_ratio,
-                outline_color=cfg.mo_outline_color,
-                atom_pos=pos,
-                atom_radii=radii,
-                fog_enabled=cfg.fog,
-                fog_strength=cfg.fog_strength,
-                fog_col=fog_col,
-                fog_z_front=_mo_fog_z_front,
-                fog_z_range=_mo_fog_z_range,
-            )
-        )
-
-    # Stable sort preserves insertion order for ties, so internally-z-sorted
-    # NCI items stay coherent against MO / pore items at the same depth.
-    _overlays.sort(key=lambda x: x[0])
-
-    def _drain_overlays(next_z: float) -> None:
-        nonlocal _overlay_idx
-        while _overlay_idx < len(_overlays) and _overlays[_overlay_idx][0] < next_z:
-            svg.extend(_overlays[_overlay_idx][1])
-            _overlay_idx += 1
-
-    # Interleaved z-order: for each atom, render it then its bonds to deeper atoms
-
-    # Cylinder shading: cache gradient colours and counter for unique IDs
-    _bs_counter = itertools.count()
-    _shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]] = {}
-    # Deferred atom layers: draw all edges first, then place nodes on top for a
-    # clean diagram-like aesthetic (enabled by atoms_above_bonds).
-    _deferred_atom_layers: list[str] = []
-    # Bond edge stroke: a wider shadow line behind each bond, collected into a
-    # deferred layer inserted at the base of the molecule group.
-    _bond_outline_layer: list[str] = []
-    _atoms_above = any(style.atoms_above_bonds for style in atom_styles)
-
-    def _shaded_stroke(color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade_cfg):
-        """Return an SVG stroke value — flat colour or perpendicular gradient.
-
-        When *shade_cfg* is not None, creates a cylinder-shading gradient using
-        ``get_gradient_colors`` (same system as atom radial gradients) and
-        returns ``url(#id)``.  Otherwise returns the plain hex colour.
-        """
-        if shade_cfg is None:
-            return color_hex
-        key = (
-            color_hex,
-            shade_cfg.bond_gradient_strength,
-            shade_cfg.hue_shift_factor,
-            shade_cfg.light_shift_factor,
-            shade_cfg.saturation_shift_factor,
-        )
-        if key not in _shade_color_cache:
-            hi, _me, lo = get_gradient_colors(
-                Color.from_str(color_hex), shade_cfg, strength=shade_cfg.bond_gradient_strength
-            )
-            _shade_color_cache[key] = (hi.hex, lo.hex)
-        hi_hex, lo_hex = _shade_color_cache[key]
-        sid = f"bs{next(_bs_counter)}"
-        half = w * 0.5
-        mx, my = (lx1 + lx2) / 2, (ly1 + ly2) / 2
-        gx1, gy1 = mx - lpx * half, my - lpy * half
-        gx2, gy2 = mx + lpx * half, my + lpy * half
-        # 3-stop gradient: lo → hi → lo  (symmetric cylinder shading —
-        # specular highlight at centre, dark edges)
-        svg.append(
-            f'  <defs><linearGradient id="{sid}" x1="{gx1:.1f}" y1="{gy1:.1f}" '
-            f'x2="{gx2:.1f}" y2="{gy2:.1f}" gradientUnits="userSpaceOnUse">'
-            f'<stop offset="0%" stop-color="{lo_hex}"/>'
-            f'<stop offset="50%" stop-color="{hi_hex}"/>'
-            f'<stop offset="100%" stop-color="{lo_hex}"/>'
-            f"</linearGradient></defs>"
-        )
-        return f"url(#{sid})"
-
-    def _bond_line(lx1, ly1, lx2, ly2, w, color_hex, lpx, lpy, shade_cfg, op_attr, dash=""):
-        """Emit a single bond line — flat or cylinder-shaded."""
-        stroke = _shaded_stroke(color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade_cfg)
-        svg.append(
-            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-        )
-
-    def _element_line(
-        lx1,
-        ly1,
-        lx2,
-        ly2,
-        w,
-        ci_hex,
-        cj_hex,
-        ri,
-        rj,
-        lpx,
-        lpy,
-        *,
-        fog_enabled,
-        fi,
-        fj,
-        shade_cfg,
-        op_attr,
-        dash="",
-    ):
-        """Emit a half-bond split line with element colouring.
-
-        *ri*, *rj* are raw VdW radii for radius-weighted midpoint.
-        Each half is individually cylinder-shaded when *shade_cfg* is set.
-        """
-        avg_fog = (fi + fj) / 2
-        c1 = blend_fog(ci_hex, fog_col, avg_fog) if fog_enabled else ci_hex
-        c2 = blend_fog(cj_hex, fog_col, avg_fog) if fog_enabled else cj_hex
-        # Skip split when both endpoints are the same colour (e.g. C-C bonds)
-        if c1 == c2:
-            _bond_line(lx1, ly1, lx2, ly2, w, c1, lpx, lpy, shade_cfg, op_attr, dash)
-        else:
-            t = ri / (ri + rj) if (ri + rj) > 0 else 0.5
-            # Keep dashed stroke continuity (e.g. aromatic dashed side) by using
-            # one line with a hard-stop gradient at the endpoint split ratio.
-            if dash:
-                sid = f"be{next(_bs_counter)}"
-                off = max(0.0, min(100.0, 100.0 * t))
-                svg.append(
-                    f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
-                    f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
-                    f'<stop offset="0%" stop-color="{c1}"/>'
-                    f'<stop offset="{off:.4f}%" stop-color="{c1}"/>'
-                    f'<stop offset="{off:.4f}%" stop-color="{c2}"/>'
-                    f'<stop offset="100%" stop-color="{c2}"/>'
-                    f"</linearGradient></defs>"
-                )
-                svg.append(
-                    f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                    f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-                )
-            else:
-                xm = lx1 + (lx2 - lx1) * t
-                ym = ly1 + (ly2 - ly1) * t
-                _bond_line(lx1, ly1, xm, ym, w, c1, lpx, lpy, shade_cfg, op_attr, dash)
-                _bond_line(xm, ym, lx2, ly2, w, c2, lpx, lpy, shade_cfg, op_attr, dash)
-
-    def _emit_line(
-        lx1,
-        ly1,
-        lx2,
-        ly2,
-        w,
-        color_hex,
-        lpx,
-        lpy,
-        *,
-        shade,
-        op_attr,
-        dash,
-        by_element,
-        ci_hex,
-        cj_hex,
-        ri_vdw,
-        rj_vdw,
-        fi,
-        fj,
-        stroke_i,
-        stroke_j,
-        stroke_w,
-        phase="both",
-    ):
-        """Dispatch a single bond line — element-coloured or uniform.
-
-        ``phase``: ``"both"`` → outline to back-layer + fill inline;
-        ``"outline"`` or ``"fill"`` → only that part, inline.  Outline is
-        a wider round-capped line at the same endpoints as the fill.
-        """
-        emit_outline = phase != "fill" and stroke_i and stroke_w > 0
-        if emit_outline:
-            stroke = stroke_i
-            if stroke_j and stroke_j != stroke_i:
-                sid = f"bo{next(_bs_counter)}"
-                svg.append(
-                    f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
-                    f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
-                    f'<stop offset="0%" stop-color="{stroke_i}"/>'
-                    f'<stop offset="100%" stop-color="{stroke_j}"/>'
-                    f"</linearGradient></defs>"
-                )
-                stroke = f"url(#{sid})"
-            ow = w + 2 * stroke_w
-            line = (
-                f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-            )
-            if phase == "both":
-                _bond_outline_layer.append(line)
-            else:
-                svg.append(line)
-        if phase == "outline":
-            return
-        if by_element:
-            _element_line(
-                lx1,
-                ly1,
-                lx2,
-                ly2,
-                w,
-                ci_hex,
-                cj_hex,
-                ri_vdw,
-                rj_vdw,
-                lpx,
-                lpy,
-                fog_enabled=cfg.fog,
-                fi=fi,
-                fj=fj,
-                shade_cfg=shade,
-                op_attr=op_attr,
-                dash=dash,
-            )
-        else:
-            _bond_line(lx1, ly1, lx2, ly2, w, color_hex, lpx, lpy, shade, op_attr, dash)
-
-    def add_bond(
-        ai,
-        aj,
-        attrs: BondAppearance,
-        geometry: tuple[float, float, float, float, float, float] | None,
-        *,
-        phase: str = "both",
-    ):
-        """Draw a resolved edge; only projection and glyph geometry happen here."""
-        bo, style, opacity = attrs.order, attrs.style, attrs.opacity
-        bcfg = attrs.config
-        color_override = attrs.color
-        _bw = attrs.width * scale_ratio
-        _gap = bcfg.bond_gap * _bw
-        _bond_color = attrs.color if attrs.color is not None else bcfg.bond_color
-        _stroke_color = attrs.outline_color
-        _stroke_width = attrs.outline_width * scale_ratio
-        _scfg = bcfg if bcfg.bond_gradient else None
-
-        if bcfg.skeletal_style:
-            skeletal_bond_svg(
-                svg,
-                ai,
-                aj,
-                bo,
-                style,
-                opacity,
-                pos=pos,
-                symbols=symbols,
-                radii=radii,
-                bw=_bw,
-                gap=_gap,
-                fs_label=fs_label,
-                scale=scale,
-                cx=cx,
-                cy=cy,
-                canvas_w=canvas_w,
-                canvas_h=canvas_h,
-                fog_f=fog_f,
-                fog_col=fog_col,
-                fog_enabled=cfg.fog,
-                bond_color=_bond_color,
-                color_override=color_override,
-                aromatic_rings=aromatic_rings,
-            )
-            return
-
-        if geometry is None:
-            return
-        x1, y1, x2, y2, px, py = geometry
-
-        by_element = color_override is None
-        ci_hex = cj_hex = color = ""
-        if by_element:
-            ci_hex = _bond_endpoint_hex[ai]
-            cj_hex = _bond_endpoint_hex[aj]
-        else:
-            color = color_override if color_override is not None else _bond_color
-            if cfg.fog:
-                color = blend_fog(color, fog_col, (fog_f[ai] + fog_f[aj]) / 2)
-
-        op_attr = f' opacity="{opacity:.2f}"' if opacity < 1.0 else ""
-
-        # Per-bond args shared by every _emit_line call
-        _fi = fog_f[ai]
-        _fj = fog_f[aj]
-        _ri_vdw = raw_vdw[ai]
-        _rj_vdw = raw_vdw[aj]
-        _si = _stroke_color
-        _sj = _stroke_color
-        if _stroke_color and cfg.fog:
-            _si = blend_fog(_stroke_color, fog_col, _fi)
-            _sj = blend_fog(_stroke_color, fog_col, _fj)
-
-        segments = []
-        if style == BondStyle.DASHED:
-            _dm, _gm = bcfg.ts_dash
-            dd, gg = _bw * _dm, _bw * _gm
-            dash = f' stroke-dasharray="{dd:.1f},{gg:.1f}"'
-            segments.append((x1, y1, x2, y2, _bw * bcfg.ts_width, None, dash))
-        elif style == BondStyle.DOTTED:
-            _dm, _gm = bcfg.nci_dash
-            dd, gg = _bw * _dm, _bw * _gm
-            dash = f' stroke-dasharray="{dd:.1f},{gg:.1f}"'
-            segments.append((x1, y1, x2, y2, _bw * bcfg.nci_width, None, dash))
-        elif 1.3 < bo < 1.7:
-            side = ring_side(pos, ai, aj, aromatic_rings, x1, y1, x2, y2, px, py, scale, cx, cy, canvas_w, canvas_h)
-            w = _bw * 0.7
-            for ib in [-1, 1]:
-                ox, oy = px * ib * _gap, py * ib * _gap
-                dash = f' stroke-dasharray="{w * 1.0:.1f},{w * 2.0:.1f}"' if ib == side else ""
-                segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, _scfg if not dash else None, dash))
-        else:
-            nb = max(1, round(bo))
-            w = _bw if nb == 1 else _bw * 0.7
-            for ib in range(-nb + 1, nb, 2):
-                ox, oy = px * ib * _gap, py * ib * _gap
-                segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, _scfg, ""))
-
-        for lx1, ly1, lx2, ly2, w, shade, dash in segments:
-            _emit_line(
-                lx1,
-                ly1,
-                lx2,
-                ly2,
-                w,
-                color,
-                px,
-                py,
-                shade=shade,
-                op_attr=op_attr,
-                dash=dash,
-                by_element=by_element,
-                ci_hex=ci_hex,
-                cj_hex=cj_hex,
-                ri_vdw=_ri_vdw,
-                rj_vdw=_rj_vdw,
-                fi=_fi,
-                fj=_fj,
-                stroke_i=_si,
-                stroke_j=_sj,
-                stroke_w=_stroke_width,
-                phase=phase,
-            )
-
-    # Project canonical edge directions once, then schedule each edge at its
-    # back atom. Outline and fill consume the same depth-ordered schedule.
-    bond_schedule: dict[
-        int, list[tuple[int, BondAppearance, tuple[float, float, float, float, float, float] | None, str]]
-    ] = {}
-    if bonds:
-        _bi = np.array([i for i, _, _ in bonds])
-        _bj = np.array([j for _, j, _ in bonds])
-        # Vectorized 3D geometry
-        _rij = pos[_bj] - pos[_bi]  # (nb, 3)
-        _dist = np.sqrt((_rij * _rij).sum(axis=1))  # (nb,)
-        _valid = _dist > 1e-6
-        _d = np.zeros_like(_rij)
-        _d[_valid] = _rij[_valid] / _dist[_valid, None]
-        _ri = radii[_bi]
-        _rj = radii[_bj]
-        _start = pos[_bi] + _d * (_ri * 0.9)[:, None]
-        _end = pos[_bj] - _d * (_rj * 0.9)[:, None]
-        _dot_check = ((_end - _start) * _d).sum(axis=1)
-        _valid &= _dot_check > 0
-        # Vectorized 2D projection
-        _sx = canvas_w / 2 + scale * (_start[:, 0] - cx)
-        _sy = canvas_h / 2 - scale * (_start[:, 1] - cy)
-        _ex = canvas_w / 2 + scale * (_end[:, 0] - cx)
-        _ey = canvas_h / 2 - scale * (_end[:, 1] - cy)
-        _ddx = _ex - _sx
-        _ddy = _ey - _sy
-        _ln = np.sqrt(_ddx * _ddx + _ddy * _ddy)
-        _valid &= _ln >= 1
-        _ppx = np.zeros_like(_ln)
-        _ppy = np.zeros_like(_ln)
-        _ppx[_valid] = -_ddy[_valid] / _ln[_valid]
-        _ppy[_valid] = _ddx[_valid] / _ln[_valid]
-        for k, (first, second, attrs) in enumerate(bonds):
-            if first == second or first in hidden or second in hidden or attrs.opacity < 0.01:
-                continue
-            g = (
-                (float(_sx[k]), float(_sy[k]), float(_ex[k]), float(_ey[k]), float(_ppx[k]), float(_ppy[k]))
-                if _valid[k]
-                else None
-            )
-            back, front = first, second
-            if _z_rank[first] > _z_rank[second]:
-                back, front = second, first
-                if g is not None:
-                    x1, y1, x2, y2, px, py = g
-                    g = (x2, y2, x1, y1, -px, -py)
-            # Discs split outline/fill around the atom; skeletal glyphs run once.
-            fill_phase = (
-                "fill"
-                if not attrs.config.skeletal_style and atoms[first].atom_scale > 0 and atoms[second].atom_scale > 0
-                else "both"
-            )
-            bond_schedule.setdefault(back, []).append((front, attrs, g, fill_phase))
-        for outgoing in bond_schedule.values():
-            outgoing.sort(key=lambda bond: _z_rank[bond[0]])
-
-    _molecule_insert_idx = len(svg)
-
-    # Interlocking primary atom spheres (--config vdw): pre-compute the
-    # visibility polygon for each atom that 2D-overlaps a neighbour.  Atoms
-    # with no overlap stay None and emit as plain <circle>.
-    _atom_polys: list[np.ndarray | None] | None = None
+    # --- Main depth-sorted molecule loop ---
+    bond_schedule = _schedule_bonds(ctx, bonds, z_rank, hidden)
+    molecule_insert_idx = len(svg)
+    deferred_atom_layers: list[str] = []
+    atom_polys: list[np.ndarray | None] | None = None
     if cfg.atom_interlocking and n > 0:
-        _il_radii = radii.copy()
+        il_radii = radii.copy()
         if hidden:
-            _il_radii[list(hidden)] = 0.0
-        _atom_polys = compute_interlock_polygons(pos, _il_radii, samples=cfg.vdw_interlock_samples)
+            il_radii[list(hidden)] = 0.0
+        atom_polys = compute_interlock_polygons(pos, il_radii, samples=cfg.vdw_interlock_samples)
+
     for ai in z_order:
-        # Flush all vectors whose origin depth <= this atom's depth.  The hidden
-        # check is intentionally after the flush so hidden atoms still act as
-        # depth markers, keeping vector z-ordering correct.
-        while (
-            _pv_pos < len(_pending_vecs)
-            and _vec_origins[_pending_vecs[_pv_pos]][2] <= pos[ai][2] + _vec_depth_tolerance
-        ):
-            vi = _pending_vecs[_pv_pos]
+        # Flush vectors behind this atom even if hidden (preserves depth markers).
+        while pv_pos < len(pending_vecs) and vec_origins[pending_vecs[pv_pos]][2] <= pos[ai][2] + vec_depth_tol:
+            vi = pending_vecs[pv_pos]
             va = cfg.vectors[vi]
-            if not va.draw_on_top:
-                # Interleaved: draw shaft now, head later if front-protruding
-                _fs = (va.font_size * scale_ratio) if va.font_size is not None else _fs_vec
-                _lw = (va.width * scale_ratio) if va.width is not None else _vec_lw
-                _draw_arrow_svg(
-                    svg,
-                    _vec_tail3d[vi],
-                    _vec_tip3d[vi],
-                    va.color,
-                    va.label,
-                    _lw,
-                    _fs,
-                    scale,
-                    cx,
-                    cy,
-                    canvas_w,
-                    canvas_h,
-                    draw_head=not _vec_head_front[vi],
-                )
-            _pv_pos += 1
+            pv_pos += 1
+            if va.draw_on_top:
+                continue
+            fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
+            lw = (va.width * scale_ratio) if va.width is not None else vec_lw
+            _draw_arrow_svg(
+                svg,
+                vec_tail3d[vi],
+                vec_tip3d[vi],
+                va.color,
+                va.label,
+                lw,
+                fs,
+                scale,
+                cx,
+                cy,
+                canvas_w,
+                canvas_h,
+                draw_head=not vec_head_front[vi],
+            )
 
         if ai in hidden:
             continue
 
-        # Drain surface overlays (NCI / pore / MO) that belong behind this atom
-        if _overlays:
-            _drain_overlays(float(pos[ai][2]))
+        while overlay_idx < len(overlays) and overlays[overlay_idx][0] < float(pos[ai][2]):
+            svg.extend(overlays[overlay_idx][1])
+            overlay_idx += 1
 
-        is_image = _is_image[ai]
-        _outgoing_bonds = bond_schedule.get(ai, ())
-
-        # Phase 1 — outlines first; atom disc next will mask the central join.
-        for aj_int, battrs, geometry, fill_phase in _outgoing_bonds:
+        outgoing_bonds = bond_schedule.get(ai, ())
+        # Phase 1 — bond outlines behind atom disc.
+        for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
             if fill_phase == "fill" and battrs.outline_color and battrs.outline_width > 0:
-                add_bond(ai, aj_int, battrs, geometry, phase="outline")
+                _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
 
-        xi, yi = _px[ai], _py[ai]
-        atom_op = atoms[ai].opacity
-        op_attr_atom = f' opacity="{atom_op:.2f}"' if atom_op < 1.0 else ""
+        _paint_atom(ctx, svg, ai, atom_polys, deferred_atom_layers)
 
-        # Atom graphics / labels — per-atom config for style regions.
-        # NCI centroid nodes ("*") are structural overlays — always use the
-        # base config so they stay visible regardless of region styling.
-        acfg = atom_styles[ai]
-        _atom_layer_start = len(svg)
-        if acfg.skeletal_style:
-            if not is_image:
-                skeletal_atom_svg(
-                    svg,
-                    ai,
-                    xi,
-                    yi,
-                    symbols=symbols,
-                    colors=colors,
-                    fs_label=fs_label,
-                    fog_enabled=cfg.fog,
-                    fog_col=fog_col,
-                    fog_f=fog_f,
-                    label_color_override=acfg.skeletal_label_color,
-                )
-        else:
-            # Atom circle (gradient or flat fill).  When this atom has an
-            # interlock polygon (overlaps a neighbour in 2D), the main fill
-            # is a <polygon>; otherwise a <circle>.  Glow stays a circle —
-            # it's a blurred background, not a hard silhouette.
-            dof_attr = f' filter="url(#dof{dof_buckets[ai]})"' if cfg.dof else ""
-            _poly_xy = _atom_polys[ai] if _atom_polys is not None else None
-            glyph_radius, glyph_stroke, _stroke_atom, _grad_ai = _atom_glyph(
-                graph.nodes[ai], cfg, ref_scale, has_solid_bond=ai in _has_solid_bond, interlocked=_poly_xy is not None
-            )
-            _r_px, _sw_ai = glyph_radius * scale, glyph_stroke * scale_ratio
-            if _poly_xy is not None:
-                _pxs = canvas_w / 2 + scale * (_poly_xy[:, 0] - cx)
-                _pys = canvas_h / 2 - scale * (_poly_xy[:, 1] - cy)
-                _pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(_pxs, _pys, strict=True))
-                _shape_geom = f'<polygon points="{_pts_str}"'
-            else:
-                _shape_geom = f'<circle cx="{xi:.1f}" cy="{yi:.1f}" r="{_r_px:.1f}"'
+        # Phase 2 — bond fills on top of atom disc.
+        for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
+            _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=fill_phase)
 
-            if ai in glow_indices:
-                _glow_fill = colors[ai].blend(WHITE, acfg.atom_wash).hex if acfg.atom_wash > 0 else _color_hex[ai]
-                if cfg.fog:
-                    _glow_fill = blend_fog(_glow_fill, fog_col, fog_f[ai])
-                svg.append(
-                    f'  <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{_r_px:.1f}" '
-                    f'fill="{_glow_fill}" filter="url(#glow)"{op_attr_atom}/>'
-                )
-            if _grad_ai and acfg.gradient == "bands" and _poly_xy is not None:
-                fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if cfg.fog else _stroke_atom
-                svg.append(
-                    "  "
-                    + _banded_polygon_svg(
-                        np.column_stack((_pxs, _pys)),
-                        _r_px,
-                        get_band_colors(colors[ai], acfg, acfg.atom_gradient_strength),
-                        stroke_attr=f' stroke="{fs_atom}" stroke-width="{_sw_ai:.1f}"' if _sw_ai > 0 else "",
-                        group_attr=op_attr_atom + dof_attr,
-                        fog_color=fog_col if cfg.fog else None,
-                        fog_factor=fog_f[ai] if cfg.fog else 0.0,
-                    )
-                )
-            elif _grad_ai:
-                # Inline gradient def when no shared def exists for this atom:
-                # interlock polygons (anchored at sphere centre, not the
-                # polygon's bounding box), or tube/wire dot fallbacks promoted
-                # to gradient without cfg.gradient being set.
-                if _poly_xy is not None or not acfg.gradient:
-                    stops = _sphere_gradient_stops(
-                        colors[ai],
-                        acfg,
-                        acfg.atom_gradient_strength,
-                        user_space=True,
-                        fog_color=fog_col if cfg.fog else None,
-                        fog_factor=fog_f[ai] if cfg.fog else 0.0,
-                    )
-                    grad_id = f"p{ai}"
-                    svg.append("  " + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, _r_px)))
-                    fs_atom = blend_fog(_stroke_atom, fog_col, fog_f[ai]) if cfg.fog else _stroke_atom
-                else:
-                    fog_amount = fog_f[ai] if cfg.fog else 0.0
-                    key = (
-                        _color_hex[ai],
-                        acfg.hue_shift_factor,
-                        acfg.light_shift_factor,
-                        acfg.saturation_shift_factor,
-                        acfg.atom_gradient_strength,
-                        acfg.gradient,
-                        acfg.gradient_bands,
-                        fog_amount,
-                    )
-                    grad_id = atom_material_ids.get(key)
-                    if grad_id is None:
-                        grad_id = f"g{len(atom_material_ids)}"
-                        atom_material_ids[key] = grad_id
-                        stops = _sphere_gradient_stops(
-                            colors[ai],
-                            acfg,
-                            acfg.atom_gradient_strength,
-                            fog_color=fog_col if cfg.fog else None,
-                            fog_factor=fog_amount,
-                        )
-                        atom_material_defs.append(
-                            "    " + _sphere_gradient_def(grad_id, stops, banded=acfg.gradient == "bands")
-                        )
-                    fs_atom = blend_fog(atoms[ai].stroke_color, fog_col, fog_amount) if cfg.fog else _stroke_atom
-                svg.append(
-                    f"  {_shape_geom} "
-                    f'fill="url(#{grad_id})" stroke="{fs_atom}" stroke-width="{_sw_ai:.1f}"{op_attr_atom}{dof_attr}/>'
-                )
-            else:
-                fill = colors[ai].blend(WHITE, acfg.atom_wash).hex if acfg.atom_wash > 0 else _color_hex[ai]
-                stroke = _stroke_atom
-                if cfg.fog:
-                    fill = blend_fog(fill, fog_col, fog_f[ai])
-                    stroke = blend_fog(stroke, fog_col, fog_f[ai])
-                svg.append(
-                    f"  {_shape_geom} "
-                    f'fill="{fill}" stroke="{stroke}" stroke-width="{_sw_ai:.1f}"{op_attr_atom}{dof_attr}/>'
-                )
+    if ctx.bond_outline_layer:
+        svg[molecule_insert_idx:molecule_insert_idx] = ctx.bond_outline_layer
+    while overlay_idx < len(overlays):
+        svg.extend(overlays[overlay_idx][1])
+        overlay_idx += 1
 
-            # Atom index label — depth-sorted with atom so nearer atoms occlude it
-            # (skip for image atoms — labels would be confusing)
-            if cfg.show_indices and not is_image:
-                fmt = cfg.idx_format
-                sym = symbols[ai]
-                if fmt == "sn":
-                    idx_text = f"{sym}{ai + 1}"
-                elif fmt == "s":
-                    idx_text = sym
-                else:  # "n"
-                    idx_text = str(ai + 1)
-                svg.append(_text_svg(xi, yi, idx_text, fs_label, cfg.label_color, halo=False))
-            # Defer this atom's layers when its config has atoms_above_bonds
-            if acfg.atoms_above_bonds and len(svg) > _atom_layer_start:
-                _deferred_atom_layers.extend(svg[_atom_layer_start:])
-                del svg[_atom_layer_start:]
-
-        # Phase 2 — fills on top of the atom disc (stick-into-ball).  No
-        # disc: phase="both" also emits the back-layer outline.
-        for aj_int, battrs, geometry, fill_phase in _outgoing_bonds:
-            add_bond(ai, aj_int, battrs, geometry, phase=fill_phase)
-
-    # Insert edge stroke shadow layer at the base of the molecule group
-    if _bond_outline_layer:
-        svg[_molecule_insert_idx:_molecule_insert_idx] = _bond_outline_layer
-
-    # Drain any remaining surface overlays (z_depth > frontmost atom)
-    if _overlays:
-        _drain_overlays(float("inf"))
-
-    # Flush any vectors whose origin is in front of all atoms
-    while _pv_pos < len(_pending_vecs):
-        vi = _pending_vecs[_pv_pos]
+    # Flush vectors in front of all atoms, then deferred atoms, then front-protruding heads.
+    while pv_pos < len(pending_vecs):
+        vi = pending_vecs[pv_pos]
         va = cfg.vectors[vi]
-        if not va.draw_on_top:
-            _fs = (va.font_size * scale_ratio) if va.font_size is not None else _fs_vec
-            _lw = (va.width * scale_ratio) if va.width is not None else _vec_lw
-            _draw_arrow_svg(
-                svg, _vec_tail3d[vi], _vec_tip3d[vi], va.color, va.label, _lw, _fs, scale, cx, cy, canvas_w, canvas_h
-            )
-        _pv_pos += 1
-    if _deferred_atom_layers:
-        svg.extend(_deferred_atom_layers)
+        pv_pos += 1
+        if va.draw_on_top:
+            continue
+        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
+        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
+        _draw_arrow_svg(
+            svg, vec_tail3d[vi], vec_tip3d[vi], va.color, va.label, lw, fs, scale, cx, cy, canvas_w, canvas_h
+        )
+    if deferred_atom_layers:
+        svg.extend(deferred_atom_layers)
+    for vi, va in enumerate(cfg.vectors):
+        if va.draw_on_top or not vec_head_front[vi]:
+            continue
+        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
+        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
+        _draw_arrow_svg(
+            svg,
+            vec_tail3d[vi],
+            vec_tip3d[vi],
+            va.color,
+            va.label,
+            lw,
+            fs,
+            scale,
+            cx,
+            cy,
+            canvas_w,
+            canvas_h,
+            draw_shaft=False,
+        )
 
-    # --- Second pass: redraw arrowheads that protrude in front of their host atom ---
-    # These were skipped in the first pass (_draw_vector_arrow) so that the shaft
-    # is still painter-sorted correctly, but the head must appear on top of the atom.
-    if cfg.vectors:
-        for vi in range(len(cfg.vectors)):
-            va = cfg.vectors[vi]
-            if not va.draw_on_top and _vec_head_front[vi]:
-                _fs = (va.font_size * scale_ratio) if va.font_size is not None else _fs_vec
-                _lw = (va.width * scale_ratio) if va.width is not None else _vec_lw
-                _draw_arrow_svg(
-                    svg,
-                    _vec_tail3d[vi],
-                    _vec_tip3d[vi],
-                    va.color,
-                    va.label,
-                    _lw,
-                    _fs,
-                    scale,
-                    cx,
-                    cy,
-                    canvas_w,
-                    canvas_h,
-                    draw_shaft=False,
-                )
-
-    # --- Density surface (stacked z-layers on top of molecule) ---
+    # --- Top layers: density, ESP, VdW, annotations, on-top vectors, colorbar ---
     if cfg.dens_contours is not None:
         svg.extend(
             dens_layers_svg(
@@ -1517,110 +1551,27 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
                 canvas_w,
                 canvas_h,
                 surface_style=cfg.surface_style,
-                stroke_width=_mesh_sw,
-                mesh_inner_width=_mesh_inner_sw,
+                stroke_width=mesh_sw,
+                mesh_inner_width=mesh_inner_sw,
             )
         )
-
-    # --- ESP surface (embedded heatmap on top of molecule) ---
     if cfg.esp_surface is not None:
         from xyzrender.esp import esp_surface_svg
 
         svg.extend(esp_surface_svg(cfg.esp_surface, scale, cx, cy, canvas_w, canvas_h, cfg.surface_opacity))
-
-    # VdW surface overlay — on top of molecule, group opacity for proper occlusion
-    if vdw_set:
-        svg.append(f'  <g opacity="{cfg.vdw_opacity}">')
-        # Interlocking: compute visibility polygons once for the active VdW set,
-        # then per atom emit polygon (overlap) or <circle> (singleton).
-        _interlock_polys: list[np.ndarray | None] | None = None
-        if cfg.vdw_interlocking and vdw_set:
-            _active = np.array(sorted(vdw_set), dtype=np.intp)
-            if _active.size:
-                _vdw_r3d = vdw_radii[_active]
-                _polys_sub = compute_interlock_polygons(pos[_active], _vdw_r3d, samples=cfg.vdw_interlock_samples)
-                _interlock_polys = [None] * n
-                for k, ai in enumerate(_active.tolist()):
-                    _interlock_polys[ai] = _polys_sub[k]
-        # Overlay width is bound; its colour keeps the independent global fallback.
-        _vdw_sc = cfg.vdw_outline_color if cfg.vdw_outline_color is not None else cfg.atom_stroke_color
-        _vdw_grad_counter = itertools.count()
-        vdw_material_ids: dict[str, str] = {}
-        for ai in z_order:
-            if ai not in vdw_set:
-                continue
-            _vdw_sw = atoms[ai].vdw_stroke_width * scale_ratio
-            stroke_attr = ""
-            if _vdw_sw > 0:
-                _stroke_col = _color_hex[ai] if _vdw_sc == "atom" else _vdw_sc
-                stroke_attr = f' stroke="{_stroke_col}" stroke-width="{_vdw_sw:.1f}" stroke-linejoin="round"'
-            poly = _interlock_polys[ai] if _interlock_polys is not None else None
-            if poly is not None:
-                xi, yi = project_point(pos[ai], scale, cx, cy, canvas_w, canvas_h)
-                vr = vdw_radii[ai] * scale
-                xs = canvas_w / 2 + scale * (poly[:, 0] - cx)
-                ys = canvas_h / 2 - scale * (poly[:, 1] - cy)
-                if cfg.gradient == "bands":
-                    svg.append(
-                        "    "
-                        + _banded_polygon_svg(
-                            np.column_stack((xs, ys)),
-                            vr,
-                            get_band_colors(colors[ai], cfg, cfg.vdw_gradient_strength),
-                            stroke_attr=stroke_attr,
-                        )
-                    )
-                else:
-                    stops = _sphere_gradient_stops(
-                        colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True, user_space=True
-                    )
-                    gid = f"vgi{next(_vdw_grad_counter)}"
-                    svg.append("    " + _sphere_gradient_def(gid, stops, sphere=(xi, yi, vr)))
-                    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
-                    svg.append(f'    <polygon points="{pts}" fill="url(#{gid})"{stroke_attr}/>')
-            else:
-                color = _color_hex[ai]
-                gid = vdw_material_ids.get(color)
-                if gid is None:
-                    gid = f"vg{len(vdw_material_ids)}"
-                    vdw_material_ids[color] = gid
-                    stops = _sphere_gradient_stops(colors[ai], cfg, cfg.vdw_gradient_strength, vdw=True)
-                    definition = _sphere_gradient_def(gid, stops, banded=cfg.gradient == "bands")
-                    svg.append(f"    <defs>{definition}</defs>")
-                vr = vdw_radii[ai] * scale
-                xi, yi = project_point(pos[ai], scale, cx, cy, canvas_w, canvas_h)
-                svg.append(f'    <circle cx="{xi:.1f}" cy="{yi:.1f}" r="{vr:.1f}" fill="url(#{gid})"{stroke_attr}/>')
-        svg.append("  </g>")
-
-    # --- Annotations (bond/angle/dihedral/custom labels, always on top) ---
-    has_annotations = bool(cfg.annotations)
-    if has_annotations:
+    _paint_vdw_overlay(ctx, svg, z_order, vdw_set, vdw_radii)
+    if cfg.annotations:
         svg.extend(
             _annotations_svg(cfg, pos, hidden, scale, cx, cy, canvas_w, canvas_h, fog_f, fog_col, bw, fs_label, radii)
         )
-
-    # --- Final pass: Vectors with draw_on_top=True ---
-    if cfg.vectors:
-        for vi, va in enumerate(cfg.vectors):
-            if va.draw_on_top:
-                _fs = (va.font_size * scale_ratio) if va.font_size is not None else _fs_vec
-                _lw = (va.width * scale_ratio) if va.width is not None else _vec_lw
-                _draw_arrow_svg(
-                    svg,
-                    _vec_tail3d[vi],
-                    _vec_tip3d[vi],
-                    va.color,
-                    va.label,
-                    _lw,
-                    _fs,
-                    scale,
-                    cx,
-                    cy,
-                    canvas_w,
-                    canvas_h,
-                )
-
-    # --- Colorbar (right side) ---
+    for vi, va in enumerate(cfg.vectors):
+        if not va.draw_on_top:
+            continue
+        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
+        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
+        _draw_arrow_svg(
+            svg, vec_tail3d[vi], vec_tip3d[vi], va.color, va.label, lw, fs, scale, cx, cy, canvas_w, canvas_h
+        )
     if cfg.cbar and cbar_vmin is not None and cbar_vmax is not None and cbar_palette is not None:
         svg.extend(
             colorbar_svg(
@@ -1635,11 +1586,10 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             )
         )
 
-    if atom_material_defs:
-        svg[_atom_defs_index:_atom_defs_index] = ["  <defs>", *atom_material_defs, "  </defs>"]
+    if ctx.atom_material_defs:
+        svg[atom_defs_index:atom_defs_index] = ["  <defs>", *ctx.atom_material_defs, "  </defs>"]
     svg.append("</svg>")
     raw = "\n".join(svg)
-    # Prefix document-global SVG IDs so notebook outputs cannot affect one another.
     if _unique_ids:
         p = f"x{uuid4().hex}"
         raw = raw.replace('id="', f'id="{p}')
