@@ -1204,29 +1204,19 @@ def main() -> None:
         except (ValueError, FileNotFoundError) as exc:
             p.error(str(exc))
 
-    overlay_overrides = {}
+    overlay_overrides: dict = {}
     if args.overlay_ts_bond is not None:
         overlay_overrides["ts_bonds"] = _parse_pairs(args.overlay_ts_bond)
-    if (
-        args.overlay_unbond
-        or args.overlay_bond
-        or args.overlay_show
-        or args.overlay_atom_scale is not None
-        or args.overlay_bond_width is not None
-    ):
-        overlay_overrides.update(
-            {
-                key: value
-                for key, value in {
-                    "unbond": list(args.overlay_unbond),
-                    "bond": list(args.overlay_bond),
-                    "show": list(args.overlay_show),
-                    "atom_scale": args.overlay_atom_scale,
-                    "bond_width": args.overlay_bond_width,
-                }.items()
-                if value is not None
-            }
-        )
+    if args.overlay_unbond:
+        overlay_overrides["unbond"] = _flatten_specs(args.overlay_unbond)
+    if args.overlay_bond:
+        overlay_overrides["bond"] = _flatten_specs(args.overlay_bond)
+    if args.overlay_show:
+        overlay_overrides["show"] = list(args.overlay_show)
+    if args.overlay_atom_scale is not None:
+        overlay_overrides["atom_scale"] = args.overlay_atom_scale
+    if args.overlay_bond_width is not None:
+        overlay_overrides["bond_width"] = args.overlay_bond_width
     if overlay_overrides:
         definition["overlay"] = {**(definition.get("overlay") or {}), **overlay_overrides}
 

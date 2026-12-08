@@ -568,3 +568,72 @@ def test_cli_hull_pores_dispatches_to_render(monkeypatch, tmp_path):
     with patch.object(api, "render") as mock_render:
         main()
     assert mock_render.call_args.kwargs["hull"] == "pores"
+
+
+def test_cli_overlay_flags_preserve_preset_lists_and_flatten_commas(monkeypatch, tmp_path):
+    """Omitted --overlay-unbond/bond/show do not wipe preset lists, and commas flatten."""
+    import json
+    from unittest.mock import patch
+
+    from xyzrender import api
+    from xyzrender.cli import main
+
+    preset = tmp_path / "ov.json"
+    preset.write_text(json.dumps({"overlay": {"unbond": ["M-L"], "bond": ["1-2"], "show": ["C"]}}))
+    out = tmp_path / "ov.svg"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "xyzrender",
+            str(_CAFFEINE),
+            "--config",
+            str(preset),
+            "--overlay",
+            str(_CAFFEINE),
+            "--overlay-atom-scale",
+            "1.5",
+            "--no-orient",
+            "-o",
+            str(out),
+        ],
+    )
+    with patch.object(api, "render") as mock_render:
+        main()
+    ov_cfg = mock_render.call_args.kwargs["config"]["overlay"]
+    assert ov_cfg["unbond"] == ["M-L"]
+    assert ov_cfg["bond"] == ["1-2"]
+    assert ov_cfg["show"] == ["C"]
+    assert ov_cfg["atom_scale"] == 1.5
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "xyzrender",
+            str(_CAFFEINE),
+            "--overlay",
+            str(_CAFFEINE),
+            "--overlay-unbond",
+            "1-2,3-4",
+            "--overlay-bond",
+            "5-6,7-8",
+            "--no-orient",
+            "-o",
+            str(out),
+        ],
+    )
+    with patch.object(api, "render") as mock_render:
+        main()
+    ov_cfg = mock_render.call_args.kwargs["config"]["overlay"]
+    assert ov_cfg["unbond"] == ["1-2", "3-4"]
+    assert ov_cfg["bond"] == ["5-6", "7-8"]
+
+
+def test_skeletal_label_color_resolved_and_validated():
+    from xyzrender.config import build_config
+
+    cfg = build_config({"skeletal_label_color": "navy"})
+    assert cfg.skeletal_label_color == "#000080"
+    with pytest.raises(ValueError, match="Unknown color"):
+        build_config({"skeletal_label_color": "not_a_color"})

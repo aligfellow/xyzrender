@@ -7,7 +7,7 @@ import logging
 import pickle
 import sys
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
 from html import escape
 from io import BytesIO
 from itertools import product
@@ -251,14 +251,20 @@ def _frequency_label_layout(config: "RenderConfig") -> tuple[int, int, float]:
     return font_size, max(1, round(font_size / 15)), max(4.0, 12.0 * canvas_scale)
 
 
-def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes:
-    """Add a separate label header, preserving the complete rendered frame."""
+@lru_cache(maxsize=8)
+def _render_label_header(
+    width: int,
+    label: str,
+    font_size: int,
+    stroke_width: int,
+    label_top: float,
+    header_height: int,
+    stroke_color: str,
+    label_color: str,
+) -> bytes:
+    """Rasterize the static frequency header overlay once per unique layout."""
     import cairosvg
-    from PIL import Image
 
-    image = Image.open(BytesIO(png_data)).convert("RGBA")
-    font_size, stroke_width, label_top = _frequency_label_layout(config)
-    header_height = int(np.ceil(label_top + font_size + stroke_width + 4))
     text_attrs = (
         f'x="50%" y="{label_top:.1f}" '
         'font-family="sans-serif" '
@@ -266,18 +272,42 @@ def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes
     )
     label_text = escape(label)
     label_svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{image.width}" height="{header_height}">'
-        f'<text {text_attrs} fill="none" stroke="{config.background or "#ffffff"}" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{header_height}">'
+        f'<text {text_attrs} fill="none" stroke="{stroke_color}" '
         f'stroke-width="{stroke_width}" stroke-linejoin="round">{label_text}</text>'
-        f'<text {text_attrs} fill="{config.label_color}">{label_text}</text></svg>'
+        f'<text {text_attrs} fill="{label_color}">{label_text}</text></svg>'
     )
-    overlay_data = cairosvg.svg2png(
+    return cairosvg.svg2png(
         bytestring=label_svg.encode(),
-        output_width=image.width,
+        output_width=width,
         output_height=header_height,
     )
+
+
+def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes:
+    """Add a separate label header, preserving the complete rendered frame."""
+    from PIL import Image
+
+    image = Image.open(BytesIO(png_data)).convert("RGBA")
+    font_size, stroke_width, label_top = _frequency_label_layout(config)
+    header_height = int(np.ceil(label_top + font_size + stroke_width + 4))
+    bg_transparent = (
+        config.transparent or not config.background or config.background.strip().lower() in ("none", "transparent")
+    )
+    stroke_color = "none" if bg_transparent else config.background
+    overlay_data = _render_label_header(
+        image.width,
+        label,
+        font_size,
+        stroke_width,
+        label_top,
+        header_height,
+        stroke_color,
+        config.label_color,
+    )
     overlay = Image.open(BytesIO(overlay_data)).convert("RGBA")
-    labelled = Image.new("RGBA", (image.width, image.height + header_height), config.background or (0, 0, 0, 0))
+    canvas_bg: str | tuple[int, int, int, int] = (0, 0, 0, 0) if bg_transparent else config.background
+    labelled = Image.new("RGBA", (image.width, image.height + header_height), canvas_bg)
     labelled.alpha_composite(overlay)
     labelled.paste(image, (0, header_height))
     output = BytesIO()

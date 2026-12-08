@@ -51,9 +51,14 @@ def rotate_with_viewer(
 
     logger = logging.getLogger(__name__)
 
-    n = graph.number_of_nodes()
-    symbols = [graph.nodes[i]["symbol"] for i in range(n)]
-    orig_pos = np.array([graph.nodes[i]["position"] for i in range(n)], dtype=float)
+    all_nodes = list(graph.nodes())
+    real_nodes = [node for node in all_nodes if graph.nodes[node].get("symbol") != "*"]
+    dummy_nodes = [node for node in all_nodes if graph.nodes[node].get("symbol") == "*"]
+    if not real_nodes:
+        logger.warning("No non-dummy atoms to orient in viewer.")
+        return None, None, None
+    symbols = [graph.nodes[node]["symbol"] for node in real_nodes]
+    orig_pos = np.array([graph.nodes[node]["position"] for node in real_nodes], dtype=float)
     lattice = graph.graph.get("lattice")
 
     atoms: _Atoms = list(zip(symbols, [tuple(row) for row in orig_pos], strict=True))
@@ -89,13 +94,13 @@ def rotate_with_viewer(
     from xyzrender.readers import _parse_auto
 
     rotated_atoms = _parse_auto("\n".join(xyz_lines))
-    if not rotated_atoms or len(rotated_atoms) != n:
+    if not rotated_atoms or len(rotated_atoms) != len(real_nodes):
         logger.warning("Could not parse viewer output.")
         return None, None, None
 
     new_pos = np.array([pos for _sym, pos in rotated_atoms], dtype=float)
-    for i in range(n):
-        graph.nodes[i]["position"] = tuple(new_pos[i])
+    for idx, node in enumerate(real_nodes):
+        graph.nodes[node]["position"] = tuple(new_pos[idx])
 
     if rot is None:
         logger.warning("No rotation matrix from viewer.")
@@ -107,6 +112,10 @@ def rotate_with_viewer(
     # Check if the viewer applied cell wrapping (atoms moved relative to
     # each other, not just rotated).
     pose = RigidTransform(rot, c1, c2)
+    if dummy_nodes:
+        dummy_pos = pose.points(np.array([graph.nodes[node]["position"] for node in dummy_nodes], dtype=float))
+        for idx, node in enumerate(dummy_nodes):
+            graph.nodes[node]["position"] = tuple(dummy_pos[idx])
     rotated_orig = pose.points(orig_pos)
     rmsd = float(np.sqrt(np.mean(np.sum((new_pos - rotated_orig) ** 2, axis=1))))
     wrapped = rmsd > 0.1
@@ -125,8 +134,20 @@ def rotate_with_viewer(
             kekule=False,
             quick=True,
         )
-        graph.remove_edges_from(list(graph.edges()))
-        graph.add_edges_from(new_graph.edges(data=True))
+        real_set = set(real_nodes)
+        graph.remove_edges_from([(u, v) for u, v in list(graph.edges()) if u in real_set and v in real_set])
+        graph.add_edges_from((real_nodes[u], real_nodes[v], data) for u, v, data in new_graph.edges(data=True))
+
+        # Recompute derived '*' centroid nodes (NCI/haptic) from wrapped member positions.
+        centroid_sites = {
+            **graph.graph.get("nci_centroid_sites", {}),
+            **graph.graph.get("haptic_centroid_sites", {}),
+        }
+        for node in dummy_nodes:
+            members = centroid_sites.get(node)
+            if members and all(m in graph for m in members):
+                member_pos = np.array([graph.nodes[m]["position"] for m in members], dtype=float)
+                graph.nodes[node]["position"] = tuple(member_pos.mean(axis=0))
 
     return rot, c1, c2
 

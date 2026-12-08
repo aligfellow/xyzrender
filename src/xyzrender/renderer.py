@@ -1190,7 +1190,7 @@ def _paint_atom(
                 ctx.atom_material_defs.append(
                     "    " + _sphere_gradient_def(grad_id, stops, banded=acfg.gradient == "bands")
                 )
-            fs_atom = blend_fog(ctx.atoms[ai].stroke_color, ctx.fog_col, fog_amount) if cfg.fog else stroke_atom
+            fs_atom = blend_fog(stroke_atom, ctx.fog_col, fog_amount) if cfg.fog else stroke_atom
         svg.append(
             f'  {shape_geom} fill="url(#{grad_id})" stroke="{fs_atom}" stroke-width="{sw_ai:.1f}"{op_attr}{dof_attr}/>'
         )
@@ -1514,7 +1514,19 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
         lw = (va.width * scale_ratio) if va.width is not None else vec_lw
         _draw_arrow_svg(
-            svg, vec_tail3d[vi], vec_tip3d[vi], va.color, va.label, lw, fs, scale, cx, cy, canvas_w, canvas_h
+            svg,
+            vec_tail3d[vi],
+            vec_tip3d[vi],
+            va.color,
+            va.label,
+            lw,
+            fs,
+            scale,
+            cx,
+            cy,
+            canvas_w,
+            canvas_h,
+            draw_head=not vec_head_front[vi],
         )
     if deferred_atom_layers:
         svg.extend(deferred_atom_layers)
@@ -1634,8 +1646,11 @@ def _draw_arrow_svg(
     arr = max(lw * 3.5, 7.0)
 
     # If the projected length is shorter than the arrowhead itself, draw a dot or
-    # 'x' and suppress the label.
+    # 'x' and suppress the label. Emit once (on the head pass) so split-phase
+    # foreground vectors never double-draw.
     if px_len < arr:
+        if not draw_head:
+            return
         if tip3d[2] > tail3d[2]:
             # Facing viewer: draw a dot
             r = max(lw * 0.8, 2.0)
@@ -1731,6 +1746,8 @@ def _annotations_svg(
     dihedral_idx = 0
     for ann in cfg.annotations:
         if isinstance(ann, AtomValueLabel):
+            if ann.index in hidden:
+                continue
             xi, yi = project_point(pos[ann.index], scale, cx, cy, canvas_w, canvas_h)
             if ann.on_atom:
                 # NB: overlaps with --idx labels which also render at (xi, yi);
@@ -1740,6 +1757,8 @@ def _annotations_svg(
                 svg.append(_text_svg(xi, yi + fs * cfg.label_offset, ann.text, fs, col))
 
         elif isinstance(ann, BondLabel):
+            if ann.i in hidden or ann.j in hidden:
+                continue
             mi = (pos[ann.i] + pos[ann.j]) / 2
             mx, my = project_point(mi, scale, cx, cy, canvas_w, canvas_h)
             # Perpendicular offset so label doesn't overlap bond line
@@ -1755,6 +1774,8 @@ def _annotations_svg(
             svg.append(_text_svg(mx + px_off, my + py_off, ann.text, fs, col))
 
         elif isinstance(ann, AngleLabel):
+            if ann.i in hidden or ann.j in hidden or ann.k in hidden:
+                continue
             xi, yi = project_point(pos[ann.i], scale, cx, cy, canvas_w, canvas_h)
             xj, yj = project_point(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
             xk, yk = project_point(pos[ann.k], scale, cx, cy, canvas_w, canvas_h)
@@ -1799,6 +1820,8 @@ def _annotations_svg(
             svg.append(_text_svg(tx, ty, ann.text, fs, col))
 
         elif isinstance(ann, DihedralLabel):
+            if ann.i in hidden or ann.j in hidden or ann.k in hidden or ann.m in hidden:
+                continue
             seg_color = _DIHEDRAL_PALETTE[dihedral_idx % len(_DIHEDRAL_PALETTE)]
             dihedral_idx += 1
 
@@ -1832,6 +1855,8 @@ def _annotations_svg(
             svg.append(_text_svg(mx + dpx, my + dpy, ann.text, fs, col))
 
         elif isinstance(ann, CentroidLabel):
+            if all(atom in hidden for atom in ann.atoms):
+                continue
             centroid = pos[list(ann.atoms)].mean(axis=0)
             cx2, cy2 = project_point(centroid, scale, cx, cy, canvas_w, canvas_h)
             svg.append(_text_svg(cx2, cy2, ann.text, fs, col))

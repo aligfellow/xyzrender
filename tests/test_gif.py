@@ -1891,3 +1891,67 @@ def test_render_gif_rejects_conflicting_maps_without_writing_output(tmp_path, bo
     with pytest.raises(ValueError, match="Atom and bond colormaps are mutually exclusive"):
         render_gif(mol, config=RenderConfig(atom_cmap={0: 0.2}), bond_cmap=bond_map, gif_rot="y", output=output)
     assert not output.exists()
+
+
+def test_add_png_label_transparent_and_none_background():
+    pytest.importorskip("cairosvg", reason="cairosvg required")
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xyzrender.gif import _add_png_label, _render_label_header
+    from xyzrender.types import RenderConfig
+
+    base = Image.new("RGBA", (80, 60), (0, 0, 0, 0))
+    buf = BytesIO()
+    base.save(buf, format="PNG")
+    base_png = buf.getvalue()
+
+    for cfg in (
+        RenderConfig(transparent=True, background="#ffffff"),
+        RenderConfig(transparent=False, background="none"),
+        RenderConfig(transparent=False, background="transparent"),
+    ):
+        _render_label_header.cache_clear()
+        out = _add_png_label(base_png, "300 cm-1", cfg)
+        out2 = _add_png_label(base_png, "300 cm-1", cfg)
+        assert _render_label_header.cache_info().hits == 1
+        img = Image.open(BytesIO(out)).convert("RGBA")
+        assert img.width == 80
+        assert img.height > 60
+        assert img.getpixel((0, 0)) == (0, 0, 0, 0)
+        assert out2 == out
+
+
+def test_render_gif_temp_output_closes_fd(monkeypatch):
+    import os
+    import tempfile
+
+    from xyzrender import gif, load, render_gif
+
+    closed: list[int] = []
+    real_mkstemp = tempfile.mkstemp
+    real_close = os.close
+    created_fds: list[int] = []
+
+    def track_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        created_fds.append(fd)
+        return fd, path
+
+    def track_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(tempfile, "mkstemp", track_mkstemp)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(gif, "_render_rotation_gif", lambda *args, **kwargs: None)
+
+    mol = load(STRUCTURES / "ethanol.xyz")
+    mol._input = None  # force temp-path branch
+    result = render_gif(mol, gif_rot="y", orient=False)
+    try:
+        assert len(created_fds) == 1
+        assert created_fds[0] in closed
+    finally:
+        result.path.unlink(missing_ok=True)

@@ -769,7 +769,7 @@ def apply_hull_to_config(
     detection is skipped and those indices are used directly.
     """
     if precomputed_indices is not None:
-        show_hull = True
+        show_hull = bool(precomputed_indices)
         hull_idx = precomputed_indices
     else:
         show_hull, hull_idx = resolve_hull_flag_and_indices(

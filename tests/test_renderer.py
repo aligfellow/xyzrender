@@ -353,3 +353,60 @@ def test_banded_polygon_svg_handles_degenerate_zero_area():
         svg = _banded_polygon_svg(pts, 5.0, palette)
         assert "nan" not in svg.lower()
         assert svg.startswith("<g>")
+
+
+def test_marker_atom_stroke_preserves_bond_outline_under_fog_and_gradient():
+    """Isolated zero-radius marker spheres keep bond_outline_color when fog=True and gradient=True."""
+    import xml.etree.ElementTree as ET
+
+    import networkx as nx
+
+    from xyzrender.renderer import render_svg
+    from xyzrender.types import RenderConfig
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.0, 0.0, -1.0))
+    graph.add_node(1, symbol="C", position=(2.0, 0.0, 1.0))
+    cfg = RenderConfig(
+        atom_scale=0.0,
+        bond_outline_width=2.0,
+        bond_outline_color="#0000ff",
+        atom_stroke_color="#ff0000",
+        fog=True,
+        gradient=True,
+        auto_orient=False,
+    )
+    svg = render_svg(graph, cfg)
+    strokes = [el.get("stroke") for el in ET.fromstring(svg).iter() if el.tag.endswith("}circle")]
+    assert len(strokes) == 2
+    assert all(s is not None and s.lower() != "#ff0000" for s in strokes)
+    assert any(s == "#0000ff" for s in strokes)
+
+
+def test_annotations_skip_hidden_atoms():
+    """Annotations anchored on hidden hydrogens do not render floating in empty space."""
+    import networkx as nx
+
+    from xyzrender.annotations import AtomValueLabel, BondLabel
+    from xyzrender.renderer import render_svg
+    from xyzrender.types import RenderConfig
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    graph.add_node(1, symbol="H", position=(1.0, 0.0, 0.0))
+    graph.add_edge(0, 1, bond_order=1.0)
+    cfg = RenderConfig(
+        hide_h=True,
+        auto_orient=False,
+        fog=False,
+        gradient=False,
+        annotations=[
+            AtomValueLabel(index=0, text="VISIBLE_C"),
+            AtomValueLabel(index=1, text="HIDDEN_H"),
+            BondLabel(i=0, j=1, text="HIDDEN_CH"),
+        ],
+    )
+    svg = render_svg(graph, cfg)
+    assert "VISIBLE_C" in svg
+    assert "HIDDEN_H" not in svg
+    assert "HIDDEN_CH" not in svg

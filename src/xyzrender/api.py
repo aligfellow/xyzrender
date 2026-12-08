@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from dataclasses import replace
 from io import TextIOBase
 from pathlib import Path
@@ -39,7 +40,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 
 if TYPE_CHECKING:
-    import os
     from collections.abc import Mapping, Sequence
 
     import networkx as nx
@@ -1140,7 +1140,7 @@ def render(
         orient=orient,
         overlay_config=overlay_config,
         auto_align=auto_align,
-        opacity=None if overlay is not None else opacity,
+        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
     )
     has_surface = bool(active_surfaces)
     scene = _finish_scene(
@@ -1703,7 +1703,7 @@ def render_gif(
         no_hy=no_hy,
         bo=bo,
         orient=orient,
-        opacity=None if overlay is not None else opacity,
+        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
         normal_mode=gif_vib is not None,
         overlay_config=overlay_config,
         auto_align=auto_align,
@@ -1720,7 +1720,8 @@ def render_gif(
     else:
         import tempfile
 
-        _, tmp = tempfile.mkstemp(suffix=".gif")
+        fd, tmp = tempfile.mkstemp(suffix=".gif")
+        os.close(fd)
         gif_path = Path(tmp)
 
     if gif_path.suffix.lower() != ".gif":

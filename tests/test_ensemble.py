@@ -620,6 +620,16 @@ def test_ensemble_align_mismatched_atoms() -> None:
         align(frames)
 
 
+def test_render_ensemble_opacity_override(tmp_path: Path) -> None:
+    """render(ensemble_mol, opacity=...) applies opacity to non-reference conformers."""
+    xyz_path = _make_traj(tmp_path)
+    mol = load(xyz_path, ensemble=True)
+    default_svg = str(render(mol, orient=False, gradient=False, fog=False))
+    faded_svg = str(render(mol, opacity=0.25, orient=False, gradient=False, fog=False))
+    assert faded_svg != default_svg
+    assert 'opacity="0.25"' in faded_svg
+
+
 def test_ensemble_align_out_of_range_reference(tmp_path: Path) -> None:
     xyz_path = _make_traj(tmp_path)
     with pytest.raises(ValueError, match="reference_frame"):

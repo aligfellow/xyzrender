@@ -200,10 +200,30 @@ def test_render_with_vector_arrows(origin_z, shaft_foreground):
         ]
         assert len(shafts) == len(hosts) == 1
         assert (shafts[0] > hosts[0]) is shaft_foreground
+        assert len(heads) == 1
+        assert svg.count("μ") == 1
         if not shaft_foreground:
-            assert len(heads) == 1
             assert (heads[0] > hosts[0]) is foreground
-        assert "μ" in svg
+
+
+def test_short_foreground_vector_emits_single_dot():
+    """Short viewer-facing near-Z vectors emit one dot, not two."""
+    import xml.etree.ElementTree as ET
+
+    import networkx as nx
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="He", position=(0.0, 0.0, 0.0))
+    arrow = VectorArrow(
+        vector=np.array([0.0, 0.0, 1.0]),
+        origin=np.array([0.0, 0.0, 0.2]),
+        host_atom=0,
+        color="#cc0000",
+    )
+    cfg = RenderConfig(vectors=[arrow], auto_orient=False, gradient=False, fog=False)
+    svg = render_svg(graph, cfg)
+    dots = [el for el in ET.fromstring(svg).iter() if el.tag.endswith("circle") and el.get("fill") == arrow.color]
+    assert len(dots) == 1
 
 
 def test_render_zero_length_vector_no_crash():
