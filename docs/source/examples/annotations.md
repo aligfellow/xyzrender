@@ -127,12 +127,16 @@ render(mol, vector=[{"origin": "com",
                      "color": "red", "label": "μ"}])                # inline list of dicts
 ```
 
+Vectors resolve once on the selected, filtered primary molecule, before additional reference or view transforms. Explicit coordinates and directions use the current model coordinate frame. Integer origins refer to original input atom numbers; `"com"` uses the arithmetic centroid of the primary molecule's real atoms, excluding derived centroid nodes.
+
+Static rendering and GIF modes use the same resolved arrows. Animation transports these snapshots through its rigid view motion; it does not recompute origins or directions as atoms deform. For programmatic `VectorArrow` objects, `host_atom` is an optional zero-based occlusion hint, not an attachment that makes the origin follow an atom. Removed hosts lose that hint without moving the origin.
+
 Each entry in the JSON array defines one arrow:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `vector` | `[vx, vy, vz]` | *required* | Three numeric components (x,y,z). Use the same coordinate units as the input (Å). Example: `[1.2, 0.0, 0.5]`. |
-| `origin` | `"com"` / integer / `[x,y,z]` | `"com"` | Tail location: `"com"` = molecule centroid; integer = 1-based atom index from the input XYZ; list = explicit coordinates. |
+| `vector` | `[vx, vy, vz]` | *required* | Three numeric components (x,y,z) in model units (Å). Example: `[1.2, 0.0, 0.5]`. |
+| `origin` | `"com"` / integer / `[x,y,z]` | `"com"` | Tail location: `"com"` = primary molecule centroid; integer = 1-based atom index from the input XYZ; list = explicit model coordinates. |
 | `color` | `"#rrggbb"` / named | `"#444444"` | Arrow color. Accepts hex (`#e63030`) or CSS color names (`steelblue`). |
 | `label` | string | `""` | Text placed near the arrowhead (e.g. "μ"). Suppressed when a dot or × symbol is rendered (see below). |
 | `scale` | float | `1.0` | Per-arrow multiplier applied on top of `--vector-scale`. Final arrow length = `scale * --vector-scale * |vector|`. |

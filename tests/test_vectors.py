@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -162,15 +163,47 @@ def test_render_anchor_center_differs_from_tail():
 # ---------------------------------------------------------------------------
 
 
-def test_render_with_vector_arrows():
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    centroid = positions.mean(axis=0)
-    va = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=centroid, color="#cc0000", label="μ")
-    cfg = RenderConfig(vectors=[va])
-    svg = render_svg(graph, cfg)
-    assert "#cc0000" in svg
-    assert "μ" in svg
+@pytest.mark.parametrize(
+    ("origin_z", "shaft_foreground"),
+    [(0.0, False), (1e-18, False), (-0.1, False), (0.1, True)],
+    ids=["tied", "pose-roundoff", "behind", "in-front"],
+)
+def test_render_with_vector_arrows(origin_z, shaft_foreground):
+    """Depth ties put shafts behind hosts; genuinely front origins stay in front."""
+    from xml.etree import ElementTree as ET
+
+    import networkx as nx
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="He", position=(0.0, 0.0, 0.0))
+    arrow = VectorArrow(
+        vector=np.array([0.3, 0.0, 0.3]), origin=np.array([0.0, 0.0, origin_z]), host_atom=0, color="#cc0000", label="μ"
+    )
+    for factor, foreground in ((1.0, True), (5.0, False)):
+        cfg = RenderConfig(vectors=[arrow], auto_orient=False, gradient=False, fog=False, radius_scale=[("He", factor)])
+        svg = render_svg(graph, cfg)
+        elements = list(ET.fromstring(svg).iter())
+        heads = [
+            i
+            for i, element in enumerate(elements)
+            if element.tag.endswith("polygon") and element.get("fill") == arrow.color
+        ]
+        hosts = [
+            i
+            for i, element in enumerate(elements)
+            if element.tag.endswith("circle") and element.get("fill") != arrow.color
+        ]
+        shafts = [
+            i
+            for i, element in enumerate(elements)
+            if element.tag.endswith("line") and element.get("stroke") == arrow.color
+        ]
+        assert len(shafts) == len(hosts) == 1
+        assert (shafts[0] > hosts[0]) is shaft_foreground
+        if not shaft_foreground:
+            assert len(heads) == 1
+            assert (heads[0] > hosts[0]) is foreground
+        assert "μ" in svg
 
 
 def test_render_zero_length_vector_no_crash():
@@ -206,27 +239,17 @@ def test_load_vectors_dict_input():
 # ---------------------------------------------------------------------------
 
 
-def test_api_render_vectors_path(tmp_path):
-    """render() vector= accepts a file path."""
-    from xyzrender.api import load as api_load
-    from xyzrender.api import render
+def test_api_render_vector_input_forms():
+    """File, dict and documented inline JSON lists share admission and stay owned."""
+    from xyzrender import load, render
 
-    mol = api_load(EXAMPLES / "ethanol.xyz")
-    jf = _write_json([{"vector": [1.0, 0.0, 0.0], "color": "#cc0000", "label": "F"}])
-    result = render(mol, vector=jf)
-    assert "#cc0000" in str(result)
-    assert "F" in str(result)
-
-
-def test_api_render_vectors_dict():
-    """render() vector= accepts an inline dict."""
-    from xyzrender.api import load as api_load
-    from xyzrender.api import render
-
-    mol = api_load(EXAMPLES / "ethanol.xyz")
-    data = {"vectors": [{"vector": [1.0, 0.0, 0.0], "color": "#aabbcc"}]}
-    result = render(mol, vector=data)
-    assert "#aabbcc" in str(result)
+    mol = load(EXAMPLES / "ethanol.xyz")
+    entries = [{"vector": [1.0, 0.0, 0.0], "color": "#cc0000", "label": "F"}]
+    for data in (_write_json(entries), {"vectors": entries}, entries):
+        result = str(render(mol, vector=data))
+        assert "#cc0000" in result
+        assert "F" in result
+    assert entries == [{"vector": [1.0, 0.0, 0.0], "color": "#cc0000", "label": "F"}]
 
 
 # ---------------------------------------------------------------------------
@@ -287,63 +310,139 @@ def test_arrow_x_drawn_when_short_facing_away():
 # ---------------------------------------------------------------------------
 
 
-def test_render_user_vector_appears_plain_mol():
-    """render() draws both the shaft/head and label for a vector on a plain molecule."""
-    from xyzrender.api import load as api_load
-    from xyzrender.api import render
+def test_render_vector_hosts_follow_metal_filter_without_moving_origins(tmp_path):
+    """Removing a host clears its depth hint, while surviving IDs remap."""
+    from xyzrender import load, render
+    from xyzrender.gif import render_diffuse_gif
 
-    mol = api_load(EXAMPLES / "caffeine.xyz")
-    jf = _write_json([{"origin": "com", "vector": [2.0, 0.0, 0.0], "color": "#ab1234", "label": "testvec"}])
-    svg = str(render(mol, vector=str(jf)))
-    assert "#ab1234" in svg, "user vector color must appear in SVG"
-    assert "testvec" in svg, "user vector label must appear in SVG"
-    # A filled arrowhead polygon should be present.
-    assert re.search(r'<polygon[^>]*fill="#ab1234"', svg), "arrowhead polygon with user color must appear in SVG"
+    path = tmp_path / "isolated.xyz"
+    path.write_text("3\nisolated atoms\nFe 0 0 0\nHe 5 0 0\nHe 9 0 0\n")
+    mol = load(path, quick=True)
+    data = {"vectors": [{"origin": index, "vector": [0, 1, 0]} for index in (1, 3)]}
+    with patch("xyzrender.renderer._paint_svg", return_value="<svg/>") as paint:
+        render(mol, vector=data, hide_metals=True, orient=False)
+    arrows = paint.call_args.args[0].config.vectors
+    assert [arrow.host_atom for arrow in arrows] == [None, 1]
+    np.testing.assert_allclose([arrow.origin for arrow in arrows], [[0, 0, 0], [9, 0, 0]])
+    np.testing.assert_allclose([arrow.vector for arrow in arrows], [[0, 1, 0], [0, 1, 0]])
+    assert mol.graph.number_of_nodes() == 3
+    assert [entry["origin"] for entry in data["vectors"]] == [1, 3]
+
+    config = RenderConfig(
+        auto_orient=False,
+        vectors=[
+            VectorArrow(origin=arrow.origin, vector=arrow.vector, host_atom=host)
+            for arrow, host in zip(arrows, (99, 1), strict=True)
+        ],
+    )
+    with patch("xyzrender.gif._render_diffuse_gif") as diffuse:
+        render_diffuse_gif(mol.graph, config, str(tmp_path / "unused.gif"))
+    admitted = diffuse.call_args.args[0].config.vectors
+    assert [arrow.host_atom for arrow in admitted] == [None, 1]
+    assert [arrow.host_atom for arrow in config.vectors] == [99, 1]
+    assert all(actual is not original for actual, original in zip(admitted, config.vectors, strict=True))
+    np.testing.assert_array_equal([arrow.origin for arrow in admitted], [arrow.origin for arrow in config.vectors])
+    np.testing.assert_array_equal([arrow.vector for arrow in admitted], [arrow.vector for arrow in config.vectors])
 
 
 def test_render_user_vector_appears_with_crystal_axes():
-    """render() with cell_data + axes=True must include BOTH axis colors AND the
-    user-supplied vector color in the SVG output.  This is the main regression
-    guard for the bug where cfg.vectors was overwritten instead of extended."""
-    from xyzrender.api import load as api_load
-    from xyzrender.api import render
-
-    mol = api_load(EXAMPLES / "caffeine_cell.xyz", cell=True)
-    # Use a color that differs from all three axis colors (firebrick/forestgreen/royalblue)
-    user_color = "#cd5c5c"  # indianred — resolves to a distinct hex from axis colors
-    jf = _write_json([{"origin": "com", "vector": [2.0, 0.0, 0.0], "color": user_color, "label": "dipole"}])
-    svg = str(render(mol, vector=str(jf), axes=True))
-    # Axis colors must be present (firebrick → #b22222, forestgreen → #228b22, royalblue → #4169e1)
+    """User arrows and cell axes coexist without accumulating in caller config."""
+    from xyzrender import load, render
     from xyzrender.colors import resolve_color
-
-    assert resolve_color("firebrick") in svg, "a-axis (firebrick) must appear"
-    assert resolve_color("forestgreen") in svg, "b-axis (forestgreen) must appear"
-    assert resolve_color("royalblue") in svg, "c-axis (royalblue) must appear"
-    # User vector must also be present
-    assert user_color in svg, "user vector color must appear in SVG alongside axis arrows"
-    assert "dipole" in svg, "user vector label must appear in SVG"
-
-
-def test_render_user_vector_appears_with_crystal_axes_no_double_loading():
-    """Calling render() twice with the same pre-built config must NOT accumulate
-    vectors across calls (shallow-copy list aliasing regression)."""
-    from xyzrender.api import load as api_load
-    from xyzrender.api import render
     from xyzrender.config import build_config
 
-    mol = api_load(EXAMPLES / "caffeine_cell.xyz", cell=True)
+    mol = load(EXAMPLES / "caffeine_cell.xyz", cell=True)
     user_color = "#cd5c5c"
-    jf = _write_json([{"origin": "com", "vector": [2.0, 0.0, 0.0], "color": user_color, "label": "dipole"}])
-
+    source = _write_json([{"origin": "com", "vector": [2.0, 0.0, 0.0], "color": user_color, "label": "dipole"}])
     cfg = build_config("default")
-    svg1 = str(render(mol, config=cfg, vector=str(jf), axes=True))
-    svg2 = str(render(mol, config=cfg, vector=str(jf), axes=True))
+    for _ in range(2):
+        svg = str(render(mol, config=cfg, vector=source, axes=True))
+        for color in ("firebrick", "forestgreen", "royalblue"):
+            assert resolve_color(color) in svg
+        assert len(re.findall(rf'<polygon[^>]*fill="{user_color}"', svg)) == 1
+        assert "dipole" in svg
+    assert cfg.vectors == []
 
-    # Count polygon arrowheads with user color in each SVG — should be exactly 1 each
-    count1 = len(re.findall(rf'<polygon[^>]*fill="{re.escape(user_color)}"', svg1))
-    count2 = len(re.findall(rf'<polygon[^>]*fill="{re.escape(user_color)}"', svg2))
-    assert count1 == 1, f"first render: expected 1 user-vector arrowhead, got {count1}"
-    assert count2 == 1, f"second render: expected 1 user-vector arrowhead, got {count2}"
+
+def test_render_vectors_saved_reference_preserves_model_axes_and_owned_config(tmp_path):
+    """Named/prebuilt arrows share the next view, without replaying a known camera."""
+    from xyzrender import load, render
+
+    mol = load(EXAMPLES / "ethanol.xyz")
+    mol._apply_camera(np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+    positions = np.array([data["position"] for _, data in mol.graph.nodes(data=True)])
+    rotation = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+    translation = np.array([3.0, -2.0, 1.0])
+    reference = tmp_path / "view.xyz"
+    reference.write_text(
+        f"{len(positions)}\nreference view\n"
+        + "".join(
+            f"{data['symbol']} {point[0]:.12g} {point[1]:.12g} {point[2]:.12g}\n"
+            for (_, data), point in zip(mol.graph.nodes(data=True), positions @ rotation.T + translation, strict=True)
+        )
+    )
+    arrow = VectorArrow(origin=np.array([1.0, 2.0, 3.0]), vector=np.array([0.4, -0.7, 0.2]))
+    for named in (True, False):
+        cfg = RenderConfig(vectors=[] if named else [arrow])
+        with patch("xyzrender.renderer._paint_svg", return_value="<svg/>") as paint:
+            for _ in range(2):
+                render(mol, config=cfg, vector=[arrow] if named else None, ref=reference, orient=False)
+        for call in paint.call_args_list:
+            assert len(call.args[0].config.vectors) == 1
+            actual = call.args[0].config.vectors[0]
+            np.testing.assert_allclose(actual.origin, rotation @ arrow.origin + translation, atol=1e-9)
+            np.testing.assert_allclose(actual.vector, rotation @ arrow.vector, atol=1e-9)
+        assert len(cfg.vectors) == (0 if named else 1)
+    np.testing.assert_array_equal(arrow.origin, [1, 2, 3])
+    np.testing.assert_array_equal(arrow.vector, [0.4, -0.7, 0.2])
+    np.testing.assert_array_equal([data["position"] for _, data in mol.graph.nodes(data=True)], positions)
+
+
+def test_named_vectors_reach_trajectory_with_default_color_and_scale(tmp_path):
+    from xyzrender import gif, load, render_gif
+
+    path = tmp_path / "water.xyz"
+    path.write_text("3\nwater\nO 2 0 0\nH 2.96 0 0\nH 1.76 .93 0\n" * 2)
+    mol = load(path, trajectory=True)
+    source_atoms = [list(source.data.atoms) for source in mol._trajectory_sources]
+    arrow = VectorArrow(
+        origin=np.array([7.0, 0.0, 0.5]), vector=np.array([5.0, 2.0, 0.3]), anchor="center", label="force"
+    )
+    cfg = RenderConfig(vectors=[arrow], vector_scale=0.5)
+    collect = gif._collect_jobs
+    with (
+        patch("xyzrender.gif._collect_jobs", side_effect=lambda _pool, *args: collect(None, *args)),
+        patch("xyzrender.gif._paint_svg", return_value="<svg/>") as paint,
+        patch("xyzrender.gif.svg_to_png_bytes", return_value=b"png"),
+        patch("xyzrender.gif._stitch_gif"),
+    ):
+        render_gif(
+            mol,
+            gif_trj=True,
+            config=cfg,
+            orient=False,
+            vector={"vectors": [{"origin": 1, "vector": [0, 2, 0]}]},
+            vector_scale=2.0,
+            vector_color="steelblue",
+            output=tmp_path / "not-rendered.gif",
+        )
+    assert paint.call_count == 2
+    for call in paint.call_args_list:
+        actual = call.args[0].config
+        assert len(actual.vectors) == 2
+        assert actual.vector_scale == 2.0
+        assert actual.vectors[1].color == "#4682b4"
+        np.testing.assert_allclose(actual.vectors[1].origin, [2, 0, 0])
+        np.testing.assert_allclose(actual.vectors[1].vector, [0, 2, 0])
+        # The centered arrow's scaled tail/tip are (2,-2) and (12,2).
+        extent = np.abs(np.array([[2.0, -2.0], [12.0, 2.0]]) - actual.fixed_center).max()
+        assert actual.fixed_span / 2 > extent  # label clearance beyond the tip
+    assert len(cfg.vectors) == 1
+    assert cfg.vectors[0] is arrow
+    assert cfg.vector_scale == 0.5
+    np.testing.assert_array_equal(arrow.origin, [7, 0, 0.5])
+    np.testing.assert_array_equal(arrow.vector, [5, 2, 0.3])
+    assert [list(source.data.atoms) for source in mol._trajectory_sources] == source_atoms
 
 
 # ---------------------------------------------------------------------------
@@ -379,41 +478,16 @@ def test_orient_hkl_vectors_001_no_rotation():
     np.testing.assert_allclose(np.array(cfg.vectors[0].origin), [1.0, 1.0, 1.0], atol=1e-9)
 
 
-def test_orient_hkl_vectors_100_direction():
-    """Axis [100] on a cubic cell: a vector along lattice-a must point along +z after rotation."""
-    from xyzrender.types import RenderConfig
+def test_orient_hkl_vectors_100_moves_point_and_direction():
+    """[100] rotates the arrow direction and its displacement about the atom center."""
     from xyzrender.viewer import orient_hkl_to_view
 
-    g, cell_data = _cubic_graph_and_cell()
-    # The a-axis is [1,0,0]; viewing along [100] must align it with +z.
-    va = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.array([2.0, 2.0, 2.0]))
-    cfg = RenderConfig(vectors=[va])
-
-    orient_hkl_to_view(g, cell_data, "100", cfg)
-
-    np.testing.assert_allclose(np.array(cfg.vectors[0].vector), [0.0, 0.0, 1.0], atol=1e-9)
-
-
-def test_orient_hkl_vectors_100_origin():
-    """After [100] rotation the vector origin is rotated around the atom centroid."""
-    from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
-
-    a = 4.0
-    g, cell_data = _cubic_graph_and_cell(a)
-    pos = np.array([g.nodes[i]["position"] for i in g.nodes()])
-    centroid = pos.mean(axis=0)  # (2, 2, 2)
-
-    # Place the origin displaced by a along the a-axis from the centroid.
-    origin = centroid + np.array([a, 0.0, 0.0])
-    va = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=origin.copy())
-    cfg = RenderConfig(vectors=[va])
-
-    orient_hkl_to_view(g, cell_data, "100", cfg)
-
-    # The rotation maps displacement [a, 0, 0] → [0, 0, a].
-    expected_origin = centroid + np.array([0.0, 0.0, a])
-    np.testing.assert_allclose(np.array(cfg.vectors[0].origin), expected_origin, atol=1e-9)
+    graph, cell = _cubic_graph_and_cell(a=4.0)
+    arrow = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.array([6.0, 2.0, 2.0]))
+    cfg = RenderConfig(vectors=[arrow])
+    orient_hkl_to_view(graph, cell, "100", cfg)
+    np.testing.assert_allclose(cfg.vectors[0].vector, [0.0, 0.0, 1.0], atol=1e-9)
+    np.testing.assert_allclose(cfg.vectors[0].origin, [2.0, 2.0, 6.0], atol=1e-9)
 
 
 def test_orient_hkl_vectors_110_direction():

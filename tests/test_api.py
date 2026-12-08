@@ -13,8 +13,10 @@ from typing import Literal
 import networkx as nx
 import pytest
 
-from xyzrender import build_config, load, measure, render, renderer
+from xyzrender import build_config, config, load, measure, render, renderer
 from xyzrender.api import Molecule, SVGResult
+from xyzrender.selectors import original_index_map
+from xyzrender.types import ATOM_APPEARANCE
 
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
@@ -57,6 +59,48 @@ def test_load_cell_sets_cell_data():
     mol = load(STRUCTURES / "caffeine_cell.xyz", cell=True)
     assert mol.cell_data is not None
     assert mol.cell_data.lattice.shape == (3, 3)
+
+
+def test_load_stream_retains_state_cell_and_first_frame_boundary(tmp_path):
+    from io import StringIO
+
+    import numpy as np
+
+    text = '1\nLattice="10 0 0 0 10 0 0 0 10" Origin="1 2 3" charge=-1 multiplicity=1\nCl 1.2 2.3 3.4\n'
+    stream = StringIO("skip this prefix\n" + text + "malformed unused frame\n")
+    stream.readline()
+
+    mol = load(stream)
+
+    assert mol._input is not None
+    assert mol.cell_data is not None
+    assert mol.graph.graph["total_charge"] == -1
+    assert mol._input.charge == -1
+    assert mol._input.multiplicity == 1
+    np.testing.assert_array_equal(mol.cell_data.lattice, np.eye(3) * 10)
+    np.testing.assert_array_equal(mol.cell_data.cell_origin, [1, 2, 3])
+    assert mol._input.data.atoms == [("Cl", (1.2, 2.3, 3.4))]
+    assert not stream.closed
+    assert stream.readline() == "malformed unused frame\n"
+
+    path = tmp_path / "stream.xyz"
+    path.write_text(text + "malformed unused frame\n")
+    with path.open() as handle:
+        load(handle)
+        assert handle.tell() == len(text)
+        assert handle.readline() == "malformed unused frame\n"
+
+    bare = StringIO("* xyz -1 1\n17 1.2 2.3 3.4\n*\n")
+    inherited = load(bare)
+    overridden = load(
+        StringIO(text.replace("charge=-1 multiplicity=1", "charge=1 multiplicity=3")), charge=-1, multiplicity=1
+    )
+    assert inherited._input is not None
+    assert overridden._input is not None
+    assert (inherited._input.charge, inherited._input.multiplicity) == (-1, 1)
+    assert inherited._input.data.atoms == mol._input.data.atoms
+    assert (overridden._input.charge, overridden._input.multiplicity) == (-1, 1)
+    assert overridden.graph.graph["total_charge"] == -1
 
 
 def test_load_nci_detect():
@@ -131,10 +175,13 @@ def test_render_can_change_a_previous_nci_selection():
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=["hb"])
     original_rings = {frozenset(ring) for ring in mol.graph.graph["aromatic_rings"]}
 
-    with patch("xyzrender.renderer.render_svg", return_value="<svg />") as mock_render:
+    with (
+        patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
+        patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
+    ):
         render(mol, detect_nci=["pi"], exclude="2", orient=False)
 
-    rendered_graph = mock_render.call_args.args[0]
+    rendered_graph = drawing.call_args.args[0]
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
     assert nci_types == {"pi_pi_parallel", "pi_pi_t_shaped"}
     for sites in rendered_graph.graph["nci_centroid_sites"].values():
@@ -288,12 +335,13 @@ def test_render_unwrap_preserves_full_scaffold_chemistry(tmp_path, monkeypatch, 
             before_sources = copy.deepcopy([source.data.atoms for source in mol.ensemble._sources])
     observed = []
 
-    def capture(graph, config, **kwargs):
-        observed.append(graph)
-        return "<svg/>"
+    def capture(scene, *args, **kwargs):
+        observed.append(scene.model.graph if animated else scene)
+        return scene
 
-    target = "xyzrender.gif.render_rotation_gif" if animated else "xyzrender.renderer.render_svg"
+    target = "xyzrender.gif._render_rotation_gif" if animated else "xyzrender.renderer.drawing_scene"
     monkeypatch.setattr(target, capture)
+    monkeypatch.setattr("xyzrender.renderer._paint_svg", lambda _scene: "<svg/>")
     molecule = path if mol is None else mol
     with patch("xyzrender.readers.build_source", wraps=readers.build_source) as build:
         if animated:
@@ -401,17 +449,17 @@ def test_filter_then_highlight_list_uses_original_indices():
 
 
 def test_auto_orient_runs_after_atom_filter(monkeypatch):
-    from xyzrender import renderer
+    from xyzrender import align
 
     seen_shapes = []
 
-    original = renderer.pca_transform
+    original = align.pca_transform
 
     def record_pca_fit(pos, *args, **kwargs):
         seen_shapes.append(pos.shape)
         return original(pos, *args, **kwargs)
 
-    monkeypatch.setattr(renderer, "pca_transform", record_pca_fit)
+    monkeypatch.setattr(align, "pca_transform", record_pca_fit)
 
     render(_linear_test_molecule(), only="1-3")
 
@@ -421,7 +469,7 @@ def test_auto_orient_runs_after_atom_filter(monkeypatch):
 def test_filter_preserves_cell_data_for_periodic():
     from xyzrender.api import _filter_molecule_atoms
 
-    mol = load(STRUCTURES / "caffeine_cell.xyz")
+    mol = load(STRUCTURES / "caffeine_cell.xyz", vibration_mode=0)
     assert mol.cell_data is not None
 
     filtered = _filter_molecule_atoms(mol, only="C,N")
@@ -429,6 +477,11 @@ def test_filter_preserves_cell_data_for_periodic():
     assert filtered.cell_data is not None
     # cell_data is deep-copied, not aliased
     assert filtered.cell_data is not mol.cell_data
+    assert filtered.graph is not mol.graph
+    assert filtered._input is mol._input
+    assert mol._vibration is not None
+    assert filtered._vibration is mol._vibration
+    assert filtered._source().atoms == mol._source().atoms
     # Only C and N survived
     syms = {filtered.graph.nodes[n]["symbol"] for n in filtered.graph.nodes()}
     assert syms == {"C", "N"}
@@ -466,12 +519,23 @@ def test_render_ts_and_nci_bonds(caffeine):
 
 def test_render_vdw_all(ethanol):
     svg = str(render(ethanol, vdw=True, orient=False))
-    assert "vg" in svg  # vdw gradient id prefix present
+    assert re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', svg)
+    disabled = str(render(ethanol, config={"vdw_indices": []}, vdw=False, orient=False))
+    assert not re.search(r'fill="url\(#[^\"]*vgi?\d+\)"', disabled)
 
 
 def test_render_vdw_specific(ethanol):
-    result = render(ethanol, vdw=[1, 3], orient=False)
+    from unittest.mock import patch
+
+    from xyzrender import renderer
+
+    definition = {"vdw_indices": [2], "colors": {"O": "teal"}}
+    with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as painter:
+        result = render(ethanol, config=definition, vdw=[1, 3], exclude="2", orient=False)
     assert str(result).startswith("<svg")
+    graph = painter.call_args.args[0].graph
+    assert [node for node, data in graph.nodes(data=True) if data[ATOM_APPEARANCE].vdw] == [0, 1]
+    assert definition == {"vdw_indices": [2], "colors": {"O": "teal"}}
 
 
 def test_render_idx(caffeine):
@@ -561,11 +625,11 @@ def test_bond_cmap_keeps_original_atom_numbers_after_filtering(ethanol, tmp_path
         values.write_text("2 3 0.5\n")
     captured = {}
 
-    def capture(graph, config, **kwargs):
-        captured["cmap"] = config.bond_cmap
+    def capture(scene, **kwargs):
+        captured["cmap"] = scene.config.bond_cmap
         return "<svg />"
 
-    monkeypatch.setattr("xyzrender.renderer.render_svg", capture)
+    monkeypatch.setattr("xyzrender.renderer._paint_svg", capture)
     render(ethanol, only="2,3", bond_cmap=values)
     assert captured["cmap"] == {(0, 1): 0.5}
 
@@ -580,7 +644,7 @@ def test_resolve_bond_cmap_is_topology_readonly(ethanol, tmp_path, from_file):
     if from_file:
         values = tmp_path / "bonds.txt"
         values.write_text("3 4 0.5\n")
-    out = _resolve_bond_cmap(values, graph)
+    out = _resolve_bond_cmap(values, graph, mapping=original_index_map(graph, real_atoms=True))
     assert out[(2, 3)] == 0.5
     assert not graph.has_edge(2, 3)
 
@@ -660,8 +724,8 @@ def test_stereocenter_hydrogens():
     stereogenic = _tetrahedral_carbon_graph(("H", "F", "Cl", "Br"))
     non_stereogenic = _tetrahedral_carbon_graph(("H", "F", "F", "Br"))
 
-    assert renderer._stereocenter_hydrogens(stereogenic) == {1}
-    assert renderer._stereocenter_hydrogens(non_stereogenic) == set()
+    assert config._stereocenter_hydrogens(stereogenic) == {1}
+    assert config._stereocenter_hydrogens(non_stereogenic) == set()
 
 
 def test_render_wires_stereocenter_hydrogens(monkeypatch):
@@ -669,10 +733,10 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
     calls = []
 
     def track_call(render_graph):
-        calls.append(render_graph)
+        calls.append(render_graph.copy())
         return {1}
 
-    monkeypatch.setattr(renderer, "_stereocenter_hydrogens", track_call)
+    monkeypatch.setattr(config, "_stereocenter_hydrogens", track_call)
 
     render(Molecule(graph), no_hy=True, orient=False, gradient=False)
 
@@ -891,9 +955,22 @@ def test_render_mol_oriented_flag_suppresses_pca():
 # ---------------------------------------------------------------------------
 
 
-def test_render_inline_labels(caffeine):
-    result = render(caffeine, labels=["1 2 d", "1 2 3 a"], orient=False)
+def test_render_inline_labels(tmp_path):
+    from unittest.mock import patch
+
+    from xyzrender import renderer
+
+    source = tmp_path / "two.xyz"
+    source.write_text(((STRUCTURES / "asparagine.xyz").read_text().rstrip() + "\n") * 2)
+    mol = load(source, ensemble=True, auto_align=False)
+    metadata = dict(mol.graph.graph)
+    with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as painter:
+        result = render(mol, labels=["1 2 d", "1 2 3 a", ["1", "Hello world"]], stereo=["point"], orient=False)
     assert str(result).startswith("<svg")
+    texts = [annotation.text for annotation in painter.call_args.args[0].config.annotations]
+    assert texts.count("Hello world") == 1
+    assert texts.count("R") == 1  # Bind once to the primary source, before conformer composition.
+    assert mol.graph.graph == metadata
 
 
 def test_render_label_file():
@@ -1125,7 +1202,9 @@ def test_atom_opacity_all_fades_every_atom(caffeine, spec):
     """`all` / `*` selectors fade every (real) atom in one shot."""
     from xyzrender.api import _resolve_atom_opacity
 
-    resolved = _resolve_atom_opacity([(spec, 0.3)], caffeine.graph)
+    resolved = _resolve_atom_opacity(
+        [(spec, 0.3)], caffeine.graph, mapping=original_index_map(caffeine.graph, real_atoms=True)
+    )
     n_real = sum(1 for _, d in caffeine.graph.nodes(data=True) if d.get("symbol", "") != "*")
     assert len(resolved) == n_real
     assert all(v == pytest.approx(0.3) for v in resolved.values())
@@ -1159,7 +1238,9 @@ def test_atom_opacity_selector_overwrites_earlier(caffeine):
     """Later selector spec overwrites earlier values for overlapping atoms."""
     from xyzrender.api import _resolve_atom_opacity
 
-    resolved = _resolve_atom_opacity([("1-3", 0.3), ("2", 0.7)], caffeine.graph)
+    resolved = _resolve_atom_opacity(
+        [("1-3", 0.3), ("2", 0.7)], caffeine.graph, mapping=original_index_map(caffeine.graph, real_atoms=True)
+    )
     # Atom 2 (0-indexed 1) should carry the later value.
     assert resolved[0] == pytest.approx(0.3)
     assert resolved[1] == pytest.approx(0.7)

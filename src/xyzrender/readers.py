@@ -6,18 +6,27 @@ Dispatches to :mod:`xyzrender.parsers` (format-specific parsers) and
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import sys
 from dataclasses import replace
-from itertools import islice
+from io import TextIOBase
+from itertools import chain, islice
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, TypeAlias, cast
 
 import numpy as np
 from xyzgraph import DATA, build_graph
 
-from xyzrender.types import CellData, SourceInput
+from xyzrender.parsers import MolData
+from xyzrender.types import CellData, Molecule, SourceFrame, SourceInput, VibrationFrames
+
+if TYPE_CHECKING:
+    import networkx as nx
+
+    from xyzrender.cube import CubeData
+
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +171,7 @@ def _read_cube_source(
 
 
 def read_source(
-    path: str | Path,
+    path: str | Path | TextIOBase,
     frame: int = 0,
     charge: int = 0,
     multiplicity: int | None = None,
@@ -179,6 +188,8 @@ def read_source(
     """
     import xyzrender.parsers as fmt
 
+    if isinstance(path, TextIOBase):
+        return _read_text_source(path, charge, multiplicity, kekule, rebuild, quick), None
     p = str(path)
     logger.info("Loading %s", p)
     cell_data = None
@@ -465,46 +476,39 @@ def _stamp_file_colors(graph: nx.Graph, data) -> None:
     logger.debug("Applied %d per-atom colours from file", len(data.colors))
 
 
-def load_ts_molecule(
+def read_vibration_data(
     path: str | Path,
-    charge: int = 0,
-    multiplicity: int | None = None,
-    mode: int = 0,
-    ts_frame: int = 0,
-    kekule: bool = False,
-) -> tuple[nx.Graph, list[dict]]:
-    """Load TS and detect forming/breaking bonds via graphRC.
+    *,
+    mode: int,
+    ts_frame: int,
+    n_frames: int | None,
+    charge: int | None,
+    multiplicity: int | None,
+    kekule: bool,
+    analyse: bool,
+) -> tuple[nx.Graph | None, dict]:
+    """Read generated motion and optional declared TS chemistry with graphRC.
 
-    Accepts QM output files or multi-frame XYZ trajectories (e.g. IRC paths).
-    Returns the TS graph (with ``TS=True`` edges) and the trajectory frames.
-
-    Parameters
-    ----------
-    path:
-        Path to the QM output file or multi-frame XYZ.
-    charge:
-        Formal charge.
-    multiplicity:
-        Spin multiplicity.
-    mode:
-        Vibrational mode index for TS detection.
-    ts_frame:
-        Frame index of the TS geometry in the trajectory.
-    kekule:
-        Convert aromatic bonds to Kekulé form.
-
-    Returns
-    -------
-    graph : networkx.Graph
-        TS graph with ``TS=True`` edges for forming/breaking bonds.
-    frames : list of dict
-        Trajectory frames as ``{"symbols": [...], "positions": [[x,y,z], ...]}``.
+    This is the only generation/analysis adapter. File-state admission belongs
+    to the caller; graphRC's public result carries positions and frequencies.
+    Missing analysis charge uses graphRC's existing default zero; ordinary
+    source construction retains its separate unknown-charge inference.
     """
     try:
-        from graphrc import run_vib_analysis
+        from graphrc import load_trajectory, run_vib_analysis
     except ImportError:
-        msg = "TS detection requires graphrc: pip install 'xyzrender[ts]'"
+        msg = (
+            "TS detection requires graphrc: pip install 'xyzrender[ts]'"
+            if analyse
+            else "Vibration GIF requires graphrc"
+        )
         raise ImportError(msg) from None
+
+    frame_kwargs = {}
+    if n_frames is not None:
+        frame_kwargs["n_frames"] = n_frames
+    if not analyse:
+        return None, load_trajectory(str(path), mode=mode, save_to_disk=False, print_output=False, **frame_kwargs)
 
     logger.info("Running graphRC analysis on %s (ts_frame=%d)", path, ts_frame)
     results = run_vib_analysis(
@@ -512,9 +516,12 @@ def load_ts_molecule(
         mode=mode,
         ts_frame=ts_frame,
         enable_graph=True,
-        charge=charge,
+        charge=0 if charge is None else charge,
         multiplicity=multiplicity,
+        save_trajectory=False,
+        save_displacement=False,
         print_output=False,
+        **frame_kwargs,
     )
 
     graph = results["graph"]["ts_graph"]
@@ -536,7 +543,30 @@ def load_ts_molecule(
     logger.info(
         "TS graph: %d atoms, %d bonds, %d frames", graph.number_of_nodes(), graph.number_of_edges(), len(frames)
     )
-    return graph, frames
+    return graph, results["trajectory"]
+
+
+def load_ts_molecule(
+    path: str | Path,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    mode: int = 0,
+    ts_frame: int = 0,
+    kekule: bool = False,
+) -> tuple[nx.Graph, list[dict]]:
+    """Load graphRC's TS graph and frames, retaining the public tuple contract."""
+    graph, trajectory = read_vibration_data(
+        path,
+        mode=mode,
+        ts_frame=ts_frame,
+        n_frames=None,
+        charge=charge,
+        multiplicity=multiplicity,
+        kekule=kekule,
+        analyse=True,
+    )
+    assert graph is not None
+    return graph, trajectory["frames"]
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +613,222 @@ def detect_nci(graph: nx.Graph, nci_types: bool | str | list[str] = True) -> nx.
     nci_graph = build_nci_graph(graph, ncis)
     logger.info("Detected %d NCI interactions", len(ncis))
     return nci_graph
+
+
+def _unwrap_source_input(source: SourceInput) -> SourceInput:
+    """Normalize canonical atoms/cell, preserving input identity for no change."""
+    if source.cell_data is None:
+        return source
+    from xyzrender.crystal import unwrap_source_atoms
+
+    data = source.data
+    atoms = unwrap_source_atoms(data.atoms, source.cell_data, bonds=None if source.rebuild else data.bonds)
+    if np.allclose([p for _, p in atoms], [p for _, p in data.atoms], atol=1e-8, rtol=0):
+        return source
+    return replace(source, data=replace(data, atoms=atoms, pbc_cell=source.cell_data.lattice))
+
+
+def _molecule_from_source(
+    source: SourceInput,
+    cube_data: CubeData | None = None,
+    *,
+    volume_compatible: bool,
+    camera: bool = True,
+    unwrap: bool = False,
+) -> Molecule:
+    """Bind canonical input once with explicit original-volume eligibility."""
+    normalized = _unwrap_source_input(source) if unwrap else source
+    changed = normalized is not source
+    camera_center = None
+    if changed:
+        camera_center = np.array([p for sym, p in source.data.atoms if sym != "*"], dtype=float).mean(axis=0)
+        source = normalized
+    graph = build_source(source)
+    if source.nci_types is None or source.nci_types:
+        graph = detect_nci(graph, True if source.nci_types is None else sorted(source.nci_types))
+    mol = Molecule(graph=graph, cube_data=cube_data, cell_data=copy.deepcopy(source.cell_data))
+    mol._input = source
+    mol._source_frame = SourceFrame.from_graph(
+        graph,
+        atoms=source.data.atoms,
+        volume_compatible=volume_compatible and not changed,
+    )
+    rotation = graph.graph.pop("camera_rotation", None)
+    if rotation is not None and camera:
+        mol._apply_camera(np.asarray(rotation, dtype=float), source_center=camera_center)
+    return mol
+
+
+def _molecule_from_analysis(
+    graph: nx.Graph,
+    *,
+    cell_data: CellData | None = None,
+    nci_detect: bool | str | list[str] = False,
+    camera: bool = True,
+    camera_rotation: np.ndarray | None = None,
+) -> Molecule:
+    """Admit declared chemistry before source capture and one known camera.
+
+    An owned same-input cell takes precedence; otherwise the declared graph
+    supplies its cell. Graph camera metadata takes precedence over a fallback.
+    """
+    from xyzrender.types import CellData
+
+    if cell_data is None and "lattice" in graph.graph:
+        cell_data = CellData(
+            lattice=np.array(graph.graph["lattice"], dtype=float),
+            cell_origin=np.array(graph.graph.get("lattice_origin", np.zeros(3)), dtype=float),
+        )
+    if cell_data is not None:
+        graph.graph.update(lattice=cell_data.lattice, lattice_origin=cell_data.cell_origin)
+    if nci_detect:
+        graph = detect_nci(graph, nci_detect)
+    mol = Molecule(graph=graph, cell_data=cell_data)
+    mol._source()
+    rotation = graph.graph.pop("camera_rotation", camera_rotation)
+    if rotation is not None and camera:
+        mol._apply_camera(np.asarray(rotation, dtype=float))
+    return mol
+
+
+def load_vibration_source(
+    path: str | Path,
+    *,
+    source: SourceInput | tuple[SourceInput, ...] | None = None,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    mode: int = 0,
+    ts_frame: int = 0,
+    n_frames: int | None = None,
+    analyse: bool = False,
+    camera: bool = True,
+) -> Molecule:
+    """Admit graphRC generation and its actual physical reference once.
+
+    A supplied canonical input owns file state, cell and chemistry policy.
+    Raw compatibility callers retain their explicit state defaults. Generated
+    frames share one ordered physical identity; view and motion remain separate.
+    """
+    file_sources: tuple[SourceInput, ...] | None = None
+    if isinstance(source, SourceInput) or source is None:
+        context = source
+    else:
+        file_sources = source
+        if not 0 <= ts_frame < len(file_sources):
+            raise ValueError(f"vibration reference frame {ts_frame} out of range for {len(file_sources)} frames")
+        context = file_sources[ts_frame]
+        if any(frame.chemistry != context.chemistry for frame in file_sources):
+            raise ValueError(
+                "vibration requires fixed atom identities, electronic state and chemistry policy; "
+                "use trajectory mode for frames with different chemistry"
+            )
+    if file_sources is not None and not analyse:
+        graph = None
+        sources = file_sources
+        frequencies = None
+    else:
+        graph, trajectory = read_vibration_data(
+            path,
+            mode=mode,
+            ts_frame=ts_frame,
+            n_frames=n_frames,
+            charge=context.charge if context is not None else charge,
+            multiplicity=context.multiplicity if context is not None else multiplicity,
+            kekule=context.kekule if context is not None else kekule,
+            analyse=analyse,
+        )
+        frames = trajectory["frames"]
+        if not frames or not 0 <= ts_frame < len(frames):
+            raise ValueError(f"vibration reference frame {ts_frame} out of range for {len(frames)} frames")
+        symbols = list(frames[ts_frame]["symbols"])
+        if context is not None and [symbol for symbol, _ in context.data.atoms] != symbols:
+            raise ValueError("vibration source and generated reference must use the same atom identities and order")
+        if file_sources is not None and len(frames) != len(file_sources):
+            raise ValueError("vibration analysis frames must match the admitted XYZ source count")
+        generated = []
+        for index, frame in enumerate(frames):
+            positions = np.asarray(frame["positions"], dtype=float)
+            if list(frame["symbols"]) != symbols or positions.shape != (len(symbols), 3):
+                raise ValueError(f"vibration frame {index} must preserve reference atom identities and coordinate rows")
+            if file_sources is None:
+                generated.append([(symbol, tuple(point)) for symbol, point in zip(symbols, positions, strict=True)])
+        template = (
+            context
+            if context is not None
+            else SourceInput(
+                MolData(generated[ts_frame], bonds=None, charge=charge),
+                charge=charge,
+                multiplicity=multiplicity,
+                kekule=kekule,
+            )
+        )
+        sources = (
+            file_sources
+            if file_sources is not None
+            else tuple(replace(template, data=replace(template.data, atoms=atoms)) for atoms in generated)
+        )
+        frequencies = trajectory.get("frequencies")
+    selected = sources[ts_frame]
+    if graph is None:
+        mol = _molecule_from_source(sources[ts_frame], volume_compatible=True, camera=camera)
+    else:
+        real_nodes = [data for _, data in graph.nodes(data=True) if data.get("symbol") != "*"]
+        if [data["symbol"] for data in real_nodes] != [symbol for symbol, _ in selected.data.atoms]:
+            raise ValueError("vibration analysis graph must preserve generated reference atom identities and order")
+        centroids = set(graph.graph.get("nci_centroid", ()))
+        if any(data.get("symbol") == "*" and node not in centroids for node, data in graph.nodes(data=True)):
+            raise ValueError("vibration analysis requires registered companion nodes for generated-frame motion")
+        # Declared topology belongs to the actual generated reference. Bind
+        # its canonical rows before source capture, contacts and the camera.
+        for data, (_, position) in zip(real_nodes, selected.data.atoms, strict=True):
+            data["position"] = position
+        mol = _molecule_from_analysis(
+            graph,
+            cell_data=copy.deepcopy(selected.cell_data),
+            nci_detect=True if selected.nci_types is None else sorted(selected.nci_types),
+            camera=camera,
+            camera_rotation=None if selected.data.camera is None else selected.data.camera.rotation,
+        )
+    if selected.cell_data is None and mol.cell_data is not None:
+        # Same-analysis metadata is a canonical default, never a replacement
+        # for an explicit per-frame cell or Origin. Retain it before workers.
+        declared_cell = copy.deepcopy(mol.cell_data)
+        mol._source().pose.inverse().apply_cell(declared_cell)
+        sources = tuple(
+            replace(frame, cell_data=declared_cell, data=replace(frame.data, pbc_cell=declared_cell.lattice))
+            if frame.cell_data is None
+            else frame
+            for frame in sources
+        )
+    mol._vibration = VibrationFrames(
+        mode=mode,
+        reference_idx=ts_frame,
+        sources=sources,
+        frequencies=None if frequencies is None else tuple(float(value) for value in frequencies),
+        frame_request=n_frames,
+    )
+    return mol
+
+
+def vibration_reference(mol: Molecule) -> Molecule:
+    """Own the admitted animation reference in the model's known view.
+
+    Viewer wrapping can change a static model's physical reference; generated
+    displacements retain their original source. Chemistry and cached scientific
+    metadata are copied, while only mapped atom coordinates are restored.
+    """
+    vibration = cast("VibrationFrames", mol._vibration)
+    selected = vibration.sources[vibration.reference_idx]
+    result = mol.copy()
+    source = result._source()
+    positions = source.pose.points(np.asarray([point for _, point in selected.data.atoms], dtype=float))
+    for node, row in source.nodes:
+        result.graph.nodes[node]["position"] = tuple(positions[row])
+    result._source_frame = replace(source, atoms=tuple(selected.data.atoms))
+    if result._input is not None:
+        result._input = selected
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -781,16 +1027,50 @@ def load_stdin(charge: int = 0, multiplicity: int | None = None, kekule: bool = 
     networkx.Graph
         Molecular graph.
     """
-    text = sys.stdin.read()
-    atoms = _parse_auto(text)
-    # Try to extract charge/mult from piped text (user flags take priority)
-    from xyzrender.inputs import _get_charge_mult
+    source, _ = read_source(cast("TextIOBase", sys.stdin), charge=charge, multiplicity=multiplicity, kekule=kekule)
+    return build_source(source)
 
-    lines = text.splitlines()
-    fc, fm = _get_charge_mult(lines, 0)
-    c = charge if charge != 0 else fc
-    m = multiplicity if multiplicity is not None else fm
-    return build_graph(atoms, charge=c, multiplicity=m, kekule=kekule)
+
+def _read_text_source(
+    stream: TextIOBase,
+    charge: int = 0,
+    multiplicity: int | None = None,
+    kekule: bool = False,
+    rebuild: bool = False,
+    quick: bool = False,
+) -> SourceInput:
+    """Admit one XYZ frame or legacy atom lines without owning the stream.
+
+    Counted XYZ retains the iterator's state/cell and consumes only one frame.
+    Bare atom lines keep their existing charge/spin hints and lexical grammar.
+    """
+    lines = iter(stream.readline, "")
+    prefix = []
+    for line in lines:
+        prefix.append(line)
+        if line.strip():
+            break
+    lines = chain(prefix, lines)
+    header = prefix[-1] if prefix else ""
+    try:
+        int(header.strip())
+    except ValueError:
+        from xyzrender.inputs import _get_charge_mult
+        from xyzrender.parsers import MolData
+
+        raw_lines = list(lines)
+        file_charge, file_mult = _get_charge_mult(raw_lines, 0)
+        return SourceInput(
+            MolData(_parse_lines(raw_lines), bonds=None, charge=file_charge),
+            charge=charge if charge != 0 else file_charge,
+            multiplicity=multiplicity if multiplicity is not None else file_mult,
+            kekule=kekule,
+            rebuild=rebuild,
+            quick=quick,
+        )
+    return next(
+        _iter_xyz_sources(lines, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick)
+    )
 
 
 def _parse_auto(text: str) -> list[tuple[str, tuple[float, float, float]]]:
