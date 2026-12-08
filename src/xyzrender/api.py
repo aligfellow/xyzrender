@@ -3355,9 +3355,15 @@ def _apply_overlay(
         apply_bond_rules(g2, _ov_cfg)
 
     if cfg.auto_align:
-        # Strings (any selector grammar) and 0-indexed lists pass straight
-        # through to overlay.align(); selectors handles both uniformly.
-        aligned2 = align(g1, g2, align_atoms=align_atoms)
+        # Strings pass straight through to overlay.align() (selectors resolves
+        # 1-based tokens); public 1-indexed list[int] converts to 0-indexed.
+        resolved_align_atoms: str | list[int] | None = align_atoms
+        if isinstance(align_atoms, list):
+            if any(idx < 1 for idx in align_atoms):
+                msg = f"align_atoms indices are 1-indexed (got {align_atoms!r})"
+                raise ValueError(msg)
+            resolved_align_atoms = [idx - 1 for idx in align_atoms]
+        aligned2 = align(g1, g2, align_atoms=resolved_align_atoms)
     else:
         # Keep mol2's raw coordinates — but mirror whatever rigid transform mol1
         # received during PCA-orientation so the two stay co-registered when the
@@ -3379,6 +3385,19 @@ def _apply_overlay(
         aligned2 = aligned2[keep_mask]
         drop = [nid for idx, nid in enumerate(nodes_before) if not keep_mask[idx]]
         g2.remove_nodes_from(drop)
+        if cfg.overlay.ts_bonds:
+            n2_before = len(nodes_before)
+            old_to_new = {
+                old_idx: new_idx for new_idx, old_idx in enumerate(i for i, keep in enumerate(keep_mask) if keep)
+            }
+            remapped_ts: list[tuple[int, int]] = []
+            for i, j in cfg.overlay.ts_bonds:
+                if not (0 <= i < n2_before and 0 <= j < n2_before):
+                    msg = f"--overlay-ts-bond pair ({i + 1}, {j + 1}) out of range for overlay with {n2_before} atoms"
+                    raise ValueError(msg)
+                if i in old_to_new and j in old_to_new:
+                    remapped_ts.append((old_to_new[i], old_to_new[j]))
+            cfg.overlay.ts_bonds = remapped_ts
 
     merged = merge_graphs(g1, g2, aligned2, cfg)
 

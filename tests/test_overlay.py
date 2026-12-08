@@ -636,3 +636,38 @@ def test_overlay_no_ts_bond_leaves_overlay_edges_unmarked(caffeine):
     merged = merge_graphs(g, copy.deepcopy(g), aligned, build_config("default"))
     overlay_edges = [(i, j, d) for i, j, d in merged.edges(data=True) if i >= n or j >= n]
     assert not any(d.get("TS") for _, _, d in overlay_edges)
+
+
+def test_render_overlay_align_atoms_is_one_indexed(caffeine):
+    """render(..., align_atoms=[...]) converts 1-indexed lists (including last atom N)."""
+    n = caffeine.graph.number_of_nodes()
+    svg = str(render(caffeine, overlay=caffeine, align_atoms=[1, 2, n], orient=False))
+    assert svg.startswith("<svg")
+
+    with pytest.raises(ValueError, match="1-indexed"):
+        render(caffeine, overlay=caffeine, align_atoms=[0, 1, 2], orient=False)
+
+
+def test_overlay_show_remaps_overlay_ts_bonds(caffeine):
+    """Combining overlay.show with overlay.ts_bonds remaps surviving indices and drops hidden ones."""
+    from unittest.mock import patch
+
+    from xyzrender import OverlayConfig
+
+    with (
+        patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
+        patch("xyzrender.renderer._paint_svg", return_value="<svg/>"),
+    ):
+        render(
+            caffeine,
+            overlay=caffeine,
+            # Keep 1-based atoms 2-4 (0-based 1, 2, 3); TS bond (1, 2) survives as new (0, 1),
+            # while (0, 1) touches hidden atom 0 and is dropped.
+            overlay_config=OverlayConfig(show=["2-4"], ts_bonds=[(1, 2), (0, 1)]),
+            orient=False,
+        )
+
+    merged = drawing.call_args.args[0]
+    n1 = caffeine.graph.number_of_nodes()
+    ts_overlay_edges = [(u - n1, v - n1) for u, v, d in merged.edges(data=True) if d.get("TS") and u >= n1 and v >= n1]
+    assert ts_overlay_edges == [(0, 1)]

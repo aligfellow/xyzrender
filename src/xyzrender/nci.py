@@ -187,12 +187,16 @@ def find_nci_regions(
     isovalue: float = 0.3,
     *,
     mode: str = _SURFACE_MODE_LOW,
+    dens_data: np.ndarray | None = None,
+    dens_cutoff: float | None = None,
 ) -> list[Lobe3D]:
     """Find connected 3D interaction regions via BFS flood-fill.
 
     *mode* selects the polarity: ``"low_field"`` extracts ``data < isovalue``
     (NCIPLOT RDG), ``"high_field"`` extracts ``data > isovalue`` (Multiwfn
     IGMH δg), and ``"auto"`` classifies from the data distribution.
+    When *dens_data* and *dens_cutoff* are provided, voxels with
+    ``abs(dens_data) > dens_cutoff`` are excluded.
     """
     shape = grad_data.shape
     s1, s2 = shape[1] * shape[2], shape[2]
@@ -209,6 +213,8 @@ def find_nci_regions(
         mask = grad_data > isovalue
     else:
         raise ValueError(f"Unknown surface mode: {mode!r}")
+    if dens_data is not None and dens_cutoff is not None:
+        mask = mask & (np.abs(dens_data) <= dens_cutoff)
 
     visited = np.zeros(shape, dtype=bool)
     visited[~mask] = True  # non-mask cells don't need visiting
@@ -530,6 +536,8 @@ def build_nci_contours(
             grad_cube.steps,
             isovalue=isovalue,
             mode=surface_mode,
+            dens_data=dens_cube.grid_data,
+            dens_cutoff=params.dens_cutoff,
         )
 
     # Project each region to 2D

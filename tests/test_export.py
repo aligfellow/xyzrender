@@ -78,3 +78,16 @@ def test_svg_to_pdf_writes_file(cairosvg, tmp_path):
     assert out.exists()
     assert out.stat().st_size > 0
     assert out.read_bytes()[:4] == b"%PDF"
+
+
+def test_svg_to_png_cairosvg_fallback_preserves_aspect_ratio(cairosvg, monkeypatch, tmp_path):
+    from PIL import Image
+
+    from xyzrender.export import svg_to_png
+
+    monkeypatch.setattr("xyzrender.export._has_resvg", lambda: False)
+    wide = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"></svg>'
+    out = tmp_path / "wide.png"
+    svg_to_png(wide, str(out), dpi=96)
+    img = Image.open(out)
+    assert img.width == 2 * img.height

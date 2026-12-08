@@ -505,3 +505,103 @@ def test_compute_nci_surface_auto_classifies_high_field_surface():
 
     assert cfg.nci_contours is not None
     assert cfg.nci_contours.lobes
+
+
+def test_density_contour_inner_rings_match_cropped_bounds():
+    """Cropped density contour/dot inner rings must not double-apply scale_offset."""
+    from xyzrender.dens import build_density_contours
+
+    n = 20
+    step = 0.5
+    axis = (np.arange(n) - (n - 1) / 2.0) * step
+    x, y, z = np.meshgrid(axis, axis, axis, indexing="ij")
+    dens = np.exp(-((x * x + y * y + z * z) / 2.0))
+    cube = cube_from_array(dens, origin=(axis[0],) * 3)
+
+    # Wide fixed_bounds forces cropping (r0 > 0, c0 > 0).
+    contours = build_density_contours(
+        cube,
+        isovalue=0.1,
+        color="#336699",
+        fixed_bounds=(-12.0, 12.0, -12.0, 12.0),
+        surface_style="contour",
+    )
+    assert contours.lobes
+    lobe = contours.lobes[0]
+    assert lobe.loops
+    assert lobe.mesh_iso_loops
+    outer = np.vstack(lobe.loops)
+    inner = np.vstack(lobe.mesh_iso_loops)
+    # Inner iso-loops must lie inside the outer contour bounding box (not shifted by +scale_offset).
+    assert inner[:, 0].min() >= outer[:, 0].min() - 2.0
+    assert inner[:, 0].max() <= outer[:, 0].max() + 2.0
+    assert inner[:, 1].min() >= outer[:, 1].min() - 2.0
+    assert inner[:, 1].max() <= outer[:, 1].max() + 2.0
+
+
+def test_esp_cropped_heatmap_uses_cropped_img_bounds():
+    """Cropped ESP PNG must map onto its cropped world window, not full fixed_bounds."""
+    import re
+
+    from xyzrender.esp import build_esp_surface, esp_surface_svg
+
+    n = 20
+    step = 0.5
+    axis = (np.arange(n) - (n - 1) / 2.0) * step
+    x, y, z = np.meshgrid(axis, axis, axis, indexing="ij")
+    dens = np.exp(-((x * x + y * y + z * z) / 2.0))
+    dens_cube = cube_from_array(dens, origin=(axis[0],) * 3)
+    esp_cube = cube_from_array(x, origin=(axis[0],) * 3)
+
+    surf = build_esp_surface(
+        dens_cube,
+        esp_cube,
+        ESPParams(isovalue=0.1),
+        fixed_bounds=(-15.0, 15.0, -15.0, 15.0),
+    )
+    assert surf.img_bounds is not None
+    ix_min, ix_max, iy_min, iy_max = surf.img_bounds
+    assert ix_min > -14.0
+    assert ix_max < 14.0
+    assert iy_min > -14.0
+    assert iy_max < 14.0
+
+    svg_text = "\n".join(esp_surface_svg(surf, scale=10.0, cx=0.0, cy=0.0, canvas_w=400, canvas_h=400))
+    m = re.search(r'<image id="esp_heatmap" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"', svg_text)
+    assert m is not None
+    assert float(m.group(3)) == pytest.approx(10.0 * (ix_max - ix_min), abs=0.2)
+    assert float(m.group(4)) == pytest.approx(10.0 * (iy_max - iy_min), abs=0.2)
+
+
+def test_density_and_esp_empty_above_isovalue_return_empty():
+    """Isovalues above cube maximum return empty surfaces instead of raising ValueError."""
+    from xyzrender.dens import build_density_contours
+    from xyzrender.esp import build_esp_surface
+
+    arr = np.full((6, 6, 6), 0.01, dtype=float)
+    dens_cube = cube_from_array(arr)
+    esp_cube = cube_from_array(arr)
+
+    dens = build_density_contours(dens_cube, isovalue=10.0, color="#336699")
+    esp = build_esp_surface(dens_cube, esp_cube, ESPParams(isovalue=10.0))
+    assert dens.lobes == []
+    assert esp.layers == []
+    assert esp.png_data_uri == ""
+
+
+def test_nci_dens_cutoff_filters_high_density_voxels():
+    """NCIParams.dens_cutoff excludes voxels where abs(rho) > dens_cutoff."""
+    from xyzrender.nci import build_nci_contours
+
+    grad = np.full((12, 12, 12), 1.0, dtype=float)
+    grad[4:8, 4:8, 4:8] = 0.1  # low-RDG interaction region
+    dens = np.zeros((12, 12, 12), dtype=float)
+    dens[4:8, 4:8, 4:8] = -0.2  # |rho| = 0.2
+
+    grad_cube = cube_from_array(grad)
+    dens_cube = cube_from_array(dens)
+
+    unfiltered = build_nci_contours(grad_cube, dens_cube, NCIParams(isovalue=0.5, dens_cutoff=None))
+    filtered = build_nci_contours(grad_cube, dens_cube, NCIParams(isovalue=0.5, dens_cutoff=0.05))
+    assert len(unfiltered.lobes) >= 1
+    assert filtered.lobes == []

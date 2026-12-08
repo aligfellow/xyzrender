@@ -554,3 +554,17 @@ def test_cli_rejects_conflicting_maps_before_opening_property_files(tmp_path):
     assert "Atom and bond colormaps are mutually exclusive" in result.stderr
     assert "Traceback" not in result.stderr
     assert not output.exists()
+
+
+def test_cli_hull_pores_dispatches_to_render(monkeypatch, tmp_path):
+    """--hull pores is accepted by CLI parsing and forwarded to api.render(hull='pores')."""
+    from unittest.mock import patch
+
+    from xyzrender import api
+    from xyzrender.cli import main
+
+    out = tmp_path / "pores.svg"
+    monkeypatch.setattr(sys, "argv", ["xyzrender", str(_CAFFEINE), "--hull", "pores", "--no-orient", "-o", str(out)])
+    with patch.object(api, "render") as mock_render:
+        main()
+    assert mock_render.call_args.kwargs["hull"] == "pores"

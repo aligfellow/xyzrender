@@ -79,6 +79,10 @@ def build_density_contours(
         mask = cube.grid_data >= isovalue
         flat_indices = np.flatnonzero(mask)
 
+    if flat_indices.size == 0:
+        x_min, x_max, y_min, y_max = fixed_bounds if fixed_bounds is not None else (0.0, 0.0, 0.0, 0.0)
+        return SurfaceContours(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, pos_color=color, neg_color=color)
+
     values_flat = cube.grid_data.ravel()
     lobe_pos = pos_flat_ang[flat_indices].copy()
     lobe_vals = values_flat[flat_indices]
@@ -157,7 +161,7 @@ def build_density_contours(
                 iso_loops, _grid = extract_mesh_geometry(
                     blurred,
                     float(isovalue),
-                    scale_offset / _up,
+                    np.zeros(2),
                     n_iso_levels=_n_iso,
                     n_lines=0,
                 )

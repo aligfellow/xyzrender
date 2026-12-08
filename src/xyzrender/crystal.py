@@ -44,25 +44,6 @@ logger = logging.getLogger(__name__)
 __all__ = ["add_crystal_images", "build_supercell", "load_crystal", "unwrap_molecules"]
 
 
-def _build_threshold_matrix(syms: list[str]) -> np.ndarray:
-    """Return an (n, n) matrix of bond-distance cutoffs for a list of element symbols.
-
-    Groups atoms by unique element so the inner work is O(E²) where E is the
-    number of distinct elements, not O(n²) in Python.
-    """
-    unique = sorted(set(syms))
-    elem_to_idx = {s: i for i, s in enumerate(unique)}
-
-    # Build a small (E, E) cutoff matrix for unique elements only, then
-    # expand to (n, n) by mapping each atom to its element row/col.
-    vdw = np.array([DATA.vdw.get(s, 2.0) for s in unique])
-    tf = np.array([[_bond_threshold_factor(si, sj) for sj in unique] for si in unique])
-    elem_thresh = tf * (vdw[:, None] + vdw[None, :])  # (E, E)
-
-    idx = np.array([elem_to_idx[s] for s in syms])  # (n,)
-    return elem_thresh[idx[:, None], idx[None, :]]  # (n, n)
-
-
 def _build_elem_thresh(syms: list[str]) -> tuple[np.ndarray, np.ndarray, float]:
     """Return (elem_thresh, elem_idx, max_cutoff) for cell-list distance queries.
 
@@ -184,20 +165,6 @@ def _bond_threshold_factor(sym_i: str, sym_j: str) -> float:
             return _bond_thresholds.threshold_sblock_ligand
         return _bond_thresholds.threshold_metal_ligand
     return _bond_thresholds.threshold_nonmetal_nonmetal
-
-
-def _is_bonded(sym_i: str, sym_j: str, dist: float) -> bool:
-    """Return True if two atoms at *dist* Å apart are likely bonded.
-
-    Uses xyzgraph's VDW radii (DATA.vdw) and the same type-specific distance
-    thresholds as xyzgraph's BondThresholds defaults, so ghost-bond detection
-    is consistent with main-cell bond detection.  Note: xyzgraph also applies
-    geometric pruning (bond angles, valence) which is not replicated here.
-    """
-    ri = DATA.vdw.get(sym_i, 2.0)
-    rj = DATA.vdw.get(sym_j, 2.0)
-    t = _bond_threshold_factor(sym_i, sym_j)
-    return dist < t * (ri + rj)
 
 
 def load_crystal(

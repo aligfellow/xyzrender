@@ -771,10 +771,18 @@ def parse_abinit_input(path: str) -> tuple[_Atoms, np.ndarray]:
     with open(path) as f:
         lines = f.readlines()
 
-    natom = int(_abinit_read_values(lines, "natom", 1)[0])
-    ntypat = int(_abinit_read_values(lines, "ntypat", 1)[0])
+    natom_vals = _abinit_read_values(lines, "natom", 1)
+    ntypat_vals = _abinit_read_values(lines, "ntypat", 1)
+    if not natom_vals or not ntypat_vals:
+        msg = f"ABINIT input missing required 'natom' or 'ntypat' keyword: {path}"
+        raise ValueError(msg)
+    natom = int(natom_vals[0])
+    ntypat = int(ntypat_vals[0])
     znucl = _abinit_read_values(lines, "znucl", ntypat)
     typat = _abinit_read_ints(lines, "typat", natom)
+    if len(znucl) < ntypat or len(typat) < natom:
+        msg = f"ABINIT input has incomplete 'znucl' or 'typat' definition: {path}"
+        raise ValueError(msg)
 
     # Map each atom to an element symbol
     symbols = [DATA.n2s[int(znucl[t - 1])] for t in typat]

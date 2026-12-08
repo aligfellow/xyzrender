@@ -69,6 +69,9 @@ class ESPSurface:
     # ESP value range used for color mapping (for caching across GIF frames)
     esp_vmin: float = 0.0
     esp_vmax: float = 0.0
+    # World-space (x_min, x_max, y_min, y_max) of the cropped PNG heatmap.
+    # None falls back to (x_min, x_max, y_min, y_max).
+    img_bounds: tuple[float, float, float, float] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +153,10 @@ def build_esp_surface(
     if flat_indices is None:
         mask = dens_cube.grid_data >= isovalue
         flat_indices = np.flatnonzero(mask)
+
+    if flat_indices.size == 0:
+        x_min, x_max, y_min, y_max = fixed_bounds if fixed_bounds is not None else (0.0, 0.0, 0.0, 0.0)
+        return ESPSurface(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max)
 
     dens_values_flat = dens_cube.grid_data.ravel()
     esp_values_flat = esp_cube.grid_data.ravel()
@@ -422,12 +429,22 @@ def build_esp_surface(
     # Smooth upscale low-res images (e.g. GIF frames at 240x240) so that
     # individual voxel pixels aren't visible in the final output.
     if img.width < _MIN_PNG_RES or img.height < _MIN_PNG_RES:
-        target = max(_MIN_PNG_RES, img.width * 3, img.height * 3)
-        img = img.resize((target, target), Image.Resampling.LANCZOS)
+        scale_f = max(3.0, _MIN_PNG_RES / max(1, min(img.width, img.height)))
+        img = img.resize(
+            (max(1, round(img.width * scale_f)), max(1, round(img.height * scale_f))), Image.Resampling.LANCZOS
+        )
     buf = io.BytesIO()
     img.save(buf, format="PNG", compress_level=1)
     png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     data_uri = f"data:image/png;base64,{png_b64}"
+
+    # World-space bounds of the cropped PNG window [r0:r1, c0:c1] inside res x res,
+    # matching the pixel-to-world mapping used by combined_path_d().
+    denom = max(res - 1, 1)
+    img_x_min = x_min + crop_off_c / denom * (x_max - x_min)
+    img_x_max = x_min + (crop_off_c + max(w - 1, 0)) / denom * (x_max - x_min)
+    img_y_min = y_min + crop_off_r / denom * (y_max - y_min)
+    img_y_max = y_min + (crop_off_r + max(h - 1, 0)) / denom * (y_max - y_min)
 
     total_loops = sum(len(lc.loops) for lc in layers)
     logger.debug(
@@ -450,6 +467,7 @@ def build_esp_surface(
         layers=layers,
         esp_vmin=esp_vmin,
         esp_vmax=esp_vmax,
+        img_bounds=(img_x_min, img_x_max, img_y_min, img_y_max),
     )
 
 
@@ -480,10 +498,20 @@ def esp_surface_svg(
     if not esp.png_data_uri or not esp.layers:
         return []
 
-    img_x = canvas_w / 2 + scale * (esp.x_min - cx)
-    img_y = canvas_h / 2 - scale * (esp.y_max - cy)
-    img_w = scale * (esp.x_max - esp.x_min)
-    img_h = scale * (esp.y_max - esp.y_min)
+    ix_min, ix_max, iy_min, iy_max = (
+        esp.img_bounds
+        if esp.img_bounds is not None
+        else (
+            esp.x_min,
+            esp.x_max,
+            esp.y_min,
+            esp.y_max,
+        )
+    )
+    img_x = canvas_w / 2 + scale * (ix_min - cx)
+    img_y = canvas_h / 2 - scale * (iy_max - cy)
+    img_w = scale * (ix_max - ix_min)
+    img_h = scale * (iy_max - iy_min)
 
     n = len(esp.layers)
     per_layer = _ESP_BASE_OPACITY * surface_opacity / n

@@ -64,29 +64,31 @@ def svg_to_png_bytes(svg: str, *, size: int = 800, fit_viewbox: bool = False) ->
     return cairosvg.svg2png(bytestring=svg.encode(), output_width=out_w, output_height=out_h)
 
 
+def _rasterize_svg_png(svg: str, *, size: int = 800, dpi: int = 300, fit_viewbox: bool = False) -> bytes:
+    """Rasterize an SVG string to PNG bytes, preserving aspect ratio."""
+    zoom = max(1, round(dpi / _SVG_BASE_DPI))
+    if _has_resvg():
+        from resvg_py import svg_to_bytes
+
+        if fit_viewbox:
+            out_w, out_h = svg_raster_dimensions(svg, size=size)
+            return svg_to_bytes(svg_string=svg, width=out_w, height=out_h)
+        return svg_to_bytes(svg_string=svg, zoom=zoom)
+
+    import cairosvg
+
+    if fit_viewbox:
+        out_w, out_h = svg_raster_dimensions(svg, size=size)
+        return cairosvg.svg2png(bytestring=svg.encode(), output_width=out_w, output_height=out_h)
+    return cairosvg.svg2png(bytestring=svg.encode(), scale=zoom, dpi=dpi)
+
+
 def svg_to_png(svg: str, output: str, *, size: int = 800, dpi: int = 300, fit_viewbox: bool = False) -> None:
     """Convert SVG string to a PNG file.
 
     Higher *dpi* produces a larger image with more detail (dpi/96 zoom factor).
     """
-    if _has_resvg():
-        from resvg_py import svg_to_bytes
-
-        zoom = max(1, round(dpi / _SVG_BASE_DPI))
-        if fit_viewbox:
-            out_w, out_h = svg_raster_dimensions(svg, size=size)
-            data = svg_to_bytes(svg_string=svg, width=out_w, height=out_h)
-        else:
-            data = svg_to_bytes(svg_string=svg, zoom=zoom)
-    else:
-        import cairosvg
-
-        if fit_viewbox:
-            out_w, out_h = svg_raster_dimensions(svg, size=size)
-            data = cairosvg.svg2png(bytestring=svg.encode(), output_width=out_w, output_height=out_h)
-        else:
-            data = cairosvg.svg2png(bytestring=svg.encode(), output_width=size, output_height=size, dpi=dpi)
-
+    data = _rasterize_svg_png(svg, size=size, dpi=dpi, fit_viewbox=fit_viewbox)
     with open(output, "wb") as f:
         f.write(data)
 
@@ -108,23 +110,6 @@ def svg_to_tiff(svg: str, output: str, *, size: int = 800, dpi: int = 300, fit_v
 
     from PIL import Image
 
-    if _has_resvg():
-        from resvg_py import svg_to_bytes
-
-        zoom = max(1, round(dpi / _SVG_BASE_DPI))
-        if fit_viewbox:
-            out_w, out_h = svg_raster_dimensions(svg, size=size)
-            png_data = svg_to_bytes(svg_string=svg, width=out_w, height=out_h)
-        else:
-            png_data = svg_to_bytes(svg_string=svg, zoom=zoom)
-    else:
-        import cairosvg
-
-        if fit_viewbox:
-            out_w, out_h = svg_raster_dimensions(svg, size=size)
-            png_data = cairosvg.svg2png(bytestring=svg.encode(), output_width=out_w, output_height=out_h)
-        else:
-            png_data = cairosvg.svg2png(bytestring=svg.encode(), output_width=size, output_height=size, dpi=dpi)
-
+    png_data = _rasterize_svg_png(svg, size=size, dpi=dpi, fit_viewbox=fit_viewbox)
     img = Image.open(BytesIO(png_data))
     img.save(output, format="TIFF", dpi=(dpi, dpi), compression="tiff_deflate")
