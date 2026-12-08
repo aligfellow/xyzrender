@@ -108,6 +108,23 @@ def _is_effectively_2d(positions: np.ndarray, tol: float = 0.1) -> bool:
     return float(sv[2] / sv[0]) < tol
 
 
+def _project_2d_plane(positions: np.ndarray) -> np.ndarray:
+    """Project near-planar 3D coordinates onto their principal 2D plane."""
+    centred = positions - positions.mean(axis=0)
+    _, _, vt = np.linalg.svd(centred, full_matrices=False)
+    return centred @ vt.T
+
+
+def _prune_dangling(graph: nx.Graph) -> nx.Graph:
+    """Return the 2-core subgraph by iteratively pruning degree < 2 leaves."""
+    core = graph.copy()
+    leaves = [n for n, deg in core.degree() if deg < 2]
+    while leaves:
+        core.remove_nodes_from(leaves)
+        leaves = [n for n, deg in core.degree() if deg < 2]
+    return core
+
+
 # 6 icosahedron-vertex normals — uniform sphere coverage.
 _phi = (1 + math.sqrt(5)) / 2
 _ICO_NORMALS = np.array(
@@ -184,8 +201,8 @@ def find_2d_faces(
     heavy = [n for n in work_graph.nodes() if work_graph.nodes[n].get("symbol", "C") != "H"]
     if len(heavy) < 3:
         return []
-    sub = work_graph.subgraph(heavy)
-    if sub.number_of_edges() == 0:
+    sub = _prune_dangling(work_graph.subgraph(heavy))
+    if sub.number_of_nodes() < 3 or sub.number_of_edges() == 0:
         return []
 
     node_list = sorted(sub.nodes())
@@ -195,20 +212,6 @@ def find_2d_faces(
 
     seen: set[frozenset[int]] = set()
     result: list[list[int]] = []
-
-    def _remap(ids: list[int]) -> list[int] | None:
-        if cell_atom_set is None or all(n in cell_atom_set for n in ids):
-            return ids
-        out = []
-        for n in ids:
-            if n in cell_atom_set:
-                out.append(n)
-            else:
-                src = work_graph.nodes[n].get("source")
-                if src is None:
-                    return None
-                out.append(src)
-        return out
 
     def _planar(ids: list[int]) -> bool:
         pts = np.array([work_graph.nodes[n]["position"] for n in ids])
@@ -221,8 +224,8 @@ def find_2d_faces(
         for face in _enumerate_faces(adj, adj_rev, len(node_list)):
             if _signed_area(proj, face) >= 0 or not (min_size <= len(face) <= max_size):
                 continue
-            ids = _remap([node_list[i] for i in face])
-            if ids is None:
+            ids = [node_list[i] for i in face]
+            if cell_atom_set is not None and not any(n in cell_atom_set for n in ids):
                 continue
             key = frozenset(ids)
             if key in seen:
@@ -233,7 +236,7 @@ def find_2d_faces(
             result.append(ids)
 
     if is_2d:
-        _collect(positions)
+        _collect(_project_2d_plane(positions))
     else:
         _run_multi_projection(positions, _collect)
 

@@ -636,6 +636,10 @@ def apply_companion_pose(cfg: RenderConfig, pose: RigidTransform) -> None:
     ]
     if cfg.pore_centroids:
         cfg.pore_centroids = [tuple(point) for point in pose.points(np.array(cfg.pore_centroids))]
+    if cfg.hull_vertex_sets:
+        cfg.hull_vertex_sets = [
+            [tuple(point) for point in pose.points(np.array(verts, dtype=float))] for verts in cfg.hull_vertex_sets
+        ]
 
 
 def canonical_frame_config(cfg: RenderConfig, reference_pose: RigidTransform) -> RenderConfig:

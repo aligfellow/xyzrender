@@ -498,10 +498,24 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
     hull_color_hex = palette[0]
     per_color: list[str] | None = None
     subsets = normalize_hull_subsets(cfg.hull_atom_indices) if cfg.hull_atom_indices is not None else None
+    vertex_sets = cfg.hull_vertex_sets
 
-    if subsets:
+    if vertex_sets:
         all_facets: list[tuple[np.ndarray, float]] = []
         subset_indices: list[int] = []
+        for idx, verts in enumerate(vertex_sets):
+            pts = np.asarray(verts, dtype=float)
+            sub_facets = get_silhouette_polygon(pts)
+            all_facets.extend(sub_facets)
+            subset_indices.extend([idx] * len(sub_facets))
+        facets = all_facets
+        if subset_indices:
+            with_idx = sorted(zip(all_facets, subset_indices, strict=True), key=lambda x: x[0][1])
+            facets = [f for f, _ in with_idx]
+            per_color = [palette[si % len(palette)] for _, si in with_idx]
+    elif subsets:
+        all_facets = []
+        subset_indices = []
         for idx, subset in enumerate(subsets):
             if cfg.hull_ordered:
                 valid = [i for i in subset if 0 <= i < n]
@@ -545,8 +559,15 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
         return out
 
     bond_pairs = {(i, j) for i, j, _ in bonds}
-    hull_edges_with_z: list[tuple[tuple[int, int], float, str]] = []
-    if subsets:
+    hull_edges_with_z: list[tuple[tuple[np.ndarray, np.ndarray], float, str]] = []
+    if vertex_sets:
+        for sidx, verts in enumerate(vertex_sets):
+            sub_color = _hull_edge_stroke(palette[sidx % len(palette)])
+            pts = np.asarray(verts, dtype=float)
+            for ni, nj in get_convex_hull_edges_silhouette(pts):
+                p1, p2 = pts[ni], pts[nj]
+                hull_edges_with_z.append(((p1, p2), float(p1[2] + p2[2]) / 2.0, sub_color))
+    elif subsets:
         for sidx, subset in enumerate(subsets):
             sub_color = _hull_edge_stroke(palette[sidx % len(palette)])
             if cfg.hull_ordered:
@@ -560,20 +581,24 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
             for ni, nj in edges:
                 if (ni, nj) in bond_pairs:
                     continue
-                hull_edges_with_z.append(((ni, nj), (ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, sub_color))
+                hull_edges_with_z.append(
+                    ((ctx.pos[ni], ctx.pos[nj]), float(ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, sub_color)
+                )
     elif subsets is None:
         include_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
         edge_hex = _hull_edge_stroke(hull_color_hex)
         for ni, nj in get_convex_hull_edges_silhouette(ctx.pos, include_mask):
             if (ni, nj) in bond_pairs:
                 continue
-            hull_edges_with_z.append(((ni, nj), (ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, edge_hex))
+            hull_edges_with_z.append(
+                ((ctx.pos[ni], ctx.pos[nj]), float(ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, edge_hex)
+            )
 
     hull_edges_with_z.sort(key=lambda x: x[1])
     hull_lw = max(ctx.bw * cfg.hull_edge_width_ratio, 1.0)
-    for (ni, nj), _, edge_color in hull_edges_with_z:
-        x1, y1 = project_point(ctx.pos[ni], ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
-        x2, y2 = project_point(ctx.pos[nj], ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
+    for (p1, p2), _, edge_color in hull_edges_with_z:
+        x1, y1 = project_point(p1, ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
+        x2, y2 = project_point(p2, ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
         out.append(
             f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
             f'stroke="{edge_color}" stroke-width="{hull_lw:.1f}" stroke-linecap="round" '

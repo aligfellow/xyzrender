@@ -672,3 +672,31 @@ def test_overlay_show_remaps_overlay_ts_bonds(caffeine):
     n1 = caffeine.graph.number_of_nodes()
     ts_overlay_edges = [(u - n1, v - n1) for u, v, d in merged.edges(data=True) if d.get("TS") and u >= n1 and v >= n1]
     assert ts_overlay_edges == [(0, 1)]
+
+
+def test_merge_overlay_non_contiguous_ids_and_dative_donor():
+    """Overlay merge avoids node ID collisions on non-contiguous mol1 and remaps dative_donor."""
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.overlay import merge_graphs
+    from xyzrender.types import RenderConfig
+
+    g1 = nx.Graph()
+    g1.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    g1.add_node(5, symbol="O", position=(1.2, 0.0, 0.0))
+    g1.add_edge(0, 5, bond_order=1.0)
+
+    g2 = nx.Graph()
+    g2.add_node(0, symbol="Fe", position=(0.0, 2.0, 0.0))
+    g2.add_node(1, symbol="N", position=(2.0, 2.0, 0.0))
+    g2.add_edge(0, 1, bond_order=1.0, dative_donor=1)
+
+    pos2 = np.array([[0.0, 2.0, 0.0], [2.0, 2.0, 0.0]])
+    merged = merge_graphs(g1, g2, pos2, RenderConfig())
+    assert merged.number_of_nodes() == 4
+    assert merged.nodes[5]["symbol"] == "O"
+    # mol2 nodes start at max(0, 5) + 1 = 6 -> Fe=6, N=7
+    assert merged.nodes[6]["symbol"] == "Fe"
+    assert merged.nodes[7]["symbol"] == "N"
+    assert merged[6][7]["dative_donor"] == 7

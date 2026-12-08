@@ -226,7 +226,6 @@ def merge_graphs(
 
     ov = cfg.overlay
 
-    n1 = mol1_graph.number_of_nodes()
     merged = nx.Graph()
     merged.graph.update(copy.deepcopy(mol1_graph.graph))
 
@@ -236,8 +235,9 @@ def merge_graphs(
     stamp_structure_nodes(merged, mol1_graph, mol1_map, mol1_positions, molecule_index=0)
     stamp_structure_edges(merged, mol1_graph, mol1_map, molecule_index=0)
 
+    next_id = max(mol1_ids) + 1 if mol1_ids else 0
     mol2_ids = _node_list(mol2_graph)
-    mol2_map = {old: n1 + k for k, old in enumerate(mol2_ids)}
+    mol2_map = {old: next_id + k for k, old in enumerate(mol2_ids)}
     stamp_structure_nodes(
         merged,
         mol2_graph,

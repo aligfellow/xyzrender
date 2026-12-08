@@ -877,6 +877,8 @@ class RenderConfig:
     # Transformed by PCA rotation in the renderer for correct placement.
     pore_centroids: list[tuple[float, float, float]] | None = None
     pore_radii: list[float] | None = None
+    # Explicit unwrapped 3D vertex sets for hulls that cross periodic boundaries (e.g. hull="pores").
+    hull_vertex_sets: list[list[tuple[float, float, float]]] | None = None
     # Style regions: render subsets of atoms with a different preset/config
     style_regions: list[StyleRegion] = field(default_factory=list)
     # Preset-defined regions: {"M": "flat"} or {"M": {"atom_scale": 4.0}} resolved at render time
