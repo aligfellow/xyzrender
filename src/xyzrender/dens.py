@@ -15,6 +15,7 @@ from xyzrender.contours import (
     chain_segments,
     combined_path_d,
     compute_grid_positions,
+    crop_nonzero_grid,
     cube_corners_ang,
     extract_mesh_geometry,
     gaussian_blur_2d,
@@ -22,6 +23,7 @@ from xyzrender.contours import (
     marching_squares,
     render_lobe_svg,
     resample_loop,
+    voxel_projection_setup,
 )
 from xyzrender.utils import transform_points
 
@@ -92,80 +94,56 @@ def build_density_contours(
 
     z_depth = float(lobe_pos[:, 2].mean())
 
-    # Tight bounds from actual voxel positions (for canvas fitting)
-    vx_xmin, vx_xmax = float(lobe_pos[:, 0].min()), float(lobe_pos[:, 0].max())
-    vx_ymin, vx_ymax = float(lobe_pos[:, 1].min()), float(lobe_pos[:, 1].max())
-    vx_xpad = (vx_xmax - vx_xmin) * 0.02 + 1e-9
-    vx_ypad = (vx_ymax - vx_ymin) * 0.02 + 1e-9
-
-    # 2D projection bounds (use tight voxel bounds, not full cube grid)
-    if fixed_bounds is not None:
-        x_min, x_max, y_min, y_max = fixed_bounds
-    else:
-        x_min = vx_xmin - vx_xpad
-        x_max = vx_xmax + vx_xpad
-        y_min = vx_ymin - vx_ypad
-        y_max = vx_ymax + vx_ypad
-
     # Use a finer projection grid to avoid artifacts when the
     # molecule is tilted relative to the cube grid axes.
     proj_res = base_res * _PROJ_MULT
+    bounds, xi, yi = voxel_projection_setup(lobe_pos, proj_res, fixed_bounds=fixed_bounds)
+    x_min, x_max, y_min, y_max = bounds
 
     # Max-intensity projection to 2D (single pass over all voxels)
     grid_2d = np.zeros((proj_res, proj_res))
-    lx, ly = lobe_pos[:, 0], lobe_pos[:, 1]
-    xi = np.clip(((lx - x_min) / (x_max - x_min) * (proj_res - 1)).astype(int), 0, proj_res - 1)
-    yi = np.clip(((ly - y_min) / (y_max - y_min) * (proj_res - 1)).astype(int), 0, proj_res - 1)
     np.maximum.at(grid_2d, (yi, xi), lobe_vals)
 
     # Crop to non-zero bounding box + blur padding
-    nz_rows, nz_cols = np.nonzero(grid_2d)
-    if len(nz_rows) == 0:
+    _up = max(1, UPSAMPLE_FACTOR // _PROJ_MULT + 1)
+    pad = max(3, int(_DENS_BLUR * 4) + 1)
+    crop = crop_nonzero_grid(grid_2d, pad=pad, up=_up)
+    if crop is None:
         return SurfaceContours(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, pos_color=color, neg_color=color)
 
-    pad = max(3, int(_DENS_BLUR * 4) + 1)
-    r0 = max(0, int(nz_rows.min()) - pad)
-    r1 = min(proj_res, int(nz_rows.max()) + pad + 1)
-    c0 = max(0, int(nz_cols.min()) - pad)
-    c1 = min(proj_res, int(nz_cols.max()) + pad + 1)
-    cropped = grid_2d[r0:r1, c0:c1]
-
     # Blur (on cropped grid — much smaller than full projection)
-    blurred = np.maximum(gaussian_blur_2d(cropped, _DENS_BLUR), 0.0)
+    blurred = np.maximum(gaussian_blur_2d(crop.slice_of(grid_2d), _DENS_BLUR), 0.0)
 
     # Multi-level contour extraction on the blurred grid (before upsample).
     # Running marching squares on the smaller grid is much faster;
     # coordinates are scaled by _up to match the final resolution.
-    _up = max(1, UPSAMPLE_FACTOR // _PROJ_MULT + 1)
     above = blurred[blurred > isovalue]
     if above.size == 0:
         return SurfaceContours(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, pos_color=color, neg_color=color)
 
-    scale_offset = np.array([r0 * _up, c0 * _up])
-    res = proj_res * _up
+    res = crop.res
 
     if surface_style in ("mesh", "contour", "dot"):
         # Single outer contour + mesh geometry instead of multi-layer stacking
         raw_loops = chain_segments(marching_squares(blurred, float(isovalue)))
-        offset_loops = [loop * _up + scale_offset for loop in raw_loops]
+        offset_loops = crop.map_loops(raw_loops)
         loops = [resample_loop(lp) for lp in offset_loops if loop_perimeter(lp) >= MIN_LOOP_PERIMETER]
         layers: list[LobeContour2D] = []
         if loops:
             lc = LobeContour2D(loops=loops, phase="pos", z_depth=z_depth)
-            if surface_style in ("mesh", "contour", "dot"):
-                # Density mesh falls back to contour — nuclear cusps make
-                # field-based grid warp unusable
-                if surface_style == "mesh":
-                    logger.info("Density: mesh style not supported, using contour instead")
-                _n_iso = 15 if surface_style == "dot" else 10
-                iso_loops, _grid = extract_mesh_geometry(
-                    blurred,
-                    float(isovalue),
-                    np.zeros(2),
-                    n_iso_levels=_n_iso,
-                    n_lines=0,
-                )
-                lc.mesh_iso_loops = [lp * _up + scale_offset for lp in iso_loops]
+            # Density mesh falls back to contour — nuclear cusps make
+            # field-based grid warp unusable
+            if surface_style == "mesh":
+                logger.info("Density: mesh style not supported, using contour instead")
+            _n_iso = 15 if surface_style == "dot" else 10
+            iso_loops, _grid = extract_mesh_geometry(
+                blurred,
+                float(isovalue),
+                np.zeros(2),
+                n_iso_levels=_n_iso,
+                n_lines=0,
+            )
+            lc.mesh_iso_loops = crop.map_loops(iso_loops)
             layers.append(lc)
     else:
         # Solid mode: multi-threshold concentric layers
@@ -178,7 +156,7 @@ def build_density_contours(
         for threshold in thresholds:
             raw_loops = chain_segments(marching_squares(blurred, float(threshold)))
             # Scale from blurred-grid coords to upsampled-grid coords + crop offset
-            offset_loops = [loop * _up + scale_offset for loop in raw_loops]
+            offset_loops = crop.map_loops(raw_loops)
             loops = [resample_loop(lp) for lp in offset_loops if loop_perimeter(lp) >= MIN_LOOP_PERIMETER]
             if loops:
                 layers.append(LobeContour2D(loops=loops, phase="pos", z_depth=z_depth))
