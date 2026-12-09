@@ -91,3 +91,18 @@ def test_svg_to_png_cairosvg_fallback_preserves_aspect_ratio(cairosvg, monkeypat
     svg_to_png(wide, str(out), dpi=96)
     img = Image.open(out)
     assert img.width == 2 * img.height
+
+
+def test_svg_to_tiff_writes_deflate_tiff(cairosvg, tmp_path):
+    from PIL import Image
+
+    from xyzrender.export import svg_to_tiff
+
+    out = tmp_path / "out.tiff"
+    svg_to_tiff(SIMPLE_SVG, str(out), size=120, dpi=150)
+    assert out.exists()
+    img = Image.open(out)
+    assert img.format == "TIFF"
+    assert img.width > 0
+    assert img.height > 0
+    assert img.info.get("compression") == "tiff_adobe_deflate"

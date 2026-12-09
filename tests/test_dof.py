@@ -1,17 +1,6 @@
 """Tests for --dof (depth-of-field blur)."""
 
-from pathlib import Path
-
-import pytest
-
-from xyzrender import load, render
-
-STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
-
-
-@pytest.fixture(scope="module")
-def caffeine():
-    return load(STRUCTURES / "caffeine.xyz")
+from xyzrender import render
 
 
 def test_dof_filter_defs_in_svg(caffeine):

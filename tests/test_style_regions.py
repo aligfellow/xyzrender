@@ -19,16 +19,6 @@ from xyzrender.utils import parse_atom_indices
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
-@pytest.fixture(scope="module")
-def caffeine():
-    return load(STRUCTURES / "caffeine.xyz")
-
-
-@pytest.fixture(scope="module")
-def ethanol():
-    return load(STRUCTURES / "ethanol.xyz")
-
-
 # ---------------------------------------------------------------------------
 # parse_atom_indices
 # ---------------------------------------------------------------------------

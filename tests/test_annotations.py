@@ -3,9 +3,9 @@
 from pathlib import Path
 
 import networkx as nx
+import numpy as np
 import pytest
 
-from xyzrender import load
 from xyzrender.annotations import AtomValueLabel, BondLabel, load_bond_cmap, parse_annotations
 
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
@@ -41,11 +41,6 @@ def test_bond_label_preserves_case():
 # ---------------------------------------------------------------------------
 # Bond property colormap file loader
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def ethanol():
-    return load(STRUCTURES / "ethanol.xyz")
 
 
 def test_load_bond_cmap_valid(ethanol, tmp_path):
@@ -89,3 +84,45 @@ def test_load_bond_cmap_same_atom(ethanol, tmp_path):
     path.write_text("2 2 1.0\n")
     with pytest.raises(ValueError, match="must differ"):
         load_bond_cmap(str(path), ethanol.graph)
+
+
+# ---------------------------------------------------------------------------
+# Geometry measurements (measure.py)
+# ---------------------------------------------------------------------------
+
+
+def test_measure_bond_length_angle_and_dihedral():
+    from xyzrender.measure import (
+        all_bond_angles,
+        all_bond_lengths,
+        all_dihedrals,
+        bond_angle,
+        bond_length,
+        dihedral_angle,
+    )
+
+    p0 = np.array([1.0, 0.0, 0.0])
+    p1 = np.array([0.0, 0.0, 0.0])
+    p2 = np.array([0.0, 1.0, 0.0])
+    p3_cis = np.array([1.0, 1.0, 0.0])
+    p3_trans = np.array([-1.0, 1.0, 0.0])
+    p3_plus90 = np.array([0.0, 1.0, 1.0])
+
+    assert bond_length(p0, p1) == pytest.approx(1.0)
+    assert bond_angle(p0, p1, p2) == pytest.approx(90.0)
+    assert bond_angle(p0, p1, np.array([-1.0, 0.0, 0.0])) == pytest.approx(180.0)
+    assert bond_angle(p1, p1, p2) == 0.0  # degenerate zero-length arm
+
+    assert dihedral_angle(p0, p1, p2, p3_cis) == pytest.approx(0.0, abs=1e-6)
+    assert abs(dihedral_angle(p0, p1, p2, p3_trans)) == pytest.approx(180.0, abs=1e-6)
+    assert abs(dihedral_angle(p0, p1, p2, p3_plus90)) == pytest.approx(90.0, abs=1e-6)
+
+    g = nx.Graph()
+    coords = [(1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 1.0, 1.0)]
+    for i, pos in enumerate(coords):
+        g.add_node(i, symbol="C", position=pos)
+    g.add_edges_from([(0, 1), (1, 2), (2, 3)])
+
+    assert [d for _, _, d in all_bond_lengths(g)] == pytest.approx([1.0, 1.0, 1.0])
+    assert [theta for _, _, _, theta in all_bond_angles(g)] == pytest.approx([90.0, 90.0])
+    assert [abs(phi) for *_, phi in all_dihedrals(g)] == pytest.approx([90.0], abs=1e-6)

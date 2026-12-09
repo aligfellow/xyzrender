@@ -19,16 +19,6 @@ STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
 @pytest.fixture(scope="module")
-def caffeine():
-    return load(STRUCTURES / "caffeine.xyz")
-
-
-@pytest.fixture(scope="module")
-def ethanol():
-    return load(STRUCTURES / "ethanol.xyz")
-
-
-@pytest.fixture(scope="module")
 def caffeine_cube():
     return load(STRUCTURES / "caffeine_homo.cube")
 

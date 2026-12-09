@@ -66,7 +66,7 @@ def test_parse_pairs_empty():
 
 
 def _run_cli(*args: str, expect_error: bool = False, stdin: str | None = None) -> subprocess.CompletedProcess:
-    """Run xyzrender CLI as a subprocess and return the result."""
+    """Run xyzrender CLI as a subprocess (used for entrypoint and stdin-pipe smoke tests)."""
     result = subprocess.run(
         [sys.executable, "-c", "from xyzrender.cli import main; main()", *args],
         capture_output=True,
@@ -81,20 +81,56 @@ def _run_cli(*args: str, expect_error: bool = False, stdin: str | None = None) -
     return result
 
 
+@pytest.fixture
+def cli_run(monkeypatch, capsys):
+    """Run xyzrender.cli.main() in-process without subprocess startup overhead."""
+    import io
+    import logging
+    from types import SimpleNamespace
+
+    from xyzrender.cli import main
+
+    class _TtyStringIO(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def _run(*args: str, expect_error: bool = False) -> SimpleNamespace:
+        pkg_logger = logging.getLogger("xyzrender")
+        saved_handlers = list(pkg_logger.handlers)
+        saved_level = pkg_logger.level
+        pkg_logger.handlers.clear()
+        monkeypatch.setattr(sys, "argv", ["xyzrender", *args])
+        monkeypatch.setattr(sys, "stdin", _TtyStringIO(""))
+        rc = 0
+        try:
+            main()
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            pkg_logger.handlers[:] = saved_handlers
+            pkg_logger.setLevel(saved_level)
+        out = capsys.readouterr()
+        if expect_error:
+            assert rc != 0, f"Expected error but got rc=0: {out.out}"
+        return SimpleNamespace(returncode=rc, stdout=out.out, stderr=out.err)
+
+    return _run
+
+
 def test_version_flag():
     result = _run_cli("--version")
     assert result.returncode == 0
     assert "xyzrender" in result.stdout
 
 
-def test_compact_help():
-    result = _run_cli("-h")
+def test_compact_help(cli_run):
+    result = cli_run("-h")
     assert result.returncode == 0
     assert "Run 'xyzrender --help' for full details" in result.stdout
 
 
-def test_full_help():
-    result = _run_cli("--help")
+def test_full_help(cli_run):
+    result = cli_run("--help")
     assert result.returncode == 0
     # Full argparse help includes "usage:" header
     assert "usage:" in result.stdout
@@ -112,13 +148,13 @@ def test_full_help():
         (("--no-grad",), 0),
     ],
 )
-def test_basic_render(tmp_path, flags, stops):
+def test_basic_render(cli_run, tmp_path, flags, stops):
     from xml.etree import ElementTree as ET
 
     source = tmp_path / "atom.xyz"
     source.write_text("1\ncarbon\nC 0 0 0\n")
     out = tmp_path / "test.svg"
-    result = _run_cli(*flags, str(source), "--config", "cartoon", "-o", str(out))
+    result = cli_run(*flags, str(source), "--config", "cartoon", "-o", str(out))
     assert result.returncode == 0
     root = ET.fromstring(out.read_text())
     gradients = root.findall(".//{*}radialGradient")
@@ -195,7 +231,7 @@ def test_no_bo_preserves_loaded_chemistry(monkeypatch, tmp_path):
     assert [data["formal_charge"] for _, data in mol.graph.nodes(data=True)] == [0, 0]
 
 
-def test_nci_flag_accepts_optional_type_groups(tmp_path, monkeypatch):
+def test_nci_flag_accepts_optional_type_groups(cli_run, tmp_path, monkeypatch):
     from unittest.mock import patch
 
     import xyzgraph
@@ -206,7 +242,7 @@ def test_nci_flag_accepts_optional_type_groups(tmp_path, monkeypatch):
     all_out = tmp_path / "all.svg"
     hb_out = tmp_path / "hb.svg"
 
-    all_result = _run_cli(str(source), "--nci", "--no-grad", "--no-orient", "-o", str(all_out))
+    all_result = cli_run(str(source), "--nci", "--no-grad", "--no-orient", "-o", str(all_out))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -225,24 +261,24 @@ def test_nci_flag_accepts_optional_type_groups(tmp_path, monkeypatch):
     assert {data["nci_type"] for *_pair, data in graph.edges(data=True) if data.get("NCI")} == {"hbond_bifurcated"}
 
 
-def test_bare_nci_flag_can_precede_input(tmp_path):
+def test_bare_nci_flag_can_precede_input(cli_run, tmp_path):
     source = _STRUCTURES / "bimp.v000.xyz"
     output = tmp_path / "nci.svg"
 
-    result = _run_cli("--nci", str(source), "--no-grad", "--no-orient", "-o", str(output))
+    result = cli_run("--nci", str(source), "--no-grad", "--no-orient", "-o", str(output))
 
     assert result.returncode == 0
     assert output.exists()
 
 
 @pytest.mark.skipif(not (_STRUCTURES / "caffeine_dens.cube").exists(), reason="fixture not found")
-def test_cub_density_surface(tmp_path):
+def test_cub_density_surface(cli_run, tmp_path):
     src = _STRUCTURES / "caffeine_dens.cube"
     cub = tmp_path / "caffeine_dens.cub"
     cub.write_bytes(src.read_bytes())
     out = tmp_path / "dens.svg"
 
-    result = _run_cli(str(cub), "--dens", "--ts", "-o", str(out))
+    result = cli_run(str(cub), "--dens", "--ts", "-o", str(out))
 
     assert result.returncode == 0
     assert out.exists()
@@ -250,12 +286,12 @@ def test_cub_density_surface(tmp_path):
 
 
 @pytest.mark.skipif(not (_STRUCTURES / "ethanol.xyz").exists(), reason="fixture not found")
-def test_cli_bond_cmap(tmp_path):
+def test_cli_bond_cmap(cli_run, tmp_path):
     eth = _STRUCTURES / "ethanol.xyz"
     cmap_file = tmp_path / "bond_cmap.txt"
     cmap_file.write_text("2 3 1.0\n")
     out = tmp_path / "ethanol_bond.svg"
-    result = _run_cli(
+    result = cli_run(
         str(eth),
         "--bond-cmap",
         str(cmap_file),
@@ -277,12 +313,12 @@ def test_cli_bond_cmap(tmp_path):
     not ((_STRUCTURES / "caffeine_dens.cube").exists() and (_STRUCTURES / "caffeine_esp.cube").exists()),
     reason="fixtures not found",
 )
-def test_cli_esp_uses_shared_cmap_palette(tmp_path):
+def test_cli_esp_uses_shared_cmap_palette(cli_run, tmp_path):
     dens = _STRUCTURES / "caffeine_dens.cube"
     esp = _STRUCTURES / "caffeine_esp.cube"
     out = tmp_path / "esp.svg"
 
-    result = _run_cli(str(dens), "--esp", str(esp), "--cmap-palette", "coolwarm", "--cbar", "-o", str(out))
+    result = cli_run(str(dens), "--esp", str(esp), "--cmap-palette", "coolwarm", "--cbar", "-o", str(out))
 
     assert result.returncode == 0
     svg = out.read_text()
@@ -290,18 +326,18 @@ def test_cli_esp_uses_shared_cmap_palette(tmp_path):
     assert "#3b4cc0" in svg
 
 
-def test_no_input_error():
-    result = _run_cli(expect_error=True)
+def test_no_input_error(cli_run):
+    result = cli_run(expect_error=True)
     assert result.returncode != 0
 
 
 @pytest.mark.parametrize("option", ["--overlay", "--overlay-color"])
-def test_ensemble_uses_api_applicability(tmp_path, option):
+def test_ensemble_uses_api_applicability(cli_run, tmp_path, option):
     source = tmp_path / "two-frames.xyz"
     source.write_text("2\n\nN 0 0 0\nN 0 0 1.1\n2\n\nN 0 0 0\nN 0 0 1.2\n")
     output = tmp_path / "ensemble.svg"
     value = str(source) if option == "--overlay" else "crimson"
-    result = _run_cli(str(source), "--ensemble", option, value, "-o", str(output))
+    result = cli_run(str(source), "--ensemble", option, value, "-o", str(output))
     if option == "--overlay":
         assert result.returncode == 2
         assert "ensemble cannot be combined with overlay=" in result.stderr
@@ -311,9 +347,9 @@ def test_ensemble_uses_api_applicability(tmp_path, option):
         assert output.read_text().count("<circle") == 4
 
 
-def test_gif_diffuse_ts_incompatible():
+def test_gif_diffuse_ts_incompatible(cli_run):
     """--gif-diffuse + --gif-ts should error."""
-    result = _run_cli(str(_CAFFEINE), "--gif-diffuse", "--gif-ts", expect_error=True)
+    result = cli_run(str(_CAFFEINE), "--gif-diffuse", "--gif-ts", expect_error=True)
     assert result.returncode != 0
 
 
@@ -423,22 +459,22 @@ def test_rejects_invalid_options_before_loading(monkeypatch, capsys, args, messa
     assert message in capsys.readouterr().err
 
 
-def test_hl_too_many_args():
+def test_hl_too_many_args(cli_run):
     """--hl with >2 arguments should error."""
-    result = _run_cli(str(_CAFFEINE), "--hl", "1-5", "red", "extra", expect_error=True)
+    result = cli_run(str(_CAFFEINE), "--hl", "1-5", "red", "extra", expect_error=True)
     assert result.returncode != 0
 
 
-def test_cjson_camera_used_by_default(tmp_path):
+def test_cjson_camera_used_by_default(cli_run, tmp_path):
     """A CJSON camera is honoured unless --orient explicitly asks for PCA."""
-    result = _run_cli(str(_STRUCTURES / "coronene_colors.cjson"), "-o", str(tmp_path / "out.svg"))
+    result = cli_run(str(_STRUCTURES / "coronene_colors.cjson"), "-o", str(tmp_path / "out.svg"))
     assert result.returncode == 0
     assert (tmp_path / "out.svg").exists()
     assert "Applied saved camera orientation" in result.stderr
 
 
 @pytest.mark.parametrize("flag", ["--orient", "--no-orient"])
-def test_explicit_orient_flags_override_cjson_camera(tmp_path, flag):
+def test_explicit_orient_flags_override_cjson_camera(cli_run, tmp_path, flag):
     """Both --orient (PCA) and --no-orient (raw coords) beat a saved camera."""
     import json
     from xml.etree import ElementTree as ET
@@ -460,7 +496,7 @@ def test_explicit_orient_flags_override_cjson_camera(tmp_path, flag):
         [data["position"] for _, data in raw.graph.nodes(data=True)],
     )
     output = tmp_path / "out.svg"
-    result = _run_cli(str(source), flag, "-o", str(output))
+    result = cli_run(str(source), flag, "-o", str(output))
     assert result.returncode == 0
     assert "Applied saved camera orientation" not in result.stderr
 
@@ -539,9 +575,9 @@ def test_variable_atom_trajectory_cli_recommends_var_atoms(monkeypatch, tmp_path
     ) in capsys.readouterr().err
 
 
-def test_cli_rejects_conflicting_maps_before_opening_property_files(tmp_path):
+def test_cli_rejects_conflicting_maps_before_opening_property_files(cli_run, tmp_path):
     output = tmp_path / "conflicting.svg"
-    result = _run_cli(
+    result = cli_run(
         str(_CAFFEINE),
         "--cmap",
         str(tmp_path / "absent-atoms.txt"),

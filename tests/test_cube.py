@@ -224,3 +224,65 @@ def test_upsample_2d_and_crop_window_exact_world_mapping():
     # 1-row degenerate crop stays 1 row without stretching
     row_up = upsample_2d(np.array([[1.0, 2.0, 3.0]]), up)
     assert row_up.shape == (1, 2 * up + 1)
+
+
+def test_contours_mesh_contour_dot_and_open_path_svg():
+    """extract_mesh_geometry, open_path_to_d, and render_lobe_svg cover mesh/contour/dot modes."""
+    from dataclasses import dataclass
+
+    from xyzrender.contours import (
+        LobeContour2D,
+        chain_segments,
+        extract_mesh_geometry,
+        marching_squares,
+        open_path_to_d,
+        render_lobe_svg,
+    )
+
+    @dataclass
+    class _Grid:
+        resolution: int = 41
+        x_min: float = -4.0
+        x_max: float = 4.0
+        y_min: float = -4.0
+        y_max: float = 4.0
+
+    yy, xx = np.mgrid[0:41, 0:41]
+    field = np.exp(-((xx - 20.0) ** 2 + (yy - 20.0) ** 2) / 50.0)
+    loops = chain_segments(marching_squares(field, 0.3))
+    iso_loops, grid_lines = extract_mesh_geometry(field, 0.3, np.zeros(2), n_iso_levels=4, n_lines=6)
+    assert len(iso_loops) > 0
+    assert len(grid_lines) > 0
+
+    grid = _Grid()
+    open_d = open_path_to_d(grid_lines[0], grid, 20.0, 0.0, 0.0, 200, 200)
+    assert open_d is not None
+    assert open_d.startswith("M ")
+    assert not open_d.endswith("Z")
+
+    lobe = LobeContour2D(loops=loops, phase="pos", z_depth=0.0, mesh_iso_loops=iso_loops, mesh_grid_lines=grid_lines)
+
+    solid = "\n".join(render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="solid"))
+    assert solid.count("<path ") == 1
+    assert 'fill="#3366cc"' in solid
+    assert 'stroke="none"' in solid
+    solid_out = "\n".join(
+        render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="solid", outline_width=1.2)
+    )
+    assert 'stroke="#000000" stroke-width="1.20"' in solid_out
+
+    contour = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="contour")
+    contour_paths = [ln for ln in contour if "<path " in ln]
+    assert len(contour_paths) == 1 + len(iso_loops)
+    assert all('fill="none"' in ln and ' Z"' in ln and "stroke-dasharray=" not in ln for ln in contour_paths)
+
+    mesh = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="mesh")
+    mesh_paths = [ln for ln in mesh if "<path " in ln]
+    assert len(mesh_paths) == 1 + len(grid_lines)
+    assert ' Z"' in mesh_paths[0]
+    assert all('fill="none"' in ln and ' Z"' not in ln for ln in mesh_paths[1:])
+
+    dot = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="dot")
+    dot_paths = [ln for ln in dot if "<path " in ln]
+    assert len(dot_paths) == 1 + len(iso_loops)
+    assert all('fill="none"' in ln and "stroke-dasharray=" in ln and 'stroke-linecap="round"' in ln for ln in dot_paths)
