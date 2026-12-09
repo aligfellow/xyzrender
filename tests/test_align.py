@@ -391,3 +391,48 @@ def test_align_metal_fragments_deduplicates_metal_sets(monkeypatch) -> None:
     align_mod._align_metal_fragments(g, g.copy())
     # 3 metals -> only 1 unique 3-metal subset pair (not 3! = 6 permutations)
     assert calls == 1
+
+
+def test_kabsch_with_pivot_minimizes_pivot_centered_objective() -> None:
+    """Fixed-pivot Kabsch must optimize rotation about the pivot, not the anchor centroid."""
+    from xyzrender.align import kabsch_with_pivot
+    from xyzrender.utils import kabsch_rotation
+
+    # Pivot at origin; two non-rigid anchors with unequal lengths so anchor centroid != pivot.
+    ref = np.array(
+        [
+            [0.0, 0.0, 0.0],  # pivot
+            [2.0, 0.0, 0.0],  # anchor 1
+            [0.0, 1.0, 0.0],  # anchor 2
+        ]
+    )
+    # Mobile has anchor 1 stretched (3.0) and rotated by 25 deg around z.
+    ang = np.deg2rad(25.0)
+    rz = np.array([[np.cos(ang), -np.sin(ang), 0.0], [np.sin(ang), np.cos(ang), 0.0], [0.0, 0.0, 1.0]])
+    mob_unrot = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    mob = mob_unrot @ rz.T + np.array([5.0, -3.0, 2.0])
+
+    aligned = kabsch_with_pivot(ref, mob, [1, 2], [1, 2], [0], [0])
+    # Pivot coincides exactly
+    np.testing.assert_allclose(aligned[0], ref[0], atol=1e-12)
+
+    # Objective around fixed pivot: sum ||R (m_i - p_m) - (r_i - p_r)||^2
+    err_opt = float(np.sum((aligned[[1, 2]] - ref[[1, 2]]) ** 2))
+    # Old buggy re-centered rotation gives a strictly larger objective
+    rot_centered = kabsch_rotation(mob[[1, 2]] - mob[0], ref[[1, 2]] - ref[0], center=True)
+    aligned_centered = (mob - mob[0]) @ rot_centered.T + ref[0]
+    err_centered = float(np.sum((aligned_centered[[1, 2]] - ref[[1, 2]]) ** 2))
+    assert err_opt < err_centered - 1e-3
+
+    # Any small SO(3) perturbation around the optimal rotation increases the objective
+    for eps in (-0.02, 0.02):
+        for axis in (0, 1, 2):
+            c, s = np.cos(eps), np.sin(eps)
+            if axis == 0:
+                d_r = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+            elif axis == 1:
+                d_r = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+            else:
+                d_r = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+            perturbed = (aligned[[1, 2]] - ref[0]) @ d_r.T + ref[0]
+            assert float(np.sum((perturbed - ref[[1, 2]]) ** 2)) >= err_opt - 1e-12

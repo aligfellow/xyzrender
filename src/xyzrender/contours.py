@@ -170,8 +170,8 @@ def marching_squares(
         | ((v3 >= threshold).view(np.uint8) << 3)
     )
 
-    # Early exit: no contour crossings
-    if not np.any(case & (case != 15)):
+    # Early exit: no contour crossings (all corners below or all above threshold)
+    if not np.any((case != 0) & (case != 15)):
         return _empty
 
     # Cell row/col index grids
@@ -387,23 +387,30 @@ def gaussian_blur_2d(grid: np.ndarray, sigma: float) -> np.ndarray:
     return padded[idx, :].transpose(0, 2, 1) @ kernel  # (ny, nx)
 
 
+def upsampled_resolution(base_res: int, factor: int) -> int:
+    """Grid size after exact ``1 / factor`` sub-pixel upsampling of *base_res* samples."""
+    if base_res < 2 or factor <= 1:
+        return base_res
+    return (base_res - 1) * factor + 1
+
+
 def upsample_2d(grid: np.ndarray, factor: int) -> np.ndarray:
-    """Upsample 2D array by integer factor using separable bilinear interpolation."""
+    """Upsample 2D array by exact ``1 / factor`` spacing via separable bilinear interpolation."""
+    if factor <= 1:
+        return grid.copy()
     ny, nx = grid.shape
-    if ny < 2 or nx < 2:
-        return np.repeat(np.repeat(grid, factor, axis=0), factor, axis=1)
-
-    # Horizontal pass: vectorised across all rows simultaneously
-    x_new = np.linspace(0, nx - 1, nx * factor)
-    x0 = np.clip(np.searchsorted(np.arange(nx), x_new, side="right") - 1, 0, nx - 2)
-    dx = x_new - x0
-    temp = grid[:, x0] + dx * (grid[:, x0 + 1] - grid[:, x0])
-
-    # Vertical pass: vectorised across all columns simultaneously
-    y_new = np.linspace(0, ny - 1, ny * factor)
-    y0 = np.clip(np.searchsorted(np.arange(ny), y_new, side="right") - 1, 0, ny - 2)
-    dy = (y_new - y0)[:, np.newaxis]
-    return temp[y0] + dy * (temp[y0 + 1] - temp[y0])
+    temp = grid
+    if nx >= 2:
+        x_new = np.linspace(0, nx - 1, (nx - 1) * factor + 1)
+        x0 = np.clip(np.searchsorted(np.arange(nx), x_new, side="right") - 1, 0, nx - 2)
+        dx = x_new - x0
+        temp = temp[:, x0] + dx * (temp[:, x0 + 1] - temp[:, x0])
+    if ny >= 2:
+        y_new = np.linspace(0, ny - 1, (ny - 1) * factor + 1)
+        y0 = np.clip(np.searchsorted(np.arange(ny), y_new, side="right") - 1, 0, ny - 2)
+        dy = (y_new - y0)[:, np.newaxis]
+        temp = temp[y0] + dy * (temp[y0 + 1] - temp[y0])
+    return temp.copy() if temp is grid else temp
 
 
 # ---------------------------------------------------------------------------
@@ -975,8 +982,8 @@ class CropWindow:
 
     @property
     def res(self) -> int:
-        """Full upsampled grid resolution."""
-        return self.proj_res * self.up
+        """Full upsampled grid resolution matching ``upsample_2d`` spacing."""
+        return upsampled_resolution(self.proj_res, self.up)
 
     def slice_of(self, grid: np.ndarray) -> np.ndarray:
         """Return the cropped sub-array of *grid*."""

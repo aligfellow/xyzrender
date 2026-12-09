@@ -352,22 +352,24 @@ def apply_axis_angle_rotation(
     RigidTransform(axis_angle_matrix(axis, angle), centroid, centroid).apply(graph, positions=positions)
 
 
-def kabsch_rotation(original: np.ndarray, target: np.ndarray) -> np.ndarray:
+def kabsch_rotation(original: np.ndarray, target: np.ndarray, *, center: bool = True) -> np.ndarray:
     """Compute optimal rotation matrix from *original* to *target* positions.
 
-    Both arrays must have shape ``(N, 3)``.  They are centered internally
-    (centroids subtracted) before computing the rotation via SVD.
+    Both arrays must have shape ``(N, 3)``.  When *center* is ``True``
+    (default), both point sets are centered internally (centroids subtracted)
+    before computing the rotation via SVD.  Pass ``center=False`` when points
+    are already expressed relative to a fixed pivot origin.
     Handles reflections by correcting the sign of the determinant.
 
-    Returns the 3x3 rotation matrix R such that ``(original - centroid) @ R.T``
-    best aligns with ``(target - centroid)``.
+    Returns the 3x3 rotation matrix R such that ``(original - c) @ R.T``
+    best aligns with ``(target - c)`` (with ``c = 0`` when ``center=False``).
     """
-    oc = original - original.mean(axis=0)
-    tc = target - target.mean(axis=0)
+    oc = original - original.mean(axis=0) if center else original
+    tc = target - target.mean(axis=0) if center else target
     h = oc.T @ tc
     u, _, vt = np.linalg.svd(h)
     d = np.linalg.det(vt.T @ u.T)
-    return vt.T @ np.diag([1.0, 1.0, np.sign(d)]) @ u.T
+    return vt.T @ np.diag([1.0, 1.0, 1.0 if d >= 0 else -1.0]) @ u.T
 
 
 def kabsch_align(

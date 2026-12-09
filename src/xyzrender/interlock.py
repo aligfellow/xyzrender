@@ -54,7 +54,8 @@ def _intersection_circles(
     # Pick a helper axis not parallel to each normal (vectorised).
     helper = np.where(np.abs(normal[:, 2:3]) < 0.9, np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]))
     u = np.cross(normal, helper)
-    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    u_norm = np.linalg.norm(u, axis=1, keepdims=True)
+    u = np.where(u_norm > 1e-12, u / np.maximum(u_norm, 1e-12), 0.0)
     v = np.cross(normal, u)
     centre = c_a + a[:, None] * normal  # (P, 3)
     thetas = np.linspace(0.0, 2.0 * np.pi, n_arc, endpoint=False)
@@ -106,7 +107,7 @@ def compute_interlock_polygons(
         d3d_sq = ((cc[:, None, :] - cc[None, :, :]) ** 2).sum(-1)
         r_sum_sq = (rc[:, None] + rc[None, :]) ** 2
         r_diff_sq = (rc[:, None] - rc[None, :]) ** 2
-        intersects = (d3d_sq < r_sum_sq) & (d3d_sq > r_diff_sq)
+        intersects = (d3d_sq < r_sum_sq) & (d3d_sq > np.maximum(r_diff_sq, 1e-18))
         ia, ib = np.where(np.triu(intersects, k=1))
         pair_arcs: dict[tuple[int, int], np.ndarray] = {}
         if ia.size:

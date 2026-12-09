@@ -21,6 +21,7 @@ from xyzrender.contours import (
     cube_corners_ang,
     project_region_to_contours,
     render_lobe_svg,
+    upsampled_resolution,
 )
 from xyzrender.utils import transform_points
 
@@ -259,7 +260,7 @@ def build_mo_contours(
     # Sort back-to-front by z-depth
     lobe_contours.sort(key=lambda lc: lc.z_depth)
 
-    res = base_res * upsample_factor
+    res = upsampled_resolution(base_res, upsample_factor)
     total_loops = sum(len(lc.loops) for lc in lobe_contours)
     if total_loops == 0:
         logger.warning(
