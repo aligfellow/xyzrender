@@ -443,9 +443,10 @@ class TestStyleRegions:
         border_px = int(np.sum((row[:, 0] < 40) & (row[:, 1] < 40) & (row[:, 2] < 40)))
         assert border_px >= 2
 
-    def test_tube_bonded_joint_erases_interior_outline_overlap(self):
-        """Covalently bonded tubes (L-joint and tilted tetrahedral 4-way joint) clip interior
-        adjacent-outline overlap via <clipPath> so shared vertices have zero black interior pixels."""
+    @pytest.mark.parametrize("atom_scale", [0.0, 0.001])
+    def test_tube_bonded_joint_erases_interior_outline_overlap(self, atom_scale):
+        """Covalently bonded tubes (at atom_scale=0 or tiny atom_scale smaller than bond radius)
+        clip interior adjacent-outline overlap via <clipPath> so shared vertices have zero black pixels."""
         import io
 
         import networkx as nx
@@ -456,7 +457,7 @@ class TestStyleRegions:
         from xyzrender.renderer import render_svg
 
         cfg = RenderConfig(
-            atom_scale=0.0,
+            atom_scale=atom_scale,
             atom_stroke_width=0.0,
             bond_width=40.0,
             bond_color="#ff8800",

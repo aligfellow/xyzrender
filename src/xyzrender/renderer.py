@@ -1209,9 +1209,14 @@ def _schedule_bonds(
             if geom is not None:
                 x1, y1, x2, y2, px, py = geom
                 geom = (x2, y2, x1, y1, -px, -py)
+        half_bw = 0.5 * attrs.width * ctx.scale_ratio
         fill_phase = (
             "fill"
-            if not attrs.config.skeletal_style and ctx.atoms[first].atom_scale > 0 and ctx.atoms[second].atom_scale > 0
+            if (
+                not attrs.config.skeletal_style
+                and ctx.radii[first] * ctx.scale >= half_bw
+                and ctx.radii[second] * ctx.scale >= half_bw
+            )
             else "both"
         )
         schedule.setdefault(back, []).append((front, attrs, geom, fill_phase))
@@ -1646,35 +1651,41 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             overlay_idx += 1
 
         outgoing_bonds = bond_schedule.get(ai, ())
-        has_disc = radii[ai] > 0.0 or (
-            ai not in ctx.has_solid_bond
-            and _atom_glyph(
-                ctx.graph.nodes[ai],
-                cfg,
-                ref_scale,
-                has_solid_bond=False,
-                interlocked=atom_polys is not None and atom_polys[ai] is not None,
-            )[0]
-            > 0.0
-        )
-        # Phase 1 — bond outlines behind atom disc (preserving skeletal single-pass rendering).
+        disc_r_px = (
+            radii[ai]
+            if radii[ai] > 0.0
+            else (
+                _atom_glyph(
+                    ctx.graph.nodes[ai],
+                    cfg,
+                    ref_scale,
+                    has_solid_bond=False,
+                    interlocked=atom_polys is not None and atom_polys[ai] is not None,
+                )[0]
+                if ai not in ctx.has_solid_bond
+                else 0.0
+            )
+        ) * scale
+        # Phase 1 — bond outlines behind atom disc (when disc covers bond width; skeletal stays single-pass).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
             split_outline = fill_phase == "fill" or (
-                ctx.clip_tube_joints and has_disc and not battrs.config.skeletal_style
+                ctx.clip_tube_joints
+                and disc_r_px >= 0.5 * battrs.width * scale_ratio
+                and not battrs.config.skeletal_style
             )
             if split_outline and battrs.outline_color and battrs.outline_width > 0:
                 _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
 
         _paint_atom(ctx, svg, ai, atom_polys, deferred_atom_layers)
 
-        # Phase 2 — bond fills on top of atom disc (plus clipped outlines for zero-radius tube joints).
+        # Phase 2 — bond fills on top of atom disc (plus clipped outlines for tube joints).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
             p2 = (
                 "fill"
                 if (
                     fill_phase == "both"
                     and ctx.clip_tube_joints
-                    and has_disc
+                    and disc_r_px >= 0.5 * battrs.width * scale_ratio
                     and not battrs.config.skeletal_style
                     and battrs.outline_color
                     and battrs.outline_width > 0
