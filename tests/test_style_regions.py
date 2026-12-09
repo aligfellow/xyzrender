@@ -427,8 +427,12 @@ class TestStyleRegions:
 
         # Background bond (drawn first) is split into 2 open subpaths ("M ... M ...") by the crossing;
         # foreground bond (drawn second) remains one closed unbroken stadium ("Z").
-        d_back = re.search(r'd="([^"]+)"', paths[0]).group(1)
-        d_front = re.search(r'd="([^"]+)"', paths[1]).group(1)
+        m_back = re.search(r'd="([^"]+)"', paths[0])
+        m_front = re.search(r'd="([^"]+)"', paths[1])
+        assert m_back is not None
+        assert m_front is not None
+        d_back = m_back.group(1)
+        d_front = m_front.group(1)
         assert d_back.count("M ") == 2
         assert "Z" not in d_back
         assert d_front.count("M ") == 1
@@ -463,8 +467,9 @@ class TestStyleRegions:
         assert len(paths) == 2
         # Neither bonded tube should emit an unclipped closed ("Z") stadium across the shared vertex.
         for path in paths:
-            d = re.search(r'd="([^"]+)"', path).group(1)
-            assert "Z" not in d
+            m = re.search(r'd="([^"]+)"', path)
+            assert m is not None
+            assert "Z" not in m.group(1)
 
     def test_tube_outline_clipped_behind_closer_atom_sphere(self):
         """A closer visible sphere (e.g. metal in mtube or ball-and-stick region) clips a background tube."""
@@ -482,7 +487,9 @@ class TestStyleRegions:
         svg = str(render(Molecule(graph=g), config="mtube", orient=False))
         paths = [line for line in svg.split("\n") if "<path" in line and 'stroke="#000000"' in line]
         assert len(paths) == 1
-        d = re.search(r'd="([^"]+)"', paths[0]).group(1)
+        m = re.search(r'd="([^"]+)"', paths[0])
+        assert m is not None
+        d = m.group(1)
         assert d.count("M ") == 2
         assert "Z" not in d
 
@@ -535,8 +542,37 @@ class TestStyleRegions:
             if "<path" in line and 'stroke="#000000"' in line and "opacity=" not in line
         ]
         assert len(opaque_paths) == 1
-        d = re.search(r'd="([^"]+)"', opaque_paths[0]).group(1)
-        assert d.endswith("Z")
+        m = re.search(r'd="([^"]+)"', opaque_paths[0])
+        assert m is not None
+        assert m.group(1).endswith("Z")
+
+    def test_tube_outline_color_and_width_configurable(self, caffeine):
+        """Custom bond_outline_color and bond_outline_width apply to tube visibility paths."""
+        svg_thin = str(
+            render(
+                caffeine,
+                config="mtube",
+                bond_outline_color="#ff00aa",
+                bond_outline_width=2.0,
+                orient=False,
+            )
+        )
+        svg_thick = str(
+            render(
+                caffeine,
+                config="mtube",
+                bond_outline_color="#ff00aa",
+                bond_outline_width=9.0,
+                orient=False,
+            )
+        )
+        assert 'stroke="#ff00aa"' in svg_thin
+        assert 'stroke="#000000"' not in svg_thin
+        w_thin = [float(m) for m in re.findall(r'<path[^>]*stroke="#ff00aa"[^>]*stroke-width="([^"]+)"', svg_thin)]
+        w_thick = [float(m) for m in re.findall(r'<path[^>]*stroke="#ff00aa"[^>]*stroke-width="([^"]+)"', svg_thick)]
+        assert w_thin
+        assert w_thick
+        assert max(w_thick) > max(w_thin) * 3.0
 
     def test_element_split_order_matches_bond_endpoints_when_drawn_reverse(self):
         """Reverse traversal preserves endpoint colors and tied-depth bond order."""
