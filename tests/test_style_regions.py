@@ -573,8 +573,9 @@ class TestStyleRegions:
         svg = str(render(Molecule(graph=g), config="tube", vector=[vec], orient=False, fog=False))
         rear_outline = svg.find('stroke="#000000"')
         assert rear_outline != -1
-        # Rear tube outline precedes foreground vector, isolated O marker circle, and foreground TS dash fill.
+        # Rear tube outline precedes foreground vector, isolated O marker circle, and both TS dash outline & fill.
         assert rear_outline < svg.find('stroke="#ff0000"')
+        assert rear_outline < svg.find("stroke-dasharray")
         assert rear_outline < svg.rfind("stroke-dasharray")
         non_zero_circles = [m.start() for m in re.finditer(r'<circle[^>]*r="(?!0\.0")[^"]+"', svg)]
         assert non_zero_circles

@@ -940,7 +940,7 @@ def _emit_bond_line(
 ) -> None:
     """Emit outline and/or fill for a single bond segment (uniform or half-bond element-colored)."""
     has_outline = bool(stroke_i) and stroke_w > 0
-    clip_tube = ctx.clip_tube_joints and not dash and w > 0 and has_outline
+    clip_tube = ctx.clip_tube_joints and w > 0 and has_outline
     group_translucent = clip_tube and phase == "both" and bool(op_attr)
     inner_op = "" if group_translucent else op_attr
     if group_translucent:
@@ -1598,7 +1598,6 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     bond_schedule = _schedule_bonds(ctx, bonds, z_rank, hidden)
     ctx.clip_tube_joints = any(
         fill_phase == "both"
-        and battrs.style == BondStyle.SOLID
         and not battrs.config.skeletal_style
         and bool(battrs.outline_color)
         and battrs.outline_width > 0
