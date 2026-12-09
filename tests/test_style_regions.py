@@ -315,12 +315,17 @@ class TestStyleRegions:
             auto_orient=False,
         )
         svg = render_svg(g, cfg, _unique_ids=False)
-        outlines = [line for line in svg.split("\n") if "<line" in line and 'stroke="#000000"' in line]
+        solid_outlines = [line for line in svg.split("\n") if "<path" in line and 'stroke="#000000"' in line]
+        dashed_outlines = [
+            line
+            for line in svg.split("\n")
+            if "<line" in line and 'stroke="#000000"' in line and "stroke-dasharray" in line
+        ]
 
-        # Expected visible segment count: double=2, triple=3, aromatic=2.
-        assert len(outlines) == 7
-        assert all('stroke-linecap="round"' in line for line in outlines)
-        assert any("stroke-dasharray" in line for line in outlines), "Aromatic dashed segment should be outlined"
+        # Expected visible segment count: double=2, triple=3, aromatic=1 solid + 1 dashed.
+        assert len(solid_outlines) == 6
+        assert len(dashed_outlines) == 1
+        assert all('stroke-linecap="round"' in line for line in solid_outlines + dashed_outlines)
 
     def test_aromatic_dashed_element_split_uses_single_dashed_line(self):
         """Element-split aromatic dashed segment should stay one dashed line (no midpoint dash reset)."""
@@ -380,23 +385,158 @@ class TestStyleRegions:
             auto_orient=False,
         )
         svg = render_svg(g, cfg, _unique_ids=False)
-        round_lines = [line for line in svg.split("\n") if "<line" in line and 'stroke-linecap="round"' in line]
-        widths = []
-        for line in round_lines:
-            m = re.search(r'stroke-width="([^"]+)"', line)
-            if m is not None:
-                widths.append((float(m.group(1)), line))
-        assert widths
-        # Outline is the widest line (bond width + 2*outline width).
-        _, outline_line = max(widths, key=lambda t: t[0])
-        assert 'stroke="url(#' in outline_line
-        gid = re.search(r'stroke="url\(#([^)]+)\)"', outline_line)
+        outline_paths = [line for line in svg.split("\n") if "<path" in line and 'stroke="url(#' in line]
+        assert len(outline_paths) == 1
+        gid = re.search(r'stroke="url\(#([^)]+)\)"', outline_paths[0])
         assert gid is not None
         gmatch = re.search(rf'<linearGradient id="{re.escape(gid.group(1))}"[^>]*>(.*?)</linearGradient>', svg)
         assert gmatch is not None
         stops = re.findall(r'stop-color="([^"]+)"', gmatch.group(1))
         assert len(stops) == 2
         assert stops[0] != stops[1]
+
+    def test_tube_crossing_clips_back_bond_and_preserves_front_outline(self):
+        """Regression for #153: front tube keeps its crossing outline; back tube outline is clipped."""
+        import networkx as nx
+
+        from xyzrender.renderer import render_svg
+
+        g = nx.Graph()
+        # Horizontal foreground bond at z=+2.0 crossing vertical background bond at z=-2.0
+        g.add_node(0, symbol="C", position=[-2.0, 0.0, 2.0])
+        g.add_node(1, symbol="C", position=[2.0, 0.0, 2.0])
+        g.add_node(2, symbol="C", position=[0.0, -2.0, -2.0])
+        g.add_node(3, symbol="C", position=[0.0, 2.0, -2.0])
+        g.add_edge(0, 1, bond_order=1.0)
+        g.add_edge(2, 3, bond_order=1.0)
+
+        cfg = RenderConfig(
+            atom_scale=0.0,
+            atom_stroke_width=0.0,
+            bond_width=40.0,
+            bond_outline_color="#000000",
+            bond_outline_width=4.0,
+            bond_gradient=False,
+            fog=False,
+            gradient=False,
+            auto_orient=False,
+        )
+        svg = render_svg(g, cfg, _unique_ids=False)
+        paths = [line for line in svg.split("\n") if "<path" in line and 'stroke="#000000"' in line]
+        assert len(paths) == 2
+
+        # Background bond (drawn first) is split into 2 open subpaths ("M ... M ...") by the crossing;
+        # foreground bond (drawn second) remains one closed unbroken stadium ("Z").
+        d_back = re.search(r'd="([^"]+)"', paths[0]).group(1)
+        d_front = re.search(r'd="([^"]+)"', paths[1]).group(1)
+        assert d_back.count("M ") == 2
+        assert "Z" not in d_back
+        assert d_front.count("M ") == 1
+        assert d_front.endswith("Z")
+
+    def test_tube_bonded_joint_erases_interior_outline_overlap(self):
+        """Two covalently bonded tubes share a clean outer elbow without closed interior rings."""
+        import networkx as nx
+
+        from xyzrender.renderer import render_svg
+
+        g = nx.Graph()
+        g.add_node(0, symbol="C", position=[0.0, 0.0, 0.0])
+        g.add_node(1, symbol="C", position=[1.5, 0.0, 0.0])
+        g.add_node(2, symbol="C", position=[0.0, 1.5, 0.0])
+        g.add_edge(0, 1, bond_order=1.0)
+        g.add_edge(0, 2, bond_order=1.0)
+
+        cfg = RenderConfig(
+            atom_scale=0.0,
+            atom_stroke_width=0.0,
+            bond_width=40.0,
+            bond_outline_color="#000000",
+            bond_outline_width=4.0,
+            bond_gradient=False,
+            fog=False,
+            gradient=False,
+            auto_orient=False,
+        )
+        svg = render_svg(g, cfg, _unique_ids=False)
+        paths = [line for line in svg.split("\n") if "<path" in line and 'stroke="#000000"' in line]
+        assert len(paths) == 2
+        # Neither bonded tube should emit an unclipped closed ("Z") stadium across the shared vertex.
+        for path in paths:
+            d = re.search(r'd="([^"]+)"', path).group(1)
+            assert "Z" not in d
+
+    def test_tube_outline_clipped_behind_closer_atom_sphere(self):
+        """A closer visible sphere (e.g. metal in mtube or ball-and-stick region) clips a background tube."""
+        import networkx as nx
+
+        from xyzrender.types import Molecule
+
+        g = nx.Graph()
+        # Tube bond at z=-2.0 passing directly behind a Pd sphere at z=+2.0
+        g.add_node(0, symbol="C", position=[-2.0, 0.0, -2.0])
+        g.add_node(1, symbol="C", position=[2.0, 0.0, -2.0])
+        g.add_node(2, symbol="Pd", position=[0.0, 0.0, 2.0])
+        g.add_edge(0, 1, bond_order=1.0)
+
+        svg = str(render(Molecule(graph=g), config="mtube", orient=False))
+        paths = [line for line in svg.split("\n") if "<path" in line and 'stroke="#000000"' in line]
+        assert len(paths) == 1
+        d = re.search(r'd="([^"]+)"', paths[0]).group(1)
+        assert d.count("M ") == 2
+        assert "Z" not in d
+
+    def test_tube_end_on_short_bond_renders_valid_outline(self):
+        """A bond aligned along Z (projected length < 0.3 px) emits a valid non-NaN outline."""
+        import networkx as nx
+
+        from xyzrender.types import Molecule
+
+        g = nx.Graph()
+        g.add_node(0, symbol="C", position=[0.0, 0.0, 0.0])
+        g.add_node(1, symbol="C", position=[0.0, 0.0, 1.5])
+        g.add_node(2, symbol="C", position=[2.0, 0.0, 0.0])
+        g.add_edge(0, 1, bond_order=1.0)
+        g.add_edge(0, 2, bond_order=1.0)
+
+        svg = str(render(Molecule(graph=g), config="mtube", orient=False))
+        assert "nan" not in svg.lower()
+        assert "<path" in svg
+
+    def test_translucent_foreground_bond_does_not_erase_opaque_tube_outline(self):
+        """A low-opacity foreground overlay bond must not clip an opaque background tube's outline."""
+        import networkx as nx
+
+        from xyzrender.config import build_config
+        from xyzrender.types import Molecule, OverlayConfig
+
+        g_back = nx.Graph()
+        g_back.add_node(0, symbol="C", position=[0.0, -2.0, -2.0])
+        g_back.add_node(1, symbol="C", position=[0.0, 2.0, -2.0])
+        g_back.add_edge(0, 1, bond_order=1.0)
+
+        g_front = nx.Graph()
+        g_front.add_node(0, symbol="C", position=[-2.0, 0.0, 2.0])
+        g_front.add_node(1, symbol="C", position=[2.0, 0.0, 2.0])
+        g_front.add_edge(0, 1, bond_order=1.0)
+
+        svg = str(
+            render(
+                Molecule(graph=g_back),
+                config="mtube",
+                overlay=Molecule(graph=g_front),
+                overlay_config=OverlayConfig(config=build_config("mtube"), opacity=0.3),
+                orient=False,
+            )
+        )
+        opaque_paths = [
+            line
+            for line in svg.split("\n")
+            if "<path" in line and 'stroke="#000000"' in line and "opacity=" not in line
+        ]
+        assert len(opaque_paths) == 1
+        d = re.search(r'd="([^"]+)"', opaque_paths[0]).group(1)
+        assert d.endswith("Z")
 
     def test_element_split_order_matches_bond_endpoints_when_drawn_reverse(self):
         """Reverse traversal preserves endpoint colors and tied-depth bond order."""
