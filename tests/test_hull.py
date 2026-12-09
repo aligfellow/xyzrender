@@ -1097,7 +1097,6 @@ def test_pore_fractional_coords_non_orthorhombic():
         cycles={frozenset([0, 1, 2, 3])},
         cpos_fn=lambda i: pts[i],
         tiled_pos=None,
-        tiled_src=None,
         lattice=lattice,
         min_size=3,
         max_size=10,
@@ -1146,3 +1145,156 @@ def test_convex_hull_3d_coplanar_rotated_cube_invariants():
         vol = float(np.einsum("ij,ij->i", v0, cross).sum()) / 6.0
         assert abs(area - 24.0) < 1e-6
         assert abs(vol - 8.0) < 1e-6
+
+
+def test_pore_periodic_boundary_retains_tiled_images():
+    """Periodic pores keep distinct tiled image coordinates instead of collapsing to unit-cell refs."""
+    from xyzrender.pore import _cycles_to_pore_data
+
+    lat = np.eye(3) * 10.0
+    # 1-cluster cubic net: 4 distinct periodic images of source node 0
+    tiled_pos = [
+        np.array([5.0, 5.0, 5.0]),
+        np.array([15.0, 5.0, 5.0]),
+        np.array([15.0, 15.0, 5.0]),
+        np.array([5.0, 15.0, 5.0]),
+    ]
+    pores = _cycles_to_pore_data(
+        cycles={frozenset([0, 1, 2, 3])},
+        cpos_fn=lambda _: np.array([5.0, 5.0, 5.0]),
+        tiled_pos=tiled_pos,
+        lattice=lat,
+        min_size=3,
+        max_size=10,
+        min_radius=1.0,
+    )
+    assert len(pores) == 1
+    np.testing.assert_allclose(pores[0][0], (10.0, 10.0, 5.0), atol=1e-6)
+    assert len(pores[0][2]) == 4
+
+    # 4-cluster boundary-crossing pore: true centroid at x=10, not wrapped x=5
+    tiled_pos2 = [
+        np.array([8.0, 3.0, 5.0]),
+        np.array([12.0, 3.0, 5.0]),
+        np.array([12.0, 7.0, 5.0]),
+        np.array([8.0, 7.0, 5.0]),
+    ]
+    wrapped_cpos = [
+        np.array([8.0, 3.0, 5.0]),
+        np.array([2.0, 3.0, 5.0]),
+        np.array([2.0, 7.0, 5.0]),
+        np.array([8.0, 7.0, 5.0]),
+    ]
+    pores2 = _cycles_to_pore_data(
+        cycles={frozenset([0, 1, 2, 3])},
+        cpos_fn=lambda i: wrapped_cpos[i],
+        tiled_pos=tiled_pos2,
+        lattice=lat,
+        min_size=3,
+        max_size=10,
+        min_radius=1.0,
+    )
+    assert len(pores2) == 1
+    np.testing.assert_allclose(pores2[0][0], (10.0, 5.0, 5.0), atol=1e-6)
+
+
+def test_find_2d_faces_rotation_invariant_and_prunes_dangling():
+    """Planar rings are detected in any 3D plane (XZ/YZ/tilted) without folding in degree-1 leaves."""
+    import networkx as nx
+
+    from xyzrender.face import find_2d_faces
+
+    angles = np.linspace(0, 2 * np.pi, 6, endpoint=False)
+    ring_xy = np.column_stack([1.4 * np.cos(angles), 1.4 * np.sin(angles), np.zeros(6)])
+    # Add an inward-pointing dangling substituent at node 0 -> node 6
+    pts_xy = np.vstack([ring_xy, [[0.5, 0.0, 0.0]]])
+
+    rotations = [
+        np.eye(3),  # XY
+        np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=float),  # XZ
+        np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], dtype=float),  # YZ
+        np.linalg.qr(np.random.default_rng(7).normal(size=(3, 3)))[0],  # arbitrary tilted plane
+    ]
+    for rot in rotations:
+        g = nx.Graph()
+        pts = pts_xy @ rot.T
+        for i in range(7):
+            g.add_node(i, symbol="C", position=tuple(pts[i]))
+        for i in range(6):
+            g.add_edge(i, (i + 1) % 6, bond_order=1.5)
+        g.add_edge(0, 6, bond_order=1.0)  # inward dangling substituent
+        faces = find_2d_faces(g)
+        assert len(faces) == 1
+        assert set(faces[0]) == {0, 1, 2, 3, 4, 5}
+
+
+def test_find_2d_faces_preserves_unwrapped_pbc_ghost_geometry():
+    """PBC boundary faces evaluate planarity and return unwrapped ghost node IDs."""
+    import networkx as nx
+
+    from xyzrender.face import find_2d_faces
+    from xyzrender.types import CellData
+
+    g = nx.Graph()
+    # Planar hexagon crossing x=10 in a 10x10x10 cell, plus an out-of-plane 3D anchor
+    # so the structure is genuinely 3D.
+    real_pts = {
+        0: (9.0, 4.0, 5.0),
+        1: (9.0, 6.0, 5.0),
+        2: (1.0, 6.0, 5.0),  # wrapped unit-cell copy of ghost 12
+        3: (1.0, 4.0, 5.0),  # wrapped unit-cell copy of ghost 13
+        4: (5.0, 5.0, 8.0),  # 3D out-of-plane atom
+        5: (5.0, 8.0, 8.0),
+        6: (8.0, 5.0, 8.0),
+    }
+    for n, p in real_pts.items():
+        g.add_node(n, symbol="C", position=p, image=False)
+    # Unwrapped periodic images across x=10 of nodes 2 and 3
+    g.add_node(12, symbol="C", position=(11.0, 6.0, 5.0), image=True, source=2)
+    g.add_node(13, symbol="C", position=(11.0, 4.0, 5.0), image=True, source=3)
+    # Planar 4-ring across boundary: 0 - 1 - 12 - 13 - 0
+    for u, v in [(0, 1), (1, 12), (12, 13), (13, 0), (4, 5), (5, 6), (6, 4)]:
+        g.add_edge(u, v, bond_order=1.0)
+
+    cell = CellData(lattice=np.eye(3) * 10.0)
+    faces = find_2d_faces(g, cell_data=cell, face_planarity=0.05)
+    face_sets = [set(f) for f in faces]
+    # Unwrapped ghost IDs {0, 1, 12, 13} are preserved (not remapped to {0, 1, 2, 3})
+    assert {0, 1, 12, 13} in face_sets
+    assert {0, 1, 2, 3} not in face_sets
+
+
+def test_render_hull_pores_preserves_unwrapped_periodic_vertices(monkeypatch):
+    """hull='pores' keeps unwrapped 3D pore vertices so periodic boundary pores render a hull polygon."""
+    import re
+
+    import networkx as nx
+
+    import xyzrender as xr
+    import xyzrender.pore as pore_mod
+    from xyzrender.types import CellData
+
+    # Unit cell with only 2 atoms: a boundary-crossing pore has 4 unwrapped vertices
+    # (two unit-cell atoms + their periodic images at x+10).
+    g = nx.Graph()
+    g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    g.add_node(1, symbol="C", position=(0.0, 5.0, 0.0))
+    g.add_edge(0, 1, bond_order=1.0)
+    cell = CellData(lattice=np.eye(3) * 10.0)
+    mol = xr.Molecule(graph=g, cell_data=cell)
+
+    unwrapped_verts = [
+        (0.0, 0.0, 0.0),
+        (0.0, 5.0, 0.0),
+        (10.0, 5.0, 0.0),
+        (10.0, 0.0, 0.0),
+    ]
+    monkeypatch.setattr(
+        pore_mod,
+        "find_pores",
+        lambda *_args, **_kwargs: [((5.0, 2.5, 0.0), 2.5, unwrapped_verts)],
+    )
+
+    svg = str(xr.render(mol, hull="pores", orient=False, ghosts=False))
+    # Wrapping back to unit-cell atom IDs would collapse 4 vertices to 2 and lose the polygon.
+    assert len(re.findall(r"<polygon[^>]*fill-opacity", svg)) == 1

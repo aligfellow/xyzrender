@@ -217,7 +217,11 @@ def stamp_structure_edges(
 
     for i, j, d in source.edges(data=True):
         if i in id_map and j in id_map:
-            merged.add_edge(id_map[i], id_map[j], **dict(d), **extras)
+            edge_data = dict(d)
+            donor = edge_data.get("dative_donor")
+            if donor in id_map:
+                edge_data["dative_donor"] = id_map[donor]
+            merged.add_edge(id_map[i], id_map[j], **edge_data, **extras)
 
 
 def merge_aromatic_rings(merged: nx.Graph, source: nx.Graph, id_map: dict) -> None:

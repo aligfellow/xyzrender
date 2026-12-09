@@ -613,6 +613,7 @@ def resolve_hull_pores(
     max_size: int = 100,
     min_size: int = 0,
     cell_data: object | None = None,
+    set_hull_vertices: bool = False,
 ) -> list[list[int]]:
     """Detect 3D pores and return real atom node IDs for hull drawing.
 
@@ -657,6 +658,8 @@ def resolve_hull_pores(
     cfg.pore_node_ids = hull_subsets
     cfg.pore_centroids = centroids
     cfg.pore_radii = radii
+    if set_hull_vertices:
+        cfg.hull_vertex_sets = [verts for _, _, verts in pore_data]
     return hull_subsets
 
 
@@ -725,6 +728,7 @@ def resolve_hull_flag_and_indices(
                 max_size=ring_max_size,
                 min_size=ring_min_size,
                 cell_data=_cd,
+                set_hull_vertices=True,
             )
             if not pore_indices:
                 return None, None
@@ -788,13 +792,15 @@ def apply_hull_to_config(
     if hull_idx is not None:
         cfg.hull_atom_indices = hull_idx
     # Ordered-ring hull modes — render as actual polygons, not convex hulls.
-    _ring_modes = {"pores", "pore", "faces", "face", "rings", "ring"}
+    # Pore vertices are unordered 3D cage vertices rendered via convex silhouettes.
+    _ring_modes = {"faces", "face", "rings", "ring"}
     _is_ring_mode = isinstance(hull, str) and hull in _ring_modes
+    _is_color_mode = isinstance(hull, str) and hull in (_ring_modes | {"pores", "pore"})
     _is_metals_mode = isinstance(hull, str) and hull in {"metals", "metal"}
     if _is_ring_mode and hull_idx is not None:
         cfg.hull_ordered = True
     # Auto-set per-size colours via ring fingerprint.
-    if _is_ring_mode and hull_idx is not None:
+    if _is_color_mode and hull_idx is not None:
         subsets = normalize_hull_subsets(hull_idx)
         if hull_color is None and subsets:
             cfg.hull_colors = _ring_colors(

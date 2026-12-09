@@ -170,6 +170,29 @@ def _tile_pore_centroids_radii(
     return tiled_c, tiled_r
 
 
+def _tile_vertex_sets(
+    vertex_sets: list[list[tuple[float, float, float]]],
+    supercell: tuple[int, int, int],
+    lattice: np.ndarray,
+) -> list[list[tuple[float, float, float]]]:
+    """Tile unwrapped 3D hull vertex sets across supercell replicas."""
+    m_sc, n_sc, l_sc = supercell
+    if not vertex_sets or (m_sc, n_sc, l_sc) == (1, 1, 1):
+        return vertex_sets
+    shifts = (
+        np.array(
+            [(a, b, c) for a in range(m_sc) for b in range(n_sc) for c in range(l_sc)],
+            dtype=float,
+        )
+        @ lattice
+    )
+    return [
+        [tuple((np.asarray(v, dtype=float) + shift).tolist()) for v in verts]
+        for shift in shifts
+        for verts in vertex_sets
+    ]
+
+
 def _apply_hull_pore_workflow(
     cfg: "RenderConfig",
     graph: "nx.Graph",
@@ -217,6 +240,7 @@ def _apply_hull_pore_workflow(
             max_size=ring_max_size,
             min_size=ring_min_size,
             cell_data=cell_data,
+            set_hull_vertices=is_pore,
         )
         if is_pore:
             unit_cell_hull_indices = pore_indices
@@ -262,6 +286,9 @@ def _apply_hull_pore_workflow(
             cfg.pore_centroids, cfg.pore_radii = _tile_pore_centroids_radii(
                 cfg.pore_centroids, cfg.pore_radii, supercell, np.array(cell_data.lattice)
             )
+
+    if cfg.hull_vertex_sets and is_supercell and cell_data is not None:
+        cfg.hull_vertex_sets = _tile_vertex_sets(cfg.hull_vertex_sets, supercell, np.array(cell_data.lattice))
 
     if cfg.pore_node_ids:
         cfg.pore_spheres = True
@@ -741,7 +768,7 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
     if cfg.hull_atom_indices is not None:
         remapped = _remap_subsets(cfg.hull_atom_indices)
         cfg.hull_atom_indices = remapped
-        if remapped is None:
+        if remapped is None and not cfg.hull_vertex_sets:
             cfg.show_convex_hull = False
 
     if cfg.pore_node_ids is not None:

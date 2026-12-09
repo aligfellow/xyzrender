@@ -179,8 +179,8 @@ def _tile_pbc(
     cycle_graph: nx.Graph,
     cpos_fn: collections.abc.Callable,
     lattice: np.ndarray,
-) -> tuple[nx.Graph, list[np.ndarray], list[int]]:
-    """3x3x3 PBC tiling of cycle graph. Returns (tiled_graph, positions, source_ids)."""
+) -> tuple[nx.Graph, list[np.ndarray]]:
+    """3x3x3 PBC tiling of cycle graph. Returns (tiled_graph, positions)."""
     nodes = list(cycle_graph.nodes())
     pos_arr = np.array([cpos_fn(n) for n in nodes], dtype=float)
     shifts, tiled_arr = _tile_positions(
@@ -214,7 +214,7 @@ def _tile_pbc(
             if 0.5 < d < max_edge:
                 tg.add_edge(i, j)
     logger.info("PBC-tiled net: %d nodes, %d edges", tg.number_of_nodes(), tg.number_of_edges())
-    return tg, tiled_pos, tiled_src
+    return tg, tiled_pos
 
 
 def _detect_cycles(graph: nx.Graph, max_size: int) -> set[frozenset[int]]:
@@ -236,7 +236,6 @@ def _cycles_to_pore_data(
     cycles: set[frozenset[int]],
     cpos_fn: collections.abc.Callable,
     tiled_pos: list[np.ndarray] | None,
-    tiled_src: list[int] | None,
     lattice: np.ndarray | None,
     min_size: int,
     max_size: int,
@@ -245,18 +244,12 @@ def _cycles_to_pore_data(
     """Convert raw cycles → filtered, deduplicated PoreData list."""
     frac_inv = np.linalg.inv(np.array(lattice, dtype=float)) if lattice is not None else None
 
-    # Convert cycles to position lists, mapping tiled nodes back to source.
+    # Convert cycles to unwrapped 3D position lists, preserving distinct periodic images.
     # Collect ALL cycles first (no radius filter yet — small faces merge into cages).
     pos_rings: list[list[tuple[float, float, float]]] = []
     for cc in cycles:
-        if tiled_pos is not None and tiled_src is not None:
-            seen_src: set[int] = set()
-            pts = []
-            for n in cc:
-                src = tiled_src[n]
-                if src not in seen_src:
-                    seen_src.add(src)
-                    pts.append(cpos_fn(src))
+        if tiled_pos is not None:
+            pts = [tiled_pos[n] for n in cc]
         else:
             pts = [cpos_fn(n) for n in cc]
         if not (min_size <= len(pts) <= max_size):
@@ -384,9 +377,9 @@ def find_pores(
 
     # PBC tiling.
     if lattice is not None:
-        ring_graph, tiled_pos, tiled_src = _tile_pbc(cycle_graph, _cpos, lattice)
+        ring_graph, tiled_pos = _tile_pbc(cycle_graph, _cpos, lattice)
     else:
-        ring_graph, tiled_pos, tiled_src = cycle_graph, None, None
+        ring_graph, tiled_pos = cycle_graph, None
 
     # Detect cycles + convert to pore data.
     cycles = _detect_cycles(ring_graph, max_size)
@@ -394,7 +387,6 @@ def find_pores(
         cycles,
         _cpos,
         tiled_pos,
-        tiled_src,
         lattice,
         min_size,
         max_size,
