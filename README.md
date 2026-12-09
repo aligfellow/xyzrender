@@ -108,9 +108,9 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 
 ### Style regions
 
-| Tube + ball-stick region | Tube + ball-stick, NCI, vdW |
-|--------------------------|------------------------|
-| ![region](examples/images/caffeine_region.svg) | ![bimp regions](examples/images/bimp_regions.svg) |
+| Tube + ball-stick region | Tube + ball-stick, NCI, vdW | MTube cage + Paton guest |
+|--------------------------|-----------------------------|--------------------------|
+| ![region](examples/images/caffeine_region.svg) | ![bimp regions](examples/images/bimp_regions.svg) | ![pd cage](examples/images/pd_cage_mtube.svg) |
 
 ### Display options
 

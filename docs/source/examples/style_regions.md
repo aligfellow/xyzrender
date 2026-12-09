@@ -63,12 +63,13 @@ Presets can define regions directly in JSON. The `"regions"` key maps atom selec
 
 The built-in `mtube` preset uses this — metals are auto-highlighted via `"regions": {"M": {...}}`. Combine with `--unbond pi` to remove pi-coordination bonds on metal complexes:
 
-| mtube + unbond pi |
-|-------------------|
-| ![mnh mtube](../../../examples/images/mnh_mtube.svg) |
+| mtube + unbond pi | mtube host cage + paton guest |
+|-------------------|-------------------------------|
+| ![mnh mtube](../../../examples/images/mnh_mtube.svg) | ![pd cage mtube](../../../examples/images/pd_cage_mtube.svg) |
 
 ```bash
-xyzrender mnh.xyz --config mtube --unbond pi
+xyzrender mnh.xyz --config mtube --unbond pi --hy
+xyzrender pd_cage.xyz --no-orient --config mtube --region "139-149" paton --unbond Pd
 ```
 
 ## Combining with other overlays

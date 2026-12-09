@@ -6,6 +6,7 @@ import copy
 import html
 import itertools
 import logging
+import math
 from dataclasses import dataclass
 from itertools import product
 from typing import TYPE_CHECKING
@@ -449,6 +450,18 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
 
 
 @dataclass
+class _PaintedBond:
+    """Already-painted solid bond geometry stored per endpoint for adjacent-joint outline clipping."""
+
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    r_cut: float
+    clip_id: str = ""
+
+
+@dataclass
 class _PaintContext:
     """Shared read-only projection data and mutable def/layer buffers for one SVG paint."""
 
@@ -472,6 +485,7 @@ class _PaintContext:
     cy: float
     canvas_w: int
     canvas_h: int
+    cb_svg_w: int
     ref_scale: float
     scale_ratio: float
     bw: float
@@ -483,6 +497,8 @@ class _PaintContext:
     atom_material_ids: dict[tuple, str]
     atom_material_defs: list[str]
     bond_outline_layer: list[str]
+    painted_bonds: dict[int, list[_PaintedBond]]
+    clip_tube_joints: bool
     bs_counter: itertools.count
     shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
 
@@ -800,6 +816,90 @@ def _shaded_stroke(
     return f"url(#{sid})"
 
 
+def _bond_outline_stroke(
+    ctx: _PaintContext,
+    svg: list[str],
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    stroke_i: str,
+    stroke_j: str,
+) -> str:
+    """Return a solid stroke colour or emit a fog-blended endpoint gradient and return its url()."""
+    if not stroke_j or stroke_j == stroke_i:
+        return stroke_i
+    sid = f"bo{next(ctx.bs_counter)}"
+    svg.append(
+        f'  <defs><linearGradient id="{sid}" x1="{x1:.1f}" y1="{y1:.1f}" '
+        f'x2="{x2:.1f}" y2="{y2:.1f}" gradientUnits="userSpaceOnUse">'
+        f'<stop offset="0%" stop-color="{stroke_i}"/>'
+        f'<stop offset="100%" stop-color="{stroke_j}"/>'
+        f"</linearGradient></defs>"
+    )
+    return f"url(#{sid})"
+
+
+# Tube bond outline strategy (zero-atom-scale styles: tube, mtube, wire, etc.):
+#
+# Tested alternatives and trade-offs:
+# 1. Back-layer shadow (`bond_outline_layer` behind the molecule): buttery-smooth bonded joints
+#    and minimal SVG, but foreground bonds lose crossing borders over rear bonds and outlines
+#    cannot interleave with MO/NCI surfaces, pores, or vectors.
+# 2. Global 2D capsule visibility clipping (sampled or analytical in NumPy): handles standalone
+#    crossings, but duplicates the painter compositor, adds substantial code/CPU cost, and either
+#    breaks depth interleaving against overlays/markers/dashes or lets later fills nibble caps.
+# 3. SVG `<mask>` per joint (`<rect fill="white"/>` + black `<line>`s): clean and non-nested in
+#    resvg/browsers/Inkscape, but ignored by cairosvg (breaking PDF export and PNG fallback) and
+#    allocates an offscreen RGBA layer per mask.
+# 4. Chosen: paint `[outline <line>, fill <line>]` at each bond's native painter slot and wrap
+#    only the outline in nested SVG 1.0 `<g clip-path="url(#jc...)">` cutouts (outer rect minus
+#    each already-painted adjacent solid bond's stadium, `clip-rule="evenodd"`). Nesting is
+#    required because overlapping holes flip parity in a single evenodd/nonzero path; depth is
+#    typically 1-3, each `<clipPath>` is cached once per bond, painter depth order is preserved
+#    for all overlays/crossings, and clipping stays true vector in resvg, cairosvg/PDF, and browsers.
+def _stadium_cutout_d(x1: float, y1: float, x2: float, y2: float, r: float, w: int, h: int) -> str:
+    """Build an evenodd SVG cutout path: outer enclosing rectangle minus a rounded stadium."""
+    ox0 = min(0.0, x1, x2) - r - 100.0
+    oy0 = min(0.0, y1, y2) - r - 100.0
+    ox1 = max(float(w), x1, x2) + r + 100.0
+    oy1 = max(float(h), y1, y2) + r + 100.0
+    outer = f"M {ox0:.1f},{oy0:.1f} H {ox1:.1f} V {oy1:.1f} H {ox0:.1f} Z"
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return (
+            f"{outer} M {x1 - r:.2f},{y1:.2f} "
+            f"A {r:.2f},{r:.2f} 0 1,0 {x1 + r:.2f},{y1:.2f} "
+            f"A {r:.2f},{r:.2f} 0 1,0 {x1 - r:.2f},{y1:.2f} Z"
+        )
+    nx, ny = -dy / length * r, dx / length * r
+    return (
+        f"{outer} M {x1 + nx:.2f},{y1 + ny:.2f} L {x2 + nx:.2f},{y2 + ny:.2f} "
+        f"A {r:.2f},{r:.2f} 0 0,0 {x2 - nx:.2f},{y2 - ny:.2f} "
+        f"L {x1 - nx:.2f},{y1 - ny:.2f} "
+        f"A {r:.2f},{r:.2f} 0 0,0 {x1 + nx:.2f},{y1 + ny:.2f} Z"
+    )
+
+
+def _joint_clip_ids(ctx: _PaintContext, svg: list[str], ai: int, aj: int) -> list[str]:
+    """Return lazily emitted ``<clipPath>`` IDs for already-painted adjacent solid bonds."""
+    clip_ids: list[str] = []
+    seen: set[int] = set()
+    for atom in (ai, aj):
+        for pb in ctx.painted_bonds.get(atom, ()):
+            pid = id(pb)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if not pb.clip_id:
+                pb.clip_id = f"jc{next(ctx.bs_counter)}"
+                d = _stadium_cutout_d(pb.x1, pb.y1, pb.x2, pb.y2, pb.r_cut, ctx.cb_svg_w, ctx.canvas_h)
+                svg.append(f'  <defs><clipPath id="{pb.clip_id}"><path d="{d}" clip-rule="evenodd"/></clipPath></defs>')
+            clip_ids.append(pb.clip_id)
+    return clip_ids
+
+
 def _emit_bond_line(
     ctx: _PaintContext,
     svg: list[str],
@@ -812,6 +912,8 @@ def _emit_bond_line(
     lpx: float,
     lpy: float,
     *,
+    ai: int,
+    aj: int,
     shade: RenderConfig | None,
     op_attr: str,
     dash: str,
@@ -828,24 +930,26 @@ def _emit_bond_line(
     phase: str = "both",
 ) -> None:
     """Emit outline and/or fill for a single bond segment (uniform or half-bond element-colored)."""
-    if phase != "fill" and stroke_i and stroke_w > 0:
-        stroke = stroke_i
-        if stroke_j and stroke_j != stroke_i:
-            sid = f"bo{next(ctx.bs_counter)}"
-            svg.append(
-                f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
-                f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
-                f'<stop offset="0%" stop-color="{stroke_i}"/>'
-                f'<stop offset="100%" stop-color="{stroke_j}"/>'
-                f"</linearGradient></defs>"
-            )
-            stroke = f"url(#{sid})"
+    has_outline = bool(stroke_i) and stroke_w > 0
+    clip_tube = ctx.clip_tube_joints and w > 0 and has_outline
+    group_translucent = clip_tube and phase == "both" and bool(op_attr)
+    inner_op = "" if group_translucent else op_attr
+    if group_translucent:
+        svg.append(f"  <g{op_attr}>")
+
+    if phase != "fill" and has_outline:
+        stroke = _bond_outline_stroke(ctx, svg, lx1, ly1, lx2, ly2, stroke_i, stroke_j)
         ow = w + 2 * stroke_w
         line = (
             f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+            f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
         )
-        if phase == "both":
+        if clip_tube:
+            cids = _joint_clip_ids(ctx, svg, ai, aj)
+            for cid in cids:
+                line = f'<g clip-path="url(#{cid})">{line.strip()}</g>'
+            svg.append(f"  {line.strip()}")
+        elif phase == "both":
             ctx.bond_outline_layer.append(line)
         else:
             svg.append(line)
@@ -856,53 +960,58 @@ def _emit_bond_line(
         stroke = _shaded_stroke(ctx, svg, color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
         svg.append(
             f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
         )
-        return
+    else:
+        avg_fog = (fi + fj) / 2
+        c1 = blend_fog(ci_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else ci_hex
+        c2 = blend_fog(cj_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else cj_hex
+        if c1 == c2:
+            stroke = _shaded_stroke(ctx, svg, c1, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
+            svg.append(
+                f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+                f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
+            )
+        else:
+            t = ri_vdw / (ri_vdw + rj_vdw) if (ri_vdw + rj_vdw) > 0 else 0.5
+            if dash:
+                # Preserve dash continuity with a single hard-stop gradient line.
+                sid = f"be{next(ctx.bs_counter)}"
+                off = max(0.0, min(100.0, 100.0 * t))
+                svg.append(
+                    f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
+                    f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
+                    f'<stop offset="0%" stop-color="{c1}"/>'
+                    f'<stop offset="{off:.4f}%" stop-color="{c1}"/>'
+                    f'<stop offset="{off:.4f}%" stop-color="{c2}"/>'
+                    f'<stop offset="100%" stop-color="{c2}"/>'
+                    f"</linearGradient></defs>"
+                )
+                svg.append(
+                    f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+                    f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
+                )
+            else:
+                xm = lx1 + (lx2 - lx1) * t
+                ym = ly1 + (ly2 - ly1) * t
+                s1 = _shaded_stroke(ctx, svg, c1, lx1, ly1, xm, ym, w, lpx, lpy, shade)
+                svg.append(
+                    f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{xm:.1f}" y2="{ym:.1f}" '
+                    f'stroke="{s1}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
+                )
+                s2 = _shaded_stroke(ctx, svg, c2, xm, ym, lx2, ly2, w, lpx, lpy, shade)
+                svg.append(
+                    f'  <line x1="{xm:.1f}" y1="{ym:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+                    f'stroke="{s2}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
+                )
 
-    avg_fog = (fi + fj) / 2
-    c1 = blend_fog(ci_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else ci_hex
-    c2 = blend_fog(cj_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else cj_hex
-    if c1 == c2:
-        stroke = _shaded_stroke(ctx, svg, c1, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
-        svg.append(
-            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-        )
-        return
+    if group_translucent:
+        svg.append("  </g>")
 
-    t = ri_vdw / (ri_vdw + rj_vdw) if (ri_vdw + rj_vdw) > 0 else 0.5
-    if dash:
-        # Preserve dash continuity with a single hard-stop gradient line.
-        sid = f"be{next(ctx.bs_counter)}"
-        off = max(0.0, min(100.0, 100.0 * t))
-        svg.append(
-            f'  <defs><linearGradient id="{sid}" x1="{lx1:.1f}" y1="{ly1:.1f}" '
-            f'x2="{lx2:.1f}" y2="{ly2:.1f}" gradientUnits="userSpaceOnUse">'
-            f'<stop offset="0%" stop-color="{c1}"/>'
-            f'<stop offset="{off:.4f}%" stop-color="{c1}"/>'
-            f'<stop offset="{off:.4f}%" stop-color="{c2}"/>'
-            f'<stop offset="100%" stop-color="{c2}"/>'
-            f"</linearGradient></defs>"
-        )
-        svg.append(
-            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-        )
-        return
-
-    xm = lx1 + (lx2 - lx1) * t
-    ym = ly1 + (ly2 - ly1) * t
-    s1 = _shaded_stroke(ctx, svg, c1, lx1, ly1, xm, ym, w, lpx, lpy, shade)
-    svg.append(
-        f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{xm:.1f}" y2="{ym:.1f}" '
-        f'stroke="{s1}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-    )
-    s2 = _shaded_stroke(ctx, svg, c2, xm, ym, lx2, ly2, w, lpx, lpy, shade)
-    svg.append(
-        f'  <line x1="{xm:.1f}" y1="{ym:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-        f'stroke="{s2}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
-    )
+    if ctx.clip_tube_joints and not dash and w > 0 and not op_attr:
+        pb = _PaintedBond(lx1, ly1, lx2, ly2, max(0.25, 0.5 * w - 0.15))
+        ctx.painted_bonds.setdefault(ai, []).append(pb)
+        ctx.painted_bonds.setdefault(aj, []).append(pb)
 
 
 def _paint_bond(
@@ -1023,6 +1132,8 @@ def _paint_bond(
             color,
             px,
             py,
+            ai=ai,
+            aj=aj,
             shade=shade,
             op_attr=op_attr,
             dash=dash,
@@ -1060,8 +1171,18 @@ def _schedule_bonds(
     valid = dist > 1e-6
     unit = np.zeros_like(rij)
     unit[valid] = rij[valid] / dist[valid, None]
-    start = ctx.pos[bi] + unit * (ctx.radii[bi] * 0.9)[:, None]
-    end = ctx.pos[bj] - unit * (ctx.radii[bj] * 0.9)[:, None]
+    eff_r = ctx.radii.copy()
+    for m in range(len(eff_r)):
+        if m not in ctx.has_solid_bond:
+            eff_r[m] = _atom_glyph(
+                ctx.graph.nodes[m],
+                ctx.cfg,
+                ctx.ref_scale,
+                has_solid_bond=False,
+                interlocked=ctx.cfg.atom_interlocking and bool(ctx.radii[m] > 0.0),
+            )[0]
+    start = ctx.pos[bi] + unit * (eff_r[bi] * 0.9)[:, None]
+    end = ctx.pos[bj] - unit * (eff_r[bj] * 0.9)[:, None]
     valid &= ((end - start) * unit).sum(axis=1) > 0
 
     sx = ctx.canvas_w / 2 + ctx.scale * (start[:, 0] - ctx.cx)
@@ -1088,9 +1209,14 @@ def _schedule_bonds(
             if geom is not None:
                 x1, y1, x2, y2, px, py = geom
                 geom = (x2, y2, x1, y1, -px, -py)
+        half_bw = 0.5 * attrs.width * ctx.scale_ratio
         fill_phase = (
             "fill"
-            if not attrs.config.skeletal_style and ctx.atoms[first].atom_scale > 0 and ctx.atoms[second].atom_scale > 0
+            if (
+                not attrs.config.skeletal_style
+                and ctx.radii[first] * ctx.scale >= half_bw
+                and ctx.radii[second] * ctx.scale >= half_bw
+            )
             else "both"
         )
         schedule.setdefault(back, []).append((front, attrs, geom, fill_phase))
@@ -1396,6 +1522,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         cy=cy,
         canvas_w=canvas_w,
         canvas_h=canvas_h,
+        cb_svg_w=cb_svg_w,
         ref_scale=ref_scale,
         scale_ratio=scale_ratio,
         bw=bw,
@@ -1407,6 +1534,8 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         atom_material_ids={},
         atom_material_defs=[],
         bond_outline_layer=[],
+        painted_bonds={},
+        clip_tube_joints=False,
         bs_counter=itertools.count(),
         shade_color_cache={},
     )
@@ -1469,6 +1598,16 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
 
     # --- Main depth-sorted molecule loop ---
     bond_schedule = _schedule_bonds(ctx, bonds, z_rank, hidden)
+    ctx.clip_tube_joints = any(
+        fill_phase == "both"
+        and not battrs.config.skeletal_style
+        and bool(battrs.outline_color)
+        and battrs.outline_width > 0
+        and battrs.width > 0
+        for outgoing in bond_schedule.values()
+        for _, battrs, geom, fill_phase in outgoing
+        if geom is not None
+    )
     molecule_insert_idx = len(svg)
     deferred_atom_layers: list[str] = []
     atom_polys: list[np.ndarray | None] | None = None
@@ -1512,16 +1651,48 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             overlay_idx += 1
 
         outgoing_bonds = bond_schedule.get(ai, ())
-        # Phase 1 — bond outlines behind atom disc.
+        disc_r_px = (
+            radii[ai]
+            if radii[ai] > 0.0
+            else (
+                _atom_glyph(
+                    ctx.graph.nodes[ai],
+                    cfg,
+                    ref_scale,
+                    has_solid_bond=False,
+                    interlocked=atom_polys is not None and atom_polys[ai] is not None,
+                )[0]
+                if ai not in ctx.has_solid_bond
+                else 0.0
+            )
+        ) * scale
+        # Phase 1 — bond outlines behind atom disc (when disc covers bond width; skeletal stays single-pass).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            if fill_phase == "fill" and battrs.outline_color and battrs.outline_width > 0:
+            split_outline = fill_phase == "fill" or (
+                ctx.clip_tube_joints
+                and disc_r_px >= 0.5 * battrs.width * scale_ratio
+                and not battrs.config.skeletal_style
+            )
+            if split_outline and battrs.outline_color and battrs.outline_width > 0:
                 _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
 
         _paint_atom(ctx, svg, ai, atom_polys, deferred_atom_layers)
 
-        # Phase 2 — bond fills on top of atom disc.
+        # Phase 2 — bond fills on top of atom disc (plus clipped outlines for tube joints).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=fill_phase)
+            p2 = (
+                "fill"
+                if (
+                    fill_phase == "both"
+                    and ctx.clip_tube_joints
+                    and disc_r_px >= 0.5 * battrs.width * scale_ratio
+                    and not battrs.config.skeletal_style
+                    and battrs.outline_color
+                    and battrs.outline_width > 0
+                )
+                else fill_phase
+            )
+            _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=p2)
 
     if ctx.bond_outline_layer:
         svg[molecule_insert_idx:molecule_insert_idx] = ctx.bond_outline_layer

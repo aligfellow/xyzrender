@@ -32,6 +32,7 @@ echo "=== Style regions ==="
 xyzrender "$DIR/caffeine.xyz" --region "1-3,5,10,11" tube -o "$IMG/caffeine_region.svg"
 xyzrender "$DIR/caffeine.xyz" --region "1-3,5,10,11" tube --region "6,7,13,14" bubble -o "$IMG/caffeine_two_region.svg"
 xyzrender "$DIR/bimp.v000.xyz" --no-orient --region "84-165" tube --nci --hl "84-165" --vdw "84-165" -o "$IMG/bimp_regions.svg"
+xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --region "139-149" paton --unbond Pd -o "$IMG/pd_cage_mtube.svg"
 
 echo "=== Display options ==="
 xyzrender "$DIR/ethanol.xyz" --hy -o "$IMG/ethanol_all_h.svg"           # all H

@@ -1,71 +1,78 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 730" width="800" height="730">
   <rect width="100%" height="100%" fill="#ffffff"/>
   <defs>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg0" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#629fec"/><stop offset="40%" stop-color="#3958f8"/><stop offset="100%" stop-color="#1025a2"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg1" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#5e9dec"/><stop offset="40%" stop-color="#3554f8"/><stop offset="100%" stop-color="#0a1fa0"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg2" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6c5056"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg3" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6c5056"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg4" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6c5056"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg5" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#ef5240"/><stop offset="40%" stop-color="#ff0e0e"/><stop offset="100%" stop-color="#93011d"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg6" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6b4f55"/></radialGradient>
-    <radialGradient id="x52f3667741d6450ca5d18dba9666515dg7" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#ef5240"/><stop offset="40%" stop-color="#ff0d0d"/><stop offset="100%" stop-color="#93001d"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g0" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#629fec"/><stop offset="40%" stop-color="#3958f8"/><stop offset="100%" stop-color="#1025a2"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g1" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#5e9dec"/><stop offset="40%" stop-color="#3554f8"/><stop offset="100%" stop-color="#0a1fa0"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g2" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6c5056"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g3" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6c5056"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g4" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6c5056"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g5" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#ef5240"/><stop offset="40%" stop-color="#ff0e0e"/><stop offset="100%" stop-color="#93011d"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g6" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#b6b6b6"/><stop offset="40%" stop-color="#aaaaaa"/><stop offset="100%" stop-color="#6b4f55"/></radialGradient>
+    <radialGradient id="x045c08e5d6a6478f896522066366c1d6g7" cx=".5" cy=".5" fx=".33" fy=".33" r=".66"><stop offset="0%" stop-color="#ef5240"/><stop offset="40%" stop-color="#ff0d0d"/><stop offset="100%" stop-color="#93001d"/></radialGradient>
   </defs>
-  <line x1="429.3" y1="463.1" x2="338.8" y2="554.9" stroke="#050505" stroke-width="41.0" stroke-linecap="round"/>
-  <line x1="429.3" y1="463.1" x2="372.8" y2="346.3" stroke="url(#x52f3667741d6450ca5d18dba9666515dbo2)" stroke-width="41.0" stroke-linecap="round"/>
-  <line x1="338.8" y1="554.9" x2="226.9" y2="497.4" stroke="url(#x52f3667741d6450ca5d18dba9666515dbo4)" stroke-width="41.0" stroke-linecap="round"/>
-  <line x1="372.8" y1="346.3" x2="244.3" y2="370.0" stroke="url(#x52f3667741d6450ca5d18dba9666515dbo7)" stroke-width="41.0" stroke-linecap="round"/>
-  <line x1="226.9" y1="497.4" x2="244.3" y2="370.0" stroke="url(#x52f3667741d6450ca5d18dba9666515dbo10)" stroke-width="41.0" stroke-linecap="round"/>
-  <line x1="244.3" y1="370.0" x2="146.1" y2="276.9" stroke="url(#x52f3667741d6450ca5d18dba9666515dbo13)" stroke-width="41.0" stroke-linecap="round"/>
-  <circle cx="558.9" cy="478.2" r="31.2" fill="url(#x52f3667741d6450ca5d18dba9666515dg0)" stroke="#0c0c0c" stroke-width="5.9"/>
+  <circle cx="558.9" cy="478.2" r="31.2" fill="url(#x045c08e5d6a6478f896522066366c1d6g0)" stroke="#0c0c0c" stroke-width="5.9"/>
   <line x1="531.1" y1="475.0" x2="429.3" y2="463.1" stroke="#080808" stroke-width="14.6" stroke-linecap="round"/>
   <line x1="574.2" y1="455.0" x2="615.4" y2="392.4" stroke="#070707" stroke-width="14.6" stroke-linecap="round"/>
   <line x1="570.4" y1="503.4" x2="602.5" y2="573.8" stroke="#060606" stroke-width="14.6" stroke-linecap="round"/>
-  <circle cx="574.4" cy="247.1" r="31.2" fill="url(#x52f3667741d6450ca5d18dba9666515dg1)" stroke="#060606" stroke-width="5.9"/>
+  <circle cx="574.4" cy="247.1" r="31.2" fill="url(#x045c08e5d6a6478f896522066366c1d6g1)" stroke="#060606" stroke-width="5.9"/>
   <line x1="546.5" y1="243.7" x2="471.6" y2="234.5" stroke="#040404" stroke-width="14.6" stroke-linecap="round"/>
   <line x1="586.4" y1="272.4" x2="618.8" y2="340.9" stroke="#040404" stroke-width="14.6" stroke-linecap="round"/>
   <line x1="591.1" y1="224.5" x2="638.2" y2="160.9" stroke="#030303" stroke-width="14.6" stroke-linecap="round"/>
   <circle cx="429.3" cy="463.1" r="0.0" fill="#ababab" stroke="#050505" stroke-width="0.0"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs0" x1="419.0" y1="499.5" x2="392.9" y2="473.9" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a3a1a1"/><stop offset="50%" stop-color="#acacac"/><stop offset="100%" stop-color="#a3a1a1"/></linearGradient></defs>
-  <line x1="429.3" y1="463.1" x2="382.7" y2="510.3" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs0)" stroke-width="36.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs1" x1="373.7" y1="545.4" x2="347.7" y2="519.8" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2646f7"/><stop offset="50%" stop-color="#385bf7"/><stop offset="100%" stop-color="#2646f7"/></linearGradient></defs>
-  <line x1="382.7" y1="510.3" x2="338.8" y2="554.9" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs1)" stroke-width="36.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbo2" x1="429.3" y1="463.1" x2="372.8" y2="346.3" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#050505"/><stop offset="100%" stop-color="#030303"/></linearGradient></defs>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs3" x1="384.6" y1="412.7" x2="417.5" y2="396.7" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a3a1a1"/><stop offset="50%" stop-color="#acacac"/><stop offset="100%" stop-color="#a3a1a1"/></linearGradient></defs>
-  <line x1="429.3" y1="463.1" x2="372.8" y2="346.3" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs3)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc0"><path d="M -107.2,-107.2 H 907.2 V 837.2 H -107.2 Z M 531.93,467.86 L 430.11,455.94 A 7.17,7.17 0 0,0 428.44,470.17 L 530.27,482.10 A 7.17,7.17 0 0,0 531.93,467.86 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc0)"><line x1="429.3" y1="463.1" x2="338.8" y2="554.9" stroke="#050505" stroke-width="41.0" stroke-linecap="round"/></g>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs1" x1="419.0" y1="499.5" x2="392.9" y2="473.9" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a3a1a1"/><stop offset="50%" stop-color="#acacac"/><stop offset="100%" stop-color="#a3a1a1"/></linearGradient></defs>
+  <line x1="429.3" y1="463.1" x2="382.7" y2="510.3" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs1)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs2" x1="373.7" y1="545.4" x2="347.7" y2="519.8" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2646f7"/><stop offset="50%" stop-color="#385bf7"/><stop offset="100%" stop-color="#2646f7"/></linearGradient></defs>
+  <line x1="382.7" y1="510.3" x2="338.8" y2="554.9" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs2)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bo3" x1="429.3" y1="463.1" x2="372.8" y2="346.3" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#050505"/><stop offset="100%" stop-color="#030303"/></linearGradient></defs>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc4"><path d="M -118.1,-118.1 H 918.1 V 848.1 H -118.1 Z M 416.36,450.32 L 325.85,542.13 A 18.14,18.14 0 0,0 351.68,567.60 L 442.19,475.79 A 18.14,18.14 0 0,0 416.36,450.32 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc4)"><g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc0)"><line x1="429.3" y1="463.1" x2="372.8" y2="346.3" stroke="url(#x045c08e5d6a6478f896522066366c1d6bo3)" stroke-width="41.0" stroke-linecap="round"/></g></g>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs5" x1="384.6" y1="412.7" x2="417.5" y2="396.7" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a3a1a1"/><stop offset="50%" stop-color="#acacac"/><stop offset="100%" stop-color="#a3a1a1"/></linearGradient></defs>
+  <line x1="429.3" y1="463.1" x2="372.8" y2="346.3" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs5)" stroke-width="36.6" stroke-linecap="round"/>
   <circle cx="338.8" cy="554.9" r="0.0" fill="#3453f8" stroke="#050505" stroke-width="0.0"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbo4" x1="338.8" y1="554.9" x2="226.9" y2="497.4" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#050505"/><stop offset="100%" stop-color="#020202"/></linearGradient></defs>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs5" x1="303.3" y1="557.2" x2="320.0" y2="524.7" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2545f7"/><stop offset="50%" stop-color="#375af7"/><stop offset="100%" stop-color="#2545f7"/></linearGradient></defs>
-  <line x1="338.8" y1="554.9" x2="284.5" y2="527.0" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs5)" stroke-width="36.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs6" x1="247.3" y1="528.5" x2="264.0" y2="495.9" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a3a1a1"/><stop offset="50%" stop-color="#acacac"/><stop offset="100%" stop-color="#a3a1a1"/></linearGradient></defs>
-  <line x1="284.5" y1="527.0" x2="226.9" y2="497.4" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs6)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bo6" x1="338.8" y1="554.9" x2="226.9" y2="497.4" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#050505"/><stop offset="100%" stop-color="#020202"/></linearGradient></defs>
+  <g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc4)"><line x1="338.8" y1="554.9" x2="226.9" y2="497.4" stroke="url(#x045c08e5d6a6478f896522066366c1d6bo6)" stroke-width="41.0" stroke-linecap="round"/></g>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs7" x1="303.3" y1="557.2" x2="320.0" y2="524.7" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2545f7"/><stop offset="50%" stop-color="#375af7"/><stop offset="100%" stop-color="#2545f7"/></linearGradient></defs>
+  <line x1="338.8" y1="554.9" x2="284.5" y2="527.0" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs7)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs8" x1="247.3" y1="528.5" x2="264.0" y2="495.9" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a3a1a1"/><stop offset="50%" stop-color="#acacac"/><stop offset="100%" stop-color="#a3a1a1"/></linearGradient></defs>
+  <line x1="284.5" y1="527.0" x2="226.9" y2="497.4" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs8)" stroke-width="36.6" stroke-linecap="round"/>
   <circle cx="372.8" cy="346.3" r="0.0" fill="#ababab" stroke="#030303" stroke-width="0.0"/>
   <line x1="372.8" y1="346.3" x2="426.7" y2="256.5" stroke="#020202" stroke-width="14.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbo7" x1="372.8" y1="346.3" x2="244.3" y2="370.0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#030303"/><stop offset="100%" stop-color="#010101"/></linearGradient></defs>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs8" x1="343.0" y1="370.4" x2="336.4" y2="334.4" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a2a0a0"/><stop offset="50%" stop-color="#ababab"/><stop offset="100%" stop-color="#a2a0a0"/></linearGradient></defs>
-  <line x1="372.8" y1="346.3" x2="306.6" y2="358.5" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs8)" stroke-width="36.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs9" x1="278.7" y1="382.2" x2="272.1" y2="346.2" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2444f7"/><stop offset="50%" stop-color="#3659f7"/><stop offset="100%" stop-color="#2444f7"/></linearGradient></defs>
-  <line x1="306.6" y1="358.5" x2="244.3" y2="370.0" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs9)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bo9" x1="372.8" y1="346.3" x2="244.3" y2="370.0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#030303"/><stop offset="100%" stop-color="#010101"/></linearGradient></defs>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc10"><path d="M -118.1,-118.1 H 918.1 V 848.1 H -118.1 Z M 445.61,455.16 L 389.17,338.45 A 18.14,18.14 0 0,0 356.52,354.24 L 412.95,470.95 A 18.14,18.14 0 0,0 445.61,455.16 Z" clip-rule="evenodd"/></clipPath></defs>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc11"><path d="M -107.2,-107.2 H 907.2 V 837.2 H -107.2 Z M 378.99,350.03 L 432.81,260.16 A 7.17,7.17 0 0,0 420.51,252.80 L 366.70,342.66 A 7.17,7.17 0 0,0 378.99,350.03 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc11)"><g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc10)"><line x1="372.8" y1="346.3" x2="244.3" y2="370.0" stroke="url(#x045c08e5d6a6478f896522066366c1d6bo9)" stroke-width="41.0" stroke-linecap="round"/></g></g>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs12" x1="343.0" y1="370.4" x2="336.4" y2="334.4" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a2a0a0"/><stop offset="50%" stop-color="#ababab"/><stop offset="100%" stop-color="#a2a0a0"/></linearGradient></defs>
+  <line x1="372.8" y1="346.3" x2="306.6" y2="358.5" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs12)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs13" x1="278.7" y1="382.2" x2="272.1" y2="346.2" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2444f7"/><stop offset="50%" stop-color="#3659f7"/><stop offset="100%" stop-color="#2444f7"/></linearGradient></defs>
+  <line x1="306.6" y1="358.5" x2="244.3" y2="370.0" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs13)" stroke-width="36.6" stroke-linecap="round"/>
   <circle cx="226.9" cy="497.4" r="0.0" fill="#aaaaaa" stroke="#020202" stroke-width="0.0"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbo10" x1="226.9" y1="497.4" x2="244.3" y2="370.0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#020202"/><stop offset="100%" stop-color="#010101"/></linearGradient></defs>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs11" x1="213.2" y1="462.1" x2="249.5" y2="467.0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a2a0a0"/><stop offset="50%" stop-color="#ababab"/><stop offset="100%" stop-color="#a2a0a0"/></linearGradient></defs>
-  <line x1="226.9" y1="497.4" x2="235.8" y2="431.7" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs11)" stroke-width="36.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs12" x1="221.9" y1="398.4" x2="258.2" y2="403.3" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2344f7"/><stop offset="50%" stop-color="#3559f7"/><stop offset="100%" stop-color="#2344f7"/></linearGradient></defs>
-  <line x1="235.8" y1="431.7" x2="244.3" y2="370.0" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs12)" stroke-width="36.6" stroke-linecap="round"/>
-  <circle cx="442.0" cy="230.9" r="33.2" fill="url(#x52f3667741d6450ca5d18dba9666515dg2)" stroke="#020202" stroke-width="5.9"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bo14" x1="226.9" y1="497.4" x2="244.3" y2="370.0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#020202"/><stop offset="100%" stop-color="#010101"/></linearGradient></defs>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc15"><path d="M -118.1,-118.1 H 918.1 V 848.1 H -118.1 Z M 347.05,538.73 L 235.16,481.25 A 18.14,18.14 0 0,0 218.58,513.52 L 330.48,571.00 A 18.14,18.14 0 0,0 347.05,538.73 Z" clip-rule="evenodd"/></clipPath></defs>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc16"><path d="M -118.1,-118.1 H 918.1 V 848.1 H -118.1 Z M 369.57,328.51 L 240.98,352.12 A 18.14,18.14 0 0,0 247.53,387.80 L 376.12,364.19 A 18.14,18.14 0 0,0 369.57,328.51 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc16)"><g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc15)"><line x1="226.9" y1="497.4" x2="244.3" y2="370.0" stroke="url(#x045c08e5d6a6478f896522066366c1d6bo14)" stroke-width="41.0" stroke-linecap="round"/></g></g>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs17" x1="213.2" y1="462.1" x2="249.5" y2="467.0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a2a0a0"/><stop offset="50%" stop-color="#ababab"/><stop offset="100%" stop-color="#a2a0a0"/></linearGradient></defs>
+  <line x1="226.9" y1="497.4" x2="235.8" y2="431.7" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs17)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs18" x1="221.9" y1="398.4" x2="258.2" y2="403.3" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2344f7"/><stop offset="50%" stop-color="#3559f7"/><stop offset="100%" stop-color="#2344f7"/></linearGradient></defs>
+  <line x1="235.8" y1="431.7" x2="244.3" y2="370.0" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs18)" stroke-width="36.6" stroke-linecap="round"/>
+  <circle cx="442.0" cy="230.9" r="33.2" fill="url(#x045c08e5d6a6478f896522066366c1d6g2)" stroke="#020202" stroke-width="5.9"/>
   <line x1="422.3" y1="206.8" x2="400.3" y2="154.7" stroke="#010101" stroke-width="10.2" stroke-linecap="round"/>
   <line x1="438.5" y1="200.0" x2="416.5" y2="147.9" stroke="#010101" stroke-width="10.2" stroke-linecap="round"/>
   <circle cx="244.3" cy="370.0" r="0.0" fill="#3151f8" stroke="#010101" stroke-width="0.0"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbo13" x1="244.3" y1="370.0" x2="146.1" y2="276.9" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#010101"/><stop offset="100%" stop-color="#000000"/></linearGradient></defs>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs14" x1="207.9" y1="360.7" x2="233.0" y2="334.1" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2243f7"/><stop offset="50%" stop-color="#3459f7"/><stop offset="100%" stop-color="#2243f7"/></linearGradient></defs>
-  <line x1="244.3" y1="370.0" x2="196.7" y2="324.8" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs14)" stroke-width="36.6" stroke-linecap="round"/>
-  <defs><linearGradient id="x52f3667741d6450ca5d18dba9666515dbs15" x1="158.8" y1="314.1" x2="184.0" y2="287.6" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a2a0a0"/><stop offset="50%" stop-color="#ababab"/><stop offset="100%" stop-color="#a2a0a0"/></linearGradient></defs>
-  <line x1="196.7" y1="324.8" x2="146.1" y2="276.9" stroke="url(#x52f3667741d6450ca5d18dba9666515dbs15)" stroke-width="36.6" stroke-linecap="round"/>
-  <circle cx="631.6" cy="367.8" r="33.2" fill="url(#x52f3667741d6450ca5d18dba9666515dg3)" stroke="#010101" stroke-width="5.9"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bo19" x1="244.3" y1="370.0" x2="146.1" y2="276.9" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#010101"/><stop offset="100%" stop-color="#000000"/></linearGradient></defs>
+  <defs><clipPath id="x045c08e5d6a6478f896522066366c1d6jc20"><path d="M -118.1,-118.1 H 918.1 V 848.1 H -118.1 Z M 244.84,499.83 L 262.23,372.41 A 18.14,18.14 0 0,0 226.28,367.51 L 208.90,494.93 A 18.14,18.14 0 0,0 244.84,499.83 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc20)"><g clip-path="url(#x045c08e5d6a6478f896522066366c1d6jc16)"><line x1="244.3" y1="370.0" x2="146.1" y2="276.9" stroke="url(#x045c08e5d6a6478f896522066366c1d6bo19)" stroke-width="41.0" stroke-linecap="round"/></g></g>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs21" x1="207.9" y1="360.7" x2="233.0" y2="334.1" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#2243f7"/><stop offset="50%" stop-color="#3459f7"/><stop offset="100%" stop-color="#2243f7"/></linearGradient></defs>
+  <line x1="244.3" y1="370.0" x2="196.7" y2="324.8" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs21)" stroke-width="36.6" stroke-linecap="round"/>
+  <defs><linearGradient id="x045c08e5d6a6478f896522066366c1d6bs22" x1="158.8" y1="314.1" x2="184.0" y2="287.6" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a2a0a0"/><stop offset="50%" stop-color="#ababab"/><stop offset="100%" stop-color="#a2a0a0"/></linearGradient></defs>
+  <line x1="196.7" y1="324.8" x2="146.1" y2="276.9" stroke="url(#x045c08e5d6a6478f896522066366c1d6bs22)" stroke-width="36.6" stroke-linecap="round"/>
+  <circle cx="631.6" cy="367.8" r="33.2" fill="url(#x045c08e5d6a6478f896522066366c1d6g3)" stroke="#010101" stroke-width="5.9"/>
   <line x1="661.7" y1="361.3" x2="717.5" y2="365.6" stroke="#000000" stroke-width="10.2" stroke-linecap="round"/>
   <line x1="660.3" y1="378.8" x2="716.2" y2="383.1" stroke="#000000" stroke-width="10.2" stroke-linecap="round"/>
-  <circle cx="655.9" cy="137.0" r="33.2" fill="url(#x52f3667741d6450ca5d18dba9666515dg4)" stroke="#010101" stroke-width="5.9"/>
-  <circle cx="398.0" cy="126.6" r="29.8" fill="url(#x52f3667741d6450ca5d18dba9666515dg5)" stroke="#010101" stroke-width="5.9"/>
-  <circle cx="614.7" cy="600.5" r="33.2" fill="url(#x52f3667741d6450ca5d18dba9666515dg6)" stroke="#000000" stroke-width="5.9"/>
+  <circle cx="655.9" cy="137.0" r="33.2" fill="url(#x045c08e5d6a6478f896522066366c1d6g4)" stroke="#010101" stroke-width="5.9"/>
+  <circle cx="398.0" cy="126.6" r="29.8" fill="url(#x045c08e5d6a6478f896522066366c1d6g5)" stroke="#010101" stroke-width="5.9"/>
+  <circle cx="614.7" cy="600.5" r="33.2" fill="url(#x045c08e5d6a6478f896522066366c1d6g6)" stroke="#000000" stroke-width="5.9"/>
   <circle cx="146.1" cy="276.9" r="0.0" fill="#aaaaaa" stroke="#000000" stroke-width="0.0"/>
-  <circle cx="743.3" cy="376.4" r="29.8" fill="url(#x52f3667741d6450ca5d18dba9666515dg7)" stroke="#000000" stroke-width="5.9"/>
+  <circle cx="743.3" cy="376.4" r="29.8" fill="url(#x045c08e5d6a6478f896522066366c1d6g7)" stroke="#000000" stroke-width="5.9"/>
 </svg>
