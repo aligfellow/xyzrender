@@ -473,6 +473,26 @@ class TestStyleRegions:
             assert m is not None
             assert "Z" not in m.group(1)
 
+        # Tilted tetrahedral 4-way joint (opposing bonds tilted ±z): shared vertex stays clean (no stab).
+        g_tet = nx.Graph()
+        g_tet.add_node(0, symbol="P", position=[0.0, 0.0, 0.0])
+        g_tet.add_node(1, symbol="C", position=[1.2, -1.0, 2.0])
+        g_tet.add_node(2, symbol="C", position=[-1.2, 1.0, -2.0])
+        g_tet.add_node(3, symbol="C", position=[-1.0, -1.2, -1.0])
+        g_tet.add_node(4, symbol="C", position=[1.0, 1.2, -1.2])
+        for nbr in (1, 2, 3, 4):
+            g_tet.add_edge(0, nbr, bond_order=1.0)
+        svg_tet = render_svg(g_tet, cfg, _unique_ids=False)
+        tet_paths = [line for line in svg_tet.split("\n") if "<path" in line and 'stroke="#000000"' in line]
+        assert len(tet_paths) == 4
+        # Every bond's outline stops outside the shared vertex (center of canvas = 400, 400).
+        for path in tet_paths:
+            m = re.search(r'd="([^"]+)"', path)
+            assert m is not None
+            assert "Z" not in m.group(1)
+            for x_s, y_s in re.findall(r"([0-9.]+),([0-9.]+)", m.group(1)):
+                assert (float(x_s) - 400.0) ** 2 + (float(y_s) - 400.0) ** 2 > 15.0**2
+
     def test_tube_foreshortened_adjacent_bond_keeps_foreground_outline(self):
         """A deeper receding adjacent bond must not erase a foreground bond's silhouette outline."""
         import networkx as nx

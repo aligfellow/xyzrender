@@ -468,7 +468,7 @@ class _BondCapsule:
     op_attr: str
     opaque: bool
     needs_outline: bool
-    slot: int
+    band: int
 
 
 @dataclass
@@ -508,6 +508,7 @@ class _PaintContext:
     bond_outline_layer: list[str]
     bond_capsules: list[_BondCapsule]
     collect_capsules: bool
+    capsule_band: int
     bs_counter: itertools.count
     shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
 
@@ -964,7 +965,7 @@ def _emit_bond_line(
                 op_attr=op_attr,
                 opaque=not op_attr,
                 needs_outline=use_capsule_outline,
-                slot=len(svg),
+                band=ctx.capsule_band,
             )
         )
 
@@ -1509,8 +1510,9 @@ def _render_tube_visibility_outlines(
     ctx: _PaintContext,
     svg: list[str],
     hidden: set[int],
+    band_slots: list[int],
 ) -> None:
-    """Compute analytical 2D visible outlines for tube bonds and splice them at painter depth slots."""
+    """Compute analytical 2D visible outlines for tube bonds and splice them per depth band."""
     capsules = ctx.bond_capsules
     out_idx = np.array([i for i, cap in enumerate(capsules) if cap.needs_outline], dtype=int)
     if len(out_idx) == 0:
@@ -1605,16 +1607,24 @@ def _render_tube_visibility_outlines(
     ]
 
     if len(pi) > 0:
-        is_adj = (
-            (ai_arr[pk] == ai_arr[pi])
-            | (aj_arr[pk] == ai_arr[pi])
-            | (ai_arr[pk] == aj_arr[pi])
-            | (aj_arr[pk] == aj_arr[pi])
-        )
+        same_a = ai_arr[pk] == ai_arr[pi]
+        same_b = aj_arr[pk] == aj_arr[pi]
+        cross_ab = (ai_arr[pk] == aj_arr[pi]) | (aj_arr[pk] == ai_arr[pi])
+        is_adj = same_a | same_b | cross_ab
         keep = is_adj | opaque_arr[pk]
+        # Cosine of the 2D angle between outgoing directions at the shared vertex (>0.7 = acutely folded <45°).
+        dot_uk = np.sum(unit[pi] * unit[pk], axis=-1)
+        adj_dot = np.where(same_a | same_b, dot_uk, -dot_uk)
+        folded_adj = is_adj & (adj_dot > 0.7)
+        # Normal bonded joints (>45° in 2D) merge seamlessly regardless of tilt; acutely folded rims
+        # keep the foreground bond's outer silhouette once it clears the receding bond's depth.
         z_max_k = np.maximum(z_a[pk], z_b[pk])
         z_min_i = np.minimum(z_a[pi], z_b[pi])
-        z_th_all = np.where(is_adj, -1.5 * r_fill[pk] * inv_scale, np.where(pk > pi, -0.02, 0.02))
+        z_th_all = np.where(
+            is_adj,
+            np.where(folded_adj, -1.5 * r_fill[pk] * inv_scale, -1e9),
+            np.where(pk > pi, -0.02, 0.02),
+        )
         keep &= (z_max_k - z_min_i) >= z_th_all
         pi, pk, is_adj, z_th = pi[keep], pk[keep], is_adj[keep], z_th_all[keep]
 
@@ -1752,7 +1762,7 @@ def _render_tube_visibility_outlines(
         if not d_str:
             continue
 
-        bucket = insertions.setdefault(cap.slot, [])
+        bucket = insertions.setdefault(band_slots[cap.band], [])
         stroke = _bond_outline_stroke(ctx, bucket, cap.x1, cap.y1, cap.x2, cap.y2, cap.stroke_i, cap.stroke_j)
         bucket.append(
             f'  <path d="{d_str}" fill="none" stroke="{stroke}" '
@@ -2140,6 +2150,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         bond_outline_layer=[],
         bond_capsules=[],
         collect_capsules=False,
+        capsule_band=0,
         bs_counter=itertools.count(),
         shade_color_cache={},
     )
@@ -2214,6 +2225,16 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         if geom is not None
     )
     molecule_insert_idx = len(svg)
+    band_slots: list[int] = []
+    band_cap_start = 0
+
+    def _close_capsule_band() -> None:
+        nonlocal band_cap_start
+        if ctx.collect_capsules and len(ctx.bond_capsules) > band_cap_start:
+            band_slots.append(len(svg))
+            ctx.capsule_band += 1
+            band_cap_start = len(ctx.bond_capsules)
+
     deferred_atom_layers: list[str] = []
     atom_polys: list[np.ndarray | None] | None = None
     if cfg.atom_interlocking and n > 0:
@@ -2230,6 +2251,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             pv_pos += 1
             if va.draw_on_top:
                 continue
+            _close_capsule_band()
             fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
             lw = (va.width * scale_ratio) if va.width is not None else vec_lw
             _draw_arrow_svg(
@@ -2252,6 +2274,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             continue
 
         while overlay_idx < len(overlays) and overlays[overlay_idx][0] < float(pos[ai][2]):
+            _close_capsule_band()
             svg.extend(overlays[overlay_idx][1])
             overlay_idx += 1
 
@@ -2265,10 +2288,13 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
 
         # Phase 2 — bond fills on top of atom disc.
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
+            if battrs.style != BondStyle.SOLID:
+                _close_capsule_band()
             _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=fill_phase)
 
     if ctx.collect_capsules:
-        _render_tube_visibility_outlines(ctx, svg, hidden)
+        band_slots.append(len(svg))
+        _render_tube_visibility_outlines(ctx, svg, hidden, band_slots)
     if ctx.bond_outline_layer:
         svg[molecule_insert_idx:molecule_insert_idx] = ctx.bond_outline_layer
     while overlay_idx < len(overlays):
