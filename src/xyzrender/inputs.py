@@ -45,14 +45,19 @@ def _is_element(token: str) -> str | None:
     return None
 
 
-def _try_parse_coord_line(line: str) -> tuple[str, tuple[float, float, float]] | None:
-    """Try to parse a single coordinate line in various formats.
+def _try_parse_coord_line(
+    line: str,
+    *,
+    fmt: str | None = None,
+) -> tuple[str, tuple[float, float, float]] | None:
+    """Try to parse a single coordinate line.
 
-    Supported patterns (tried in order):
-      SYMBOL  X  Y  Z          (standard - Gaussian, ORCA, NWChem, …)
-      Z       X  Y  Z          (atomic number)
-      SYMBOL  ZNUC  X  Y  Z    (GAMESS $DATA - 5+ fields)
-      X  Y  Z  SYMBOL          (Turbomole - caller handles unit conversion)
+    Format-aware parsing avoids silently shifting standard 5+ column lines
+    (such as partial charges or constraint flags):
+
+    - ``fmt="gamess"``: ``SYMBOL ZNUC X Y Z`` (requiring ``ZNUC`` to match atomic number)
+    - ``fmt="mopac"``: ``SYMBOL X opt_x Y opt_y Z opt_z`` (Cartesian with 0/1/-1 flags)
+    - default: ``SYMBOL/Z X Y Z [trailing...]`` or Turbomole ``X Y Z SYMBOL``
     """
     parts = line.split()
     if len(parts) < 4:
@@ -61,16 +66,28 @@ def _try_parse_coord_line(line: str) -> tuple[str, tuple[float, float, float]] |
     sym = _is_element(parts[0])
 
     if sym is not None:
-        # GAMESS: SYMBOL ZNUC X Y Z (try 5-field first to avoid wrong coords)
-        if len(parts) >= 5:
+        if fmt == "gamess" and len(parts) >= 5:
             try:
-                float(parts[1])  # Znuc
-                x, y, z = float(parts[2]), float(parts[3]), float(parts[4])
-                return sym, (x, y, z)
+                znuc = float(parts[1])
+                expected_z = DATA.s2n.get(sym)
+                if expected_z is not None and abs(znuc - expected_z) < 1e-3:
+                    x, y, z = float(parts[2]), float(parts[3]), float(parts[4])
+                    return sym, (x, y, z)
             except (ValueError, IndexError):
                 pass
+            return None
 
-        # Standard: SYMBOL/Z X Y Z
+        if fmt == "mopac" and len(parts) >= 7:
+            flags = (parts[2], parts[4], parts[6])
+            if len(parts) == 7 and all(flag in ("0", "1", "-1") for flag in flags):
+                try:
+                    x, y, z = float(parts[1]), float(parts[3]), float(parts[5])
+                    return sym, (x, y, z)
+                except (ValueError, IndexError):
+                    pass
+            return None
+
+        # Standard: SYMBOL/Z X Y Z [optional trailing columns ignored]
         try:
             x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
             return sym, (x, y, z)
@@ -107,7 +124,53 @@ def _detect_bohr(lines: list[str]) -> bool:
     return False
 
 
-def _get_coords(lines: list[str]) -> tuple[_Atoms, int, bool]:
+def _detect_coord_format(lines: list[str], path: str | None = None) -> str | None:
+    """Detect format-specific coordinate layout (GAMESS ``$DATA`` or MOPAC ``.mop``)."""
+    if any(ln.strip().lower().startswith("$data") for ln in lines):
+        return "gamess"
+    if path is not None and path.lower().endswith(".mop"):
+        return "mopac"
+    return None
+
+
+def _is_mopac_zmatrix(lines: list[str]) -> bool:
+    """Detect MOPAC internal (Z-matrix) coordinate files so they are rejected cleanly."""
+    if lines:
+        kw_tokens = {tok.upper() for tok in lines[0].split()}
+        if "INT" in kw_tokens:
+            return True
+    # Inspect the geometry section (after the 3-line MOPAC header: keywords, title, comment).
+    geom_lines = [ln.strip() for ln in lines[3:] if ln.strip()]
+    if not geom_lines:
+        return False
+    first_parts = geom_lines[0].split()
+    # Classic Z-matrix begins with a 1-token bare atom line followed by internal-coord rows.
+    if len(first_parts) == 1 and _is_element(first_parts[0]) is not None:
+        return True
+    saw_flagged_7 = False
+    for ln in geom_lines:
+        parts = ln.split()
+        if not parts or _is_element(parts[0]) is None:
+            break
+        # 10-column Z-matrix: SYMBOL r opt a opt d opt na nb nc
+        if len(parts) >= 10 and all(p.isdigit() for p in parts[7:10]):
+            return True
+        # 3- or 5-column Z-matrix start rows: SYMBOL r opt [a opt]
+        if len(parts) in (3, 5) and parts[2] in ("0", "1", "-1"):
+            return True
+        # 7-column Z-matrix row 3: SYMBOL r opt a opt na nb (parts[6] is atom index > 1)
+        if len(parts) == 7 and parts[2] in ("0", "1", "-1") and parts[4] in ("0", "1", "-1"):
+            if parts[6] in ("0", "1", "-1"):
+                saw_flagged_7 = True
+            elif parts[6].isdigit() and int(parts[6]) > 1:
+                return True
+        # Mixed 7-column origin row followed by 4-column Z-matrix row (SYMBOL r opt na)
+        if saw_flagged_7 and len(parts) == 4 and parts[2] in ("0", "1", "-1") and parts[3].isdigit():
+            return True
+    return False
+
+
+def _get_coords(lines: list[str], *, fmt: str | None = None) -> tuple[_Atoms, int, bool]:
     """Find the longest contiguous block of coordinate lines.
 
     Returns ``(atoms, start_index, is_bohr)`` where *start_index* is the
@@ -116,6 +179,9 @@ def _get_coords(lines: list[str]) -> tuple[_Atoms, int, bool]:
 
     Raises :class:`ValueError` if no coordinates are found.
     """
+    coord_fmt = fmt if fmt is not None else _detect_coord_format(lines)
+    if coord_fmt == "mopac" and _is_mopac_zmatrix(lines):
+        raise ValueError("MOPAC Z-matrix internal coordinates are not supported")
     best_atoms: _Atoms = []
     best_start = 0
     current_atoms: _Atoms = []
@@ -130,7 +196,7 @@ def _get_coords(lines: list[str]) -> tuple[_Atoms, int, bool]:
             current_atoms = []
             continue
 
-        result = _try_parse_coord_line(stripped)
+        result = _try_parse_coord_line(stripped, fmt=coord_fmt)
         if result is not None:
             if not current_atoms:
                 current_start = i
@@ -173,17 +239,17 @@ def _get_charge_mult(lines: list[str], coord_start: int) -> tuple[int, int | Non
     """Extract charge and multiplicity from input file lines.
 
     Tries format-specific patterns in order, returns first match.
-    Falls back to ``(0, 1)`` if nothing is found.
+    Falls back to ``(0, None)`` if nothing is found.
     """
     text_lower = [line.strip().lower() for line in lines]
 
-    # 1. ORCA:  * xyz CHARGE MULT  or  * xyzfile CHARGE MULT
+    # 1. ORCA:  * xyz CHARGE MULT, *xyz CHARGE MULT, or * xyzfile CHARGE MULT
     for line in text_lower:
         if line.startswith("*") and ("xyz" in line):
-            parts = line.split()
-            if len(parts) >= 4 and parts[1] in ("xyz", "xyzfile"):
+            parts = line[1:].strip().split()
+            if len(parts) >= 3 and parts[0] in ("xyz", "xyzfile"):
                 try:
-                    return int(parts[2]), int(parts[3])
+                    return int(parts[1]), int(parts[2])
                 except (ValueError, IndexError):
                     pass
 
@@ -200,7 +266,38 @@ def _get_charge_mult(lines: list[str], coord_start: int) -> tuple[int, int | Non
                             pass
                     break
 
-    # 3. NWChem:  charge INT  and optionally  mult INT / scf; singlet; end
+    # 3. Psi4:  molecule {  → next non-blank line is CHARGE MULT
+    for i, line in enumerate(text_lower):
+        if "molecule" in line and "{" in line:
+            for j in range(i + 1, len(text_lower)):
+                stripped = text_lower[j]
+                if stripped and stripped != "}":
+                    parts = stripped.split()
+                    if len(parts) == 2:
+                        try:
+                            return int(parts[0]), int(parts[1])
+                        except ValueError:
+                            pass
+                    break
+
+    # 4. General / Gaussian:  line with exactly two integers just before coord block
+    #    Checked before NWChem keyword scanning so Gaussian title lines containing
+    #    words like "DFT triplet" or "mult 3" do not override explicit "CHARGE MULT".
+    for i in range(coord_start - 1, max(coord_start - 5, -1), -1):
+        if i < 0:
+            break
+        stripped = lines[i].strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) == 2:
+            try:
+                return int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+        break  # Only check the first non-blank line before coords
+
+    # 5. NWChem:  charge INT  and optionally  mult INT / scf; singlet; end
     nw_charge: int | None = None
     nw_mult: int | None = None
     for line in text_lower:
@@ -221,40 +318,10 @@ def _get_charge_mult(lines: list[str], coord_start: int) -> tuple[int, int | Non
         for word, m in _MULT_WORDS.items():
             if word in line and ("scf" in line or "dft" in line):
                 nw_mult = m
-    if nw_charge is not None:
-        return nw_charge, nw_mult if nw_mult is not None else 1
+    if nw_charge is not None or nw_mult is not None:
+        return nw_charge if nw_charge is not None else 0, nw_mult if nw_mult is not None else 1
 
-    # 4. Psi4:  molecule {  → next non-blank line is CHARGE MULT
-    for i, line in enumerate(text_lower):
-        if "molecule" in line and "{" in line:
-            for j in range(i + 1, len(text_lower)):
-                stripped = text_lower[j]
-                if stripped and stripped != "}":
-                    parts = stripped.split()
-                    if len(parts) == 2:
-                        try:
-                            return int(parts[0]), int(parts[1])
-                        except ValueError:
-                            pass
-                    break
-
-    # 5. General / Gaussian:  line with exactly two integers just before coord block
-    #    Walk backwards from coord_start to find it
-    for i in range(coord_start - 1, max(coord_start - 5, -1), -1):
-        if i < 0:
-            break
-        stripped = lines[i].strip()
-        if not stripped:
-            continue
-        parts = stripped.split()
-        if len(parts) == 2:
-            try:
-                return int(parts[0]), int(parts[1])
-            except ValueError:
-                pass
-        break  # Only check the first non-blank line before coords
-
-    return 0, 1
+    return 0, None
 
 
 # ---------------------------------------------------------------------------
@@ -276,11 +343,14 @@ def _find_external_xyz(lines: list[str], base_dir: str) -> str | None:
 
     for line in lines:
         parts = line.split()
-        # ORCA: * xyzfile charge mult filename.xyz
-        if len(parts) >= 5 and parts[0] == "*" and parts[1].lower() == "xyzfile":
-            hit = _resolve(parts[4])
-            if hit:
-                return hit
+        # ORCA: * xyzfile charge mult filename.xyz  (or *xyzfile ...)
+        stripped = line.strip()
+        if stripped.startswith("*"):
+            orca_parts = stripped[1:].strip().split()
+            if len(orca_parts) >= 4 and orca_parts[0].lower() == "xyzfile":
+                hit = _resolve(orca_parts[3])
+                if hit:
+                    return hit
         # CP2K: COORD_FILE_NAME filename.xyz
         if len(parts) >= 2 and parts[0].upper() == "COORD_FILE_NAME":
             hit = _resolve(parts[1])
@@ -314,12 +384,13 @@ def parse_qm_input(path: str, *, bohr: bool | None = None) -> tuple[_Atoms, int,
     with open(path) as f:
         lines = f.readlines()
 
-    charge, mult = 0, 1
+    charge, mult = 0, None
     is_bohr = False
+    coord_fmt = _detect_coord_format(lines, path)
     try:
-        atoms, coord_start, is_bohr = _get_coords(lines)
+        atoms, coord_start, is_bohr = _get_coords(lines, fmt=coord_fmt)
         charge, mult = _get_charge_mult(lines, coord_start)
-    except ValueError:
+    except ValueError as exc:
         base_dir = os.path.dirname(os.path.abspath(path))
         ext_path = _find_external_xyz(lines, base_dir)
         if ext_path is not None:
@@ -328,6 +399,8 @@ def parse_qm_input(path: str, *, bohr: bool | None = None) -> tuple[_Atoms, int,
                 ext_lines = f.readlines()
             atoms, coord_start, is_bohr = _get_coords(ext_lines)
             charge, mult = _get_charge_mult(lines, 0)
+        elif "not supported" in str(exc):
+            raise
         else:
             raise ValueError(f"No coordinate block found in {path}") from None
 
@@ -438,12 +511,25 @@ def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
     with open(path) as f:
         raw_lines = f.readlines()
 
+    if len(raw_lines) < 8:
+        raise ValueError(f"Truncated POSCAR file: {path}")
+
     # Line 0: comment
-    # Line 1: scale factor
+    # Line 1: scale factor (negative = target cell volume in Å³)
     scale = float(raw_lines[1].strip())
+    if scale == 0.0:
+        raise ValueError(f"POSCAR scale factor cannot be zero in {path}")
 
     # Lines 2-4: lattice vectors
-    lattice = np.array([[float(x) for x in raw_lines[i].split()] for i in range(2, 5)]) * scale
+    raw_lattice = np.array([[float(x) for x in raw_lines[i].split()[:3]] for i in range(2, 5)], dtype=float)
+    if scale < 0.0:
+        vol = abs(float(np.linalg.det(raw_lattice)))
+        if vol < 1e-12:
+            raise ValueError(f"Degenerate POSCAR lattice with negative volume scale in {path}")
+        linear_scale = (abs(scale) / vol) ** (1.0 / 3.0)
+    else:
+        linear_scale = scale
+    lattice = raw_lattice * linear_scale
 
     # Line 5: element symbols
     symbols_line = raw_lines[5].split()
@@ -455,6 +541,8 @@ def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
 
     # Line 6: atom counts
     counts = [int(x) for x in raw_lines[6].split()]
+    if len(symbols_line) != len(counts):
+        raise ValueError(f"POSCAR symbol/count length mismatch in {path}")
 
     # Expand symbols: ["N", "C"] + [1, 62] → ["N", "C", "C", ...]
     all_symbols: list[str] = []
@@ -463,19 +551,23 @@ def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
 
     # Line 7+: optional "Selective dynamics", then "Direct" or "Cartesian"
     idx = 7
-    if raw_lines[idx].strip().lower().startswith("s"):  # Selective dynamics
+    if idx < len(raw_lines) and raw_lines[idx].strip().lower().startswith("s"):  # Selective dynamics
         idx += 1
+    if idx >= len(raw_lines):
+        raise ValueError(f"Missing coordinate-mode line in POSCAR: {path}")
     coord_type = raw_lines[idx].strip().lower()
     idx += 1
 
     # Read coordinates
     n_atoms = sum(counts)
-    positions = np.array([[float(x) for x in raw_lines[idx + i].split()[:3]] for i in range(n_atoms)])
+    if idx + n_atoms > len(raw_lines):
+        raise ValueError(f"POSCAR declares {n_atoms} atoms but only {len(raw_lines) - idx} lines remain in {path}")
+    positions = np.array([[float(x) for x in raw_lines[idx + i].split()[:3]] for i in range(n_atoms)], dtype=float)
 
     if coord_type.startswith("d"):  # Direct = fractional
         positions = positions @ lattice
     else:  # Cartesian
-        positions *= scale
+        positions *= linear_scale
 
     atoms: _Atoms = [
         (sym, (float(pos[0]), float(pos[1]), float(pos[2]))) for sym, pos in zip(all_symbols, positions, strict=True)
@@ -518,15 +610,24 @@ def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray, int]:
 
     # --- Parse CELL_PARAMETERS ---
     lattice = np.zeros((3, 3))
+    has_cell = False
     cell_unit = "bohr"  # default
     for i, line in enumerate(lines):
         if line.strip().lower().startswith("cell_parameters"):
             # Extract unit keyword
-            m = re.search(r"\{?\s*(bohr|angstrom)\s*\}?", line, re.IGNORECASE)
+            m = re.search(r"\{?\s*(bohr|angstrom|alat)\s*\}?", line, re.IGNORECASE)
             if m:
                 cell_unit = m.group(1).lower()
+            if cell_unit == "alat":
+                raise ValueError(f"Unsupported QE CELL_PARAMETERS unit 'alat' in {path}")
+            if i + 3 >= len(lines):
+                raise ValueError(f"Truncated CELL_PARAMETERS block in {path}")
             for j in range(3):
-                lattice[j] = [float(x) for x in lines[i + 1 + j].split()[:3]]
+                row_parts = lines[i + 1 + j].split()
+                if len(row_parts) < 3:
+                    raise ValueError(f"Truncated CELL_PARAMETERS row in {path}")
+                lattice[j] = [float(x) for x in row_parts[:3]]
+            has_cell = True
             break
 
     if cell_unit == "bohr":
@@ -570,9 +671,13 @@ def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray, int]:
     pos_unit = "crystal"  # default
     for i, line in enumerate(lines):
         if line.strip().lower().startswith("atomic_positions"):
-            m = re.search(r"\{?\s*(crystal|angstrom|bohr|crystal_sg|alat)\s*\}?", line, re.IGNORECASE)
+            m = re.search(r"\{?\s*(crystal_sg|crystal|angstrom|bohr|alat)\s*\}?", line, re.IGNORECASE)
             if m:
                 pos_unit = m.group(1).lower()
+            if pos_unit in ("alat", "crystal_sg"):
+                raise ValueError(f"Unsupported QE ATOMIC_POSITIONS unit {pos_unit!r} in {path}")
+            if pos_unit == "crystal" and not has_cell:
+                raise ValueError(f"QE crystal ATOMIC_POSITIONS require CELL_PARAMETERS in {path}")
             for j in range(i + 1, len(lines)):
                 parts = lines[j].split()
                 if (
@@ -697,8 +802,10 @@ def parse_siesta_fdf(path: str) -> tuple[_Atoms, np.ndarray]:
             sp_idx = int(row[3])
             sym = species_map.get(sp_idx, f"X{sp_idx}")
 
-            if "frac" in coord_fmt or "scaled" in coord_fmt:
+            if "frac" in coord_fmt or "scaledby" in coord_fmt:
                 pos = pos @ lattice
+            elif "scaledcartesian" in coord_fmt and "notscaled" not in coord_fmt:
+                pos *= lat_const
             elif "bohr" in coord_fmt:
                 pos *= BOHR_TO_ANG
             # "ang" or "notscaledcartesianang" → already Angstrom
@@ -740,12 +847,15 @@ def _abinit_read_values(lines: list[str], key: str, count: int) -> list[float]:
         for tok in tokens:
             if "*" in tok:
                 n_str, v_str = tok.split("*", 1)
-                vals.extend([float(v_str)] * int(n_str))
+                try:
+                    vals.extend([float(v_str)] * int(n_str))
+                except ValueError:
+                    return vals[:count]
             else:
                 try:
                     vals.append(float(tok))
                 except ValueError:
-                    break
+                    return vals[:count]
             if len(vals) >= count:
                 return vals[:count]
     return vals[:count]
@@ -785,7 +895,11 @@ def parse_abinit_input(path: str) -> tuple[_Atoms, np.ndarray]:
         raise ValueError(msg)
 
     # Map each atom to an element symbol
-    symbols = [DATA.n2s[int(znucl[t - 1])] for t in typat]
+    symbols = []
+    for t in typat:
+        if not (1 <= t <= len(znucl)):
+            raise ValueError(f"ABINIT typat index {t} out of range 1..{len(znucl)} in {path}")
+        symbols.append(DATA.n2s[int(znucl[t - 1])])
 
     # Unit cell: acell (default 1 1 1 Bohr) * rprim (default identity)
     acell = _abinit_read_values(lines, "acell", 3) or [1.0, 1.0, 1.0]
