@@ -69,7 +69,7 @@ The built-in `mtube` preset uses this — metals are auto-highlighted via `"regi
 
 ```bash
 xyzrender mnh.xyz --config mtube --unbond pi --hy
-xyzrender pd_cage.xyz --config mtube --region "139-149" paton --unbond Pd
+xyzrender pd_cage.xyz --no-orient --config mtube --region "139-149" paton --unbond Pd
 ```
 
 ## Combining with other overlays
