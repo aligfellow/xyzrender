@@ -1,40 +1,65 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 727" width="800" height="727">
   <rect width="100%" height="100%" fill="#ffffff"/>
   <circle cx="565.1" cy="481.1" r="0.0" fill="#3050f8" stroke="black" stroke-width="0.0"/>
+  <line x1="565.1" y1="481.1" x2="430.4" y2="465.3" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/>
   <line x1="565.1" y1="481.1" x2="499.8" y2="473.5" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="499.8" y1="473.5" x2="430.4" y2="465.3" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc0"><path d="M -100,-100 H 900 V 827 H -100 Z M 567.28,462.41 L 432.60,446.63 A 18.85,18.85 0 0,0 428.22,484.07 L 562.89,499.84 A 18.85,18.85 0 0,0 567.28,462.41 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc0)"><line x1="565.1" y1="481.1" x2="640.6" y2="366.4" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g>
   <line x1="565.1" y1="481.1" x2="601.7" y2="425.5" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="601.7" y1="425.5" x2="640.6" y2="366.4" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc1"><path d="M -100,-100 H 900 V 827 H -100 Z M 580.83,491.48 L 656.30,376.73 A 18.85,18.85 0 0,0 624.81,356.02 L 549.34,470.77 A 18.85,18.85 0 0,0 580.83,491.48 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc1)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc0)"><line x1="565.1" y1="481.1" x2="623.0" y2="608.2" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="565.1" y1="481.1" x2="593.2" y2="542.7" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="593.2" y1="542.7" x2="623.0" y2="608.2" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="581.1" cy="241.0" r="0.0" fill="#3050f8" stroke="black" stroke-width="0.0"/>
+  <line x1="581.1" y1="241.0" x2="443.6" y2="224.2" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/>
   <line x1="581.1" y1="241.0" x2="514.5" y2="232.8" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="514.5" y1="232.8" x2="443.6" y2="224.2" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc2"><path d="M -100,-100 H 900 V 827 H -100 Z M 583.43,222.29 L 445.92,205.46 A 18.85,18.85 0 0,0 441.34,242.87 L 578.85,259.70 A 18.85,18.85 0 0,0 583.43,222.29 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc1)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc2)"><line x1="581.1" y1="241.0" x2="640.6" y2="366.4" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="581.1" y1="241.0" x2="610.0" y2="301.8" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="610.0" y1="301.8" x2="640.6" y2="366.4" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc3"><path d="M -100,-100 H 900 V 827 H -100 Z M 564.11,249.07 L 623.52,374.44 A 18.85,18.85 0 0,0 657.59,358.30 L 598.17,232.93 A 18.85,18.85 0 0,0 564.11,249.07 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc3)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc2)"><line x1="581.1" y1="241.0" x2="665.8" y2="126.7" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="581.1" y1="241.0" x2="622.2" y2="185.6" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="622.2" y1="185.6" x2="665.8" y2="126.7" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="430.4" cy="465.3" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc0)"><line x1="430.4" y1="465.3" x2="336.4" y2="560.7" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g>
   <line x1="430.4" y1="465.3" x2="382.0" y2="514.5" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="382.0" y1="514.5" x2="336.4" y2="560.7" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc4"><path d="M -100,-100 H 900 V 827 H -100 Z M 416.99,452.12 L 322.97,547.48 A 18.85,18.85 0 0,0 349.82,573.95 L 443.83,478.58 A 18.85,18.85 0 0,0 416.99,452.12 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc4)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc0)"><line x1="430.4" y1="465.3" x2="371.8" y2="344.1" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="430.4" y1="465.3" x2="371.8" y2="344.1" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="336.4" cy="560.7" r="0.0" fill="#3050f8" stroke="black" stroke-width="0.0"/>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc4)"><line x1="336.4" y1="560.7" x2="220.2" y2="501.0" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g>
   <line x1="336.4" y1="560.7" x2="280.0" y2="531.8" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="280.0" y1="531.8" x2="220.2" y2="501.0" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="371.8" cy="344.1" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc5"><path d="M -100,-100 H 900 V 827 H -100 Z M 447.38,457.14 L 388.76,335.92 A 18.85,18.85 0 0,0 354.83,352.33 L 413.44,473.55 A 18.85,18.85 0 0,0 447.38,457.14 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc2)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc5)"><line x1="371.8" y1="344.1" x2="443.6" y2="224.2" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="371.8" y1="344.1" x2="443.6" y2="224.2" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc6"><path d="M -100,-100 H 900 V 827 H -100 Z M 387.96,353.81 L 459.80,233.85 A 18.85,18.85 0 0,0 427.46,214.48 L 355.62,334.44 A 18.85,18.85 0 0,0 387.96,353.81 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc6)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc5)"><line x1="371.8" y1="344.1" x2="238.2" y2="368.7" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="371.8" y1="344.1" x2="303.0" y2="356.8" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="303.0" y1="356.8" x2="238.2" y2="368.7" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="220.2" cy="501.0" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc7"><path d="M -100,-100 H 900 V 827 H -100 Z M 345.01,543.95 L 228.78,484.25 A 18.85,18.85 0 0,0 211.56,517.77 L 327.78,577.48 A 18.85,18.85 0 0,0 345.01,543.95 Z" clip-rule="evenodd"/></clipPath></defs>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc8"><path d="M -100,-100 H 900 V 827 H -100 Z M 368.39,325.59 L 234.82,350.12 A 18.85,18.85 0 0,0 241.63,387.19 L 375.20,362.66 A 18.85,18.85 0 0,0 368.39,325.59 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc8)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc7)"><line x1="220.2" y1="501.0" x2="238.2" y2="368.7" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="220.2" y1="501.0" x2="229.5" y2="432.8" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="229.5" y1="432.8" x2="238.2" y2="368.7" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="443.6" cy="224.2" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc6)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc2)"><line x1="443.6" y1="224.2" x2="397.9" y2="115.9" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="443.6" y1="224.2" x2="419.5" y2="167.1" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="419.5" y1="167.1" x2="397.9" y2="115.9" stroke="#ff0d0d" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="238.2" cy="368.7" r="0.0" fill="#3050f8" stroke="black" stroke-width="0.0"/>
+  <defs><clipPath id="xf014297a9f6a4c58a59a912486bc8358jc9"><path d="M -100,-100 H 900 V 827 H -100 Z M 238.84,503.56 L 256.90,371.20 A 18.85,18.85 0 0,0 219.55,366.10 L 201.49,498.46 A 18.85,18.85 0 0,0 238.84,503.56 Z" clip-rule="evenodd"/></clipPath></defs>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc9)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc8)"><line x1="238.2" y1="368.7" x2="136.3" y2="272.0" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="238.2" y1="368.7" x2="188.8" y2="321.8" stroke="#3050f8" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="188.8" y1="321.8" x2="136.3" y2="272.0" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="640.6" cy="366.4" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
+  <g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc3)"><g clip-path="url(#xf014297a9f6a4c58a59a912486bc8358jc1)"><line x1="640.6" y1="366.4" x2="756.6" y2="375.3" stroke="#000000" stroke-width="45.6" stroke-linecap="round"/></g></g>
   <line x1="640.6" y1="366.4" x2="701.7" y2="371.1" stroke="#aaaaaa" stroke-width="38.0" stroke-linecap="round"/>
   <line x1="701.7" y1="371.1" x2="756.6" y2="375.3" stroke="#ff0d0d" stroke-width="38.0" stroke-linecap="round"/>
   <circle cx="665.8" cy="126.7" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
@@ -42,19 +67,4 @@
   <circle cx="623.0" cy="608.2" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
   <circle cx="136.3" cy="272.0" r="0.0" fill="#aaaaaa" stroke="black" stroke-width="0.0"/>
   <circle cx="756.6" cy="375.3" r="0.0" fill="#ff0d0d" stroke="black" stroke-width="0.0"/>
-  <path d="M 554.8,458.9 L 444.2,445.9 M 438.1,487.3 L 551.0,500.5" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 588.9,483.0 L 651.3,388.1 M 616.7,364.7 L 554.7,458.9" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 550.9,500.5 L 604.0,616.8 A 20.90,20.90 0 0,0 642.1,599.5 L 588.9,482.9" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 571.7,218.8 L 458.1,204.9 M 454.5,246.5 L 567.2,260.3" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 567.2,260.3 L 616.7,364.8 M 654.3,346.5 L 605.4,243.3" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 605.4,243.4 L 682.6,139.1 A 20.90,20.90 0 0,0 649.0,114.2 L 571.6,218.8" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 405.2,461.1 L 332.3,535.2 M 325.6,578.6 A 20.90,20.90 0 0,0 351.3,575.4 L 438.2,487.2" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 444.3,446.0 L 395.5,345.1 M 359.9,367.5 L 405.2,461.2" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 332.3,535.1 L 242.8,489.2 M 199.7,496.8 A 20.90,20.90 0 0,0 210.6,519.6 L 326.8,579.3 A 20.90,20.90 0 0,0 352.3,574.3" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 395.5,345.2 L 454.6,246.5 M 420.3,222.5 L 358.7,325.3" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 358.8,325.3 L 244.8,346.2 M 256.8,386.5 L 360.0,367.5" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 242.9,489.2 L 256.9,386.4 M 216.1,376.4 L 199.5,498.2 A 20.90,20.90 0 0,0 211.9,520.2" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 458.2,204.9 L 417.2,107.8 A 20.90,20.90 0 0,0 378.7,124.0 L 420.3,222.6" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 244.9,346.2 L 150.7,256.8 A 20.90,20.90 0 0,0 121.9,287.2 L 216.1,376.5" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 651.2,388.2 L 755.0,396.2 A 20.90,20.90 0 0,0 758.2,354.5 L 654.2,346.5" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

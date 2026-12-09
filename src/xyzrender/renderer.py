@@ -449,26 +449,18 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     return _paint_svg(drawing_scene(model.graph, owned, legend), _log=_log, _unique_ids=_unique_ids)
 
 
-@dataclass(frozen=True)
-class _BondCapsule:
-    """Projected 2D solid bond capsule used for analytical tube-outline visibility clipping."""
+@dataclass
+class _PaintedBond:
+    """Already-painted solid bond geometry stored per endpoint for adjacent-joint outline clipping."""
 
-    ai: int
-    aj: int
     x1: float
     y1: float
     x2: float
     y2: float
-    z1: float
-    z2: float
-    r_fill: float
-    stroke_w: float
-    stroke_i: str
-    stroke_j: str
-    op_attr: str
-    opaque: bool
-    needs_outline: bool
-    band: int
+    r_cut: float
+    ux: float
+    uy: float
+    clip_id: str = ""
 
 
 @dataclass
@@ -495,6 +487,7 @@ class _PaintContext:
     cy: float
     canvas_w: int
     canvas_h: int
+    cb_svg_w: int
     ref_scale: float
     scale_ratio: float
     bw: float
@@ -506,9 +499,9 @@ class _PaintContext:
     atom_material_ids: dict[tuple, str]
     atom_material_defs: list[str]
     bond_outline_layer: list[str]
-    bond_capsules: list[_BondCapsule]
-    collect_capsules: bool
-    capsule_band: int
+    painted_bonds: dict[int, list[tuple[_PaintedBond, bool]]]
+    vertex_clip_ids: dict[tuple[int, int, int, int], str]
+    clip_tube_joints: bool
     bs_counter: itertools.count
     shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
 
@@ -850,6 +843,72 @@ def _bond_outline_stroke(
     return f"url(#{sid})"
 
 
+def _stadium_cutout_d(x1: float, y1: float, x2: float, y2: float, r: float, w: int, h: int) -> str:
+    """Build an evenodd SVG cutout path: outer canvas rectangle minus a rounded stadium."""
+    outer = f"M -100,-100 H {w + 100} V {h + 100} H -100 Z"
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return (
+            f"{outer} M {x1 - r:.2f},{y1:.2f} "
+            f"A {r:.2f},{r:.2f} 0 1,0 {x1 + r:.2f},{y1:.2f} "
+            f"A {r:.2f},{r:.2f} 0 1,0 {x1 - r:.2f},{y1:.2f} Z"
+        )
+    nx, ny = -dy / length * r, dx / length * r
+    return (
+        f"{outer} M {x1 + nx:.2f},{y1 + ny:.2f} L {x2 + nx:.2f},{y2 + ny:.2f} "
+        f"A {r:.2f},{r:.2f} 0 0,0 {x2 - nx:.2f},{y2 - ny:.2f} "
+        f"L {x1 - nx:.2f},{y1 - ny:.2f} "
+        f"A {r:.2f},{r:.2f} 0 0,0 {x1 + nx:.2f},{y1 + ny:.2f} Z"
+    )
+
+
+def _joint_clip_ids(
+    ctx: _PaintContext,
+    svg: list[str],
+    ai: int,
+    aj: int,
+    lx1: float,
+    ly1: float,
+    lx2: float,
+    ly2: float,
+) -> list[str]:
+    """Return lazily emitted ``<clipPath>`` IDs for already-painted adjacent solid bonds."""
+    dx, dy = lx2 - lx1, ly2 - ly1
+    length = math.hypot(dx, dy)
+    ux, uy = (dx / length, dy / length) if length > 1e-6 else (0.0, 0.0)
+    clip_ids: list[str] = []
+    seen: set[int] = set()
+    for atom, out_x, out_y in ((ai, ux, uy), (aj, -ux, -uy)):
+        for pb, at_start in ctx.painted_bonds.get(atom, ()):
+            pid = id(pb)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            pb_x, pb_y = (pb.ux, pb.uy) if at_start else (-pb.ux, -pb.uy)
+            # Acutely folded adjacent bonds (<45° in 2D) only mask the shared vertex disc so the
+            # foreground rim bond retains a crisp border over the receding bond behind it.
+            if out_x * pb_x + out_y * pb_y > 0.7:
+                vx, vy = (pb.x1, pb.y1) if at_start else (pb.x2, pb.y2)
+                vkey = (atom, round(vx * 10), round(vy * 10), round(pb.r_cut * 10))
+                cid = ctx.vertex_clip_ids.get(vkey)
+                if cid is None:
+                    cid = f"jv{next(ctx.bs_counter)}"
+                    ctx.vertex_clip_ids[vkey] = cid
+                    d = _stadium_cutout_d(vx, vy, vx, vy, pb.r_cut, ctx.cb_svg_w, ctx.canvas_h)
+                    svg.append(f'  <defs><clipPath id="{cid}"><path d="{d}" clip-rule="evenodd"/></clipPath></defs>')
+                clip_ids.append(cid)
+            else:
+                if not pb.clip_id:
+                    pb.clip_id = f"jc{next(ctx.bs_counter)}"
+                    d = _stadium_cutout_d(pb.x1, pb.y1, pb.x2, pb.y2, pb.r_cut, ctx.cb_svg_w, ctx.canvas_h)
+                    svg.append(
+                        f'  <defs><clipPath id="{pb.clip_id}"><path d="{d}" clip-rule="evenodd"/></clipPath></defs>'
+                    )
+                clip_ids.append(pb.clip_id)
+    return clip_ids
+
+
 def _emit_bond_line(
     ctx: _PaintContext,
     svg: list[str],
@@ -864,8 +923,6 @@ def _emit_bond_line(
     *,
     ai: int,
     aj: int,
-    z1: float,
-    z2: float,
     shade: RenderConfig | None,
     op_attr: str,
     dash: str,
@@ -883,15 +940,25 @@ def _emit_bond_line(
 ) -> None:
     """Emit outline and/or fill for a single bond segment (uniform or half-bond element-colored)."""
     has_outline = bool(stroke_i) and stroke_w > 0
-    use_capsule_outline = ctx.collect_capsules and phase == "both" and not dash and has_outline and w > 0
-    if phase != "fill" and has_outline and not use_capsule_outline:
+    clip_tube = ctx.clip_tube_joints and not dash and w > 0 and has_outline
+    group_translucent = clip_tube and phase == "both" and bool(op_attr)
+    inner_op = "" if group_translucent else op_attr
+    if group_translucent:
+        svg.append(f"  <g{op_attr}>")
+
+    if phase != "fill" and has_outline:
         stroke = _bond_outline_stroke(ctx, svg, lx1, ly1, lx2, ly2, stroke_i, stroke_j)
         ow = w + 2 * stroke_w
         line = (
             f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+            f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
         )
-        if phase == "both":
+        if clip_tube:
+            cids = _joint_clip_ids(ctx, svg, ai, aj, lx1, ly1, lx2, ly2)
+            for cid in cids:
+                line = f'<g clip-path="url(#{cid})">{line.strip()}</g>'
+            svg.append(f"  {line.strip()}")
+        elif phase == "both":
             ctx.bond_outline_layer.append(line)
         else:
             svg.append(line)
@@ -902,7 +969,7 @@ def _emit_bond_line(
         stroke = _shaded_stroke(ctx, svg, color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
         svg.append(
             f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
         )
     else:
         avg_fog = (fi + fj) / 2
@@ -912,7 +979,7 @@ def _emit_bond_line(
             stroke = _shaded_stroke(ctx, svg, c1, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
             svg.append(
                 f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+                f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
             )
         else:
             t = ri_vdw / (ri_vdw + rj_vdw) if (ri_vdw + rj_vdw) > 0 else 0.5
@@ -931,7 +998,7 @@ def _emit_bond_line(
                 )
                 svg.append(
                     f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                    f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+                    f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
                 )
             else:
                 xm = lx1 + (lx2 - lx1) * t
@@ -939,35 +1006,24 @@ def _emit_bond_line(
                 s1 = _shaded_stroke(ctx, svg, c1, lx1, ly1, xm, ym, w, lpx, lpy, shade)
                 svg.append(
                     f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{xm:.1f}" y2="{ym:.1f}" '
-                    f'stroke="{s1}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+                    f'stroke="{s1}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
                 )
                 s2 = _shaded_stroke(ctx, svg, c2, xm, ym, lx2, ly2, w, lpx, lpy, shade)
                 svg.append(
                     f'  <line x1="{xm:.1f}" y1="{ym:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                    f'stroke="{s2}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{op_attr}/>'
+                    f'stroke="{s2}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
                 )
 
-    if ctx.collect_capsules and not dash and w > 0:
-        ctx.bond_capsules.append(
-            _BondCapsule(
-                ai=ai,
-                aj=aj,
-                x1=lx1,
-                y1=ly1,
-                x2=lx2,
-                y2=ly2,
-                z1=z1,
-                z2=z2,
-                r_fill=0.5 * w,
-                stroke_w=stroke_w if has_outline else 0.0,
-                stroke_i=stroke_i if use_capsule_outline else "",
-                stroke_j=stroke_j if use_capsule_outline else "",
-                op_attr=op_attr,
-                opaque=not op_attr,
-                needs_outline=use_capsule_outline,
-                band=ctx.capsule_band,
-            )
-        )
+    if group_translucent:
+        svg.append("  </g>")
+
+    if ctx.clip_tube_joints and not dash and w > 0 and not op_attr:
+        dx, dy = lx2 - lx1, ly2 - ly1
+        length = math.hypot(dx, dy)
+        ux, uy = (dx / length, dy / length) if length > 1e-6 else (0.0, 0.0)
+        pb = _PaintedBond(lx1, ly1, lx2, ly2, max(0.25, 0.5 * w - 0.15), ux, uy)
+        ctx.painted_bonds.setdefault(ai, []).append((pb, True))
+        ctx.painted_bonds.setdefault(aj, []).append((pb, False))
 
 
 def _paint_bond(
@@ -1076,16 +1132,6 @@ def _paint_bond(
             ox, oy = px * ib * gap, py * ib * gap
             segments.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy, w, scfg, ""))
 
-    z1 = z2 = 0.0
-    if ctx.collect_capsules and phase != "outline":
-        dx = float(ctx.pos[aj, 0] - ctx.pos[ai, 0])
-        dy = float(ctx.pos[aj, 1] - ctx.pos[ai, 1])
-        dz = float(ctx.pos[aj, 2] - ctx.pos[ai, 2])
-        rlen = math.sqrt(dx * dx + dy * dy + dz * dz)
-        uz = dz / rlen if rlen > 1e-6 else 0.0
-        z1 = float(ctx.pos[ai, 2]) + uz * float(ctx.radii[ai]) * 0.9
-        z2 = float(ctx.pos[aj, 2]) - uz * float(ctx.radii[aj]) * 0.9
-
     for lx1, ly1, lx2, ly2, w, shade, dash in segments:
         _emit_bond_line(
             ctx,
@@ -1100,8 +1146,6 @@ def _paint_bond(
             py,
             ai=ai,
             aj=aj,
-            z1=z1,
-            z2=z2,
             shade=shade,
             op_attr=op_attr,
             dash=dash,
@@ -1117,668 +1161,6 @@ def _paint_bond(
             stroke_w=stroke_width,
             phase=phase,
         )
-
-
-def _bbox_overlap_pairs(
-    ax0: np.ndarray,
-    ax1: np.ndarray,
-    ay0: np.ndarray,
-    ay1: np.ndarray,
-    bx0: np.ndarray,
-    bx1: np.ndarray,
-    by0: np.ndarray,
-    by1: np.ndarray,
-    *,
-    a_indices: np.ndarray | None = None,
-    exclude_self: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return overlapping 2D bounding-box index pairs ``(ia, ib)`` via sweep-and-prune."""
-    if len(ax0) == 0 or len(bx0) == 0:
-        return np.empty(0, dtype=int), np.empty(0, dtype=int)
-    order = np.argsort(bx0)
-    sx0, sx1, sy0, sy1 = bx0[order], bx1[order], by0[order], by1[order]
-    max_bw = float(np.max(sx1 - sx0))
-    lo_idx = np.searchsorted(sx0, ax0 - max_bw, side="left")
-    hi_idx = np.searchsorted(sx0, ax1, side="right")
-    ias: list[np.ndarray] = []
-    ibs: list[np.ndarray] = []
-    for pos_i in range(len(ax0)):
-        lo, hi = int(lo_idx[pos_i]), int(hi_idx[pos_i])
-        if hi <= lo:
-            continue
-        hits = np.flatnonzero((sx1[lo:hi] >= ax0[pos_i]) & (sy1[lo:hi] >= ay0[pos_i]) & (sy0[lo:hi] <= ay1[pos_i]))
-        if len(hits) == 0:
-            continue
-        ia_val = int(a_indices[pos_i]) if a_indices is not None else pos_i
-        jb = order[lo + hits]
-        if exclude_self:
-            jb = jb[jb != ia_val]
-            if len(jb) == 0:
-                continue
-        ias.append(np.full(len(jb), ia_val, dtype=int))
-        ibs.append(jb)
-    if not ias:
-        return np.empty(0, dtype=int), np.empty(0, dtype=int)
-    return np.concatenate(ias), np.concatenate(ibs)
-
-
-def _clip_linear_range(
-    lo: np.ndarray,
-    hi: np.ndarray,
-    a: np.ndarray,
-    b: np.ndarray,
-    low: np.ndarray | float,
-    high: np.ndarray | float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Intersect ``[lo, hi]`` with ``{s : low <= a + b * s <= high}``."""
-    eps = 1e-12
-    pos = b > eps
-    zero = np.abs(b) <= eps
-    safe_b = np.where(zero, 1.0, b)
-    s_low = (low - a) / safe_b
-    s_high = (high - a) / safe_b
-    s1 = np.where(pos, s_low, s_high)
-    s2 = np.where(pos, s_high, s_low)
-    ok_zero = (a >= low) & (a <= high)
-    return (
-        np.where(zero, np.where(ok_zero, lo, 1.0), np.maximum(lo, s1)),
-        np.where(zero, np.where(ok_zero, hi, 0.0), np.minimum(hi, s2)),
-    )
-
-
-def _clip_lower_bound(
-    lo: np.ndarray,
-    hi: np.ndarray,
-    a: np.ndarray,
-    b: np.ndarray,
-    low: np.ndarray | float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Intersect ``[lo, hi]`` with ``{s : a + b * s >= low}``."""
-    eps = 1e-12
-    pos = b > eps
-    neg = b < -eps
-    zero = ~(pos | neg)
-    s0 = (low - a) / np.where(zero, 1.0, b)
-    return (
-        np.where(pos, np.maximum(lo, s0), np.where(zero & (a < low), 1.0, lo)),
-        np.where(neg, np.minimum(hi, s0), np.where(zero & (a < low), 0.0, hi)),
-    )
-
-
-def _subtract_intervals(
-    occluded: list[tuple[float, float]],
-    start: float,
-    end: float,
-    min_gap: float = 1e-6,
-) -> list[tuple[float, float]]:
-    """Return maximal sub-intervals of ``[start, end]`` not covered by ``occluded``."""
-    if not occluded:
-        return [(start, end)]
-    occluded.sort()
-    vis: list[tuple[float, float]] = []
-    cur = start
-    for a, b in occluded:
-        if a > cur + min_gap:
-            vis.append((cur, min(a, end)))
-        if b > cur:
-            cur = b
-            if cur >= end - min_gap:
-                break
-    if end > cur + min_gap:
-        vis.append((cur, end))
-    return vis
-
-
-def _cos_range_intervals(psi: float, a: float, b: float) -> list[tuple[float, float]]:
-    """Return exact intervals in ``[0, pi]`` satisfying ``a <= cos(theta - psi) <= b``."""
-    if a > 1.0 or b < -1.0 or a > b:
-        return []
-    if a <= -1.0 and b >= 1.0:
-        return [(0.0, math.pi)]
-    aa = math.acos(max(-1.0, min(1.0, a)))
-    ab = math.acos(max(-1.0, min(1.0, b)))
-    if ab >= aa:
-        return []
-    raw = [(-aa, aa)] if ab <= 1e-12 else [(-aa, -ab), (ab, aa)]
-    two_pi = 2.0 * math.pi
-    out: list[tuple[float, float]] = []
-    for u, v in raw:
-        lo_s, hi_s = u + psi, v + psi
-        for shift in (-two_pi, 0.0, two_pi):
-            x0 = max(0.0, lo_s + shift)
-            x1 = min(math.pi, hi_s + shift)
-            if x1 > x0 + 1e-12:
-                out.append((x0, x1))
-    return out
-
-
-def _append_valid_intervals(
-    target: list[list[tuple[float, float]]],
-    owners: np.ndarray,
-    lo: np.ndarray,
-    hi: np.ndarray,
-) -> None:
-    """Append all non-empty ``(lo, hi)`` intervals into per-owner bucket lists."""
-    valid = np.flatnonzero(hi > lo + 1e-7)
-    if len(valid) == 0:
-        return
-    for owner, a, b in zip(owners[valid].tolist(), lo[valid].tolist(), hi[valid].tolist(), strict=True):
-        target[owner].append((a, b))
-
-
-def _rail_capsule_occlusions(
-    target: list[list[tuple[float, float]]],
-    owners: np.ndarray,
-    p0: np.ndarray,
-    d: np.ndarray,
-    z0: np.ndarray,
-    dz: np.ndarray,
-    d2: np.ndarray,
-    c_a: np.ndarray,
-    c_b: np.ndarray,
-    c_u: np.ndarray,
-    c_n: np.ndarray,
-    c_len: np.ndarray,
-    c_r: np.ndarray,
-    c_za: np.ndarray,
-    c_dz: np.ndarray,
-    z_thresh: np.ndarray,
-) -> None:
-    """Record exact analytical occlusion intervals on straight rails against candidate capsules."""
-    n = len(owners)
-    q0 = p0 - c_a
-    w0 = np.sum(q0 * c_n, axis=-1)
-    w1 = np.sum(d * c_n, axis=-1)
-    inv_l = 1.0 / c_len
-    t0 = np.sum(q0 * c_u, axis=-1) * inv_l
-    t1 = np.sum(d * c_u, axis=-1) * inv_l
-
-    # Oriented slab: |w(s)| <= R, 0 <= t(s) <= 1, z_k(t(s)) - z_i(s) >= z_thresh.
-    lo_s, hi_s = _clip_linear_range(np.zeros(n), np.ones(n), w0, w1, -c_r, c_r)
-    lo_s, hi_s = _clip_linear_range(lo_s, hi_s, t0, t1, 0.0, 1.0)
-    lo_s, hi_s = _clip_lower_bound(lo_s, hi_s, c_za + t0 * c_dz - z0, t1 * c_dz - dz, z_thresh)
-    _append_valid_intervals(target, owners, lo_s, hi_s)
-
-    # End discs at A_k and B_k.
-    r2 = c_r * c_r
-    for q, z_end in ((q0, c_za), (p0 - c_b, c_za + c_dz)):
-        qd = np.sum(q * d, axis=-1)
-        disc = qd * qd - d2 * (np.sum(q * q, axis=-1) - r2)
-        sq = np.sqrt(np.maximum(0.0, disc))
-        lo_d = np.where(disc > 0.0, np.maximum(0.0, (-qd - sq) / d2), 1.0)
-        hi_d = np.where(disc > 0.0, np.minimum(1.0, (-qd + sq) / d2), 0.0)
-        lo_d, hi_d = _clip_lower_bound(lo_d, hi_d, z_end - z0, -dz, z_thresh)
-        _append_valid_intervals(target, owners, lo_d, hi_d)
-
-
-def _rail_sphere_occlusions(
-    target: list[list[tuple[float, float]]],
-    owners: np.ndarray,
-    p0: np.ndarray,
-    d: np.ndarray,
-    z0: np.ndarray,
-    dz: np.ndarray,
-    d2: np.ndarray,
-    s_xy: np.ndarray,
-    s_z: np.ndarray,
-    s_rpx: np.ndarray,
-    s_rang: np.ndarray,
-    s_end: np.ndarray,
-    inv_scale2: float,
-) -> None:
-    """Record exact analytical occlusion intervals on straight rails against candidate atom spheres."""
-    q = p0 - s_xy
-    qd = np.sum(q * d, axis=-1)
-    q2 = np.sum(q * q, axis=-1)
-    disc = qd * qd - d2 * (q2 - s_rpx * s_rpx)
-    sq = np.sqrt(np.maximum(0.0, disc))
-    lo = np.where(disc > 0.0, np.maximum(0.0, (-qd - sq) / d2), 1.0)
-    hi = np.where(disc > 0.0, np.minimum(1.0, (-qd + sq) / d2), 0.0)
-
-    # Endpoint spheres occlude the full 2D disc; non-endpoint spheres check the 3D front hemisphere.
-    _append_valid_intervals(target, owners, np.where(s_end, lo, 1.0), np.where(s_end, hi, 0.0))
-
-    cross = np.flatnonzero((~s_end) & (hi > lo + 1e-7))
-    if len(cross) == 0:
-        return
-    c_own = owners[cross]
-    c_lo, c_hi = lo[cross], hi[cross]
-    h0 = z0[cross] + 0.02 - s_z[cross]
-    h1 = dz[cross]
-    # Region 1: rail behind sphere center (h(s) <= 0).
-    lo_b, hi_b = _clip_lower_bound(c_lo, c_hi, -h0, -h1, 0.0)
-    _append_valid_intervals(target, c_own, lo_b, hi_b)
-    # Region 2: rail inside 3D front hemisphere (h(s)^2 + ||q + s*d||^2 / scale^2 <= r_ang^2).
-    qa = h1 * h1 + d2[cross] * inv_scale2
-    qb = h0 * h1 + qd[cross] * inv_scale2
-    qc = h0 * h0 + q2[cross] * inv_scale2 - s_rang[cross] ** 2
-    d3 = qb * qb - qa * qc
-    sq3 = np.sqrt(np.maximum(0.0, d3))
-    safe_qa = np.where(qa > 1e-12, qa, 1.0)
-    lo_3 = np.where(d3 > 0.0, np.maximum(c_lo, (-qb - sq3) / safe_qa), 1.0)
-    hi_3 = np.where(d3 > 0.0, np.minimum(c_hi, (-qb + sq3) / safe_qa), 0.0)
-    _append_valid_intervals(target, c_own, lo_3, hi_3)
-
-
-def _visible_arc_intervals(
-    cx: float,
-    cy: float,
-    zc: float,
-    rp: float,
-    ex_x: float,
-    ex_y: float,
-    ey_x: float,
-    ey_y: float,
-    cap_geom: list[tuple[float, float, float, float, float, float, float, float, float, float, float]],
-    cap_candidates: list[tuple[int, float, float]],
-    sph_candidates: list[tuple[float, float, float, float, float, bool]],
-    scale: float,
-) -> list[tuple[float, float]]:
-    """Compute exact visible angular sub-intervals in ``[0, pi]`` for one capsule endcap semicircle."""
-    occ: list[tuple[float, float]] = []
-
-    def _add_disc(dx: float, dy: float, r_occ: float) -> bool:
-        d = math.hypot(dx, dy)
-        if d >= rp + r_occ:
-            return False
-        if d + rp <= r_occ:
-            return True
-        if d <= 1e-9:
-            return False
-        psi = math.atan2(dx * ey_x + dy * ey_y, dx * ex_x + dy * ex_y)
-        a_cos = (rp * rp + d * d - r_occ * r_occ) / (2.0 * rp * d)
-        occ.extend(_cos_range_intervals(psi, a_cos, 1.0))
-        return False
-
-    for sx, sy, sz, s_rpx, s_rang, is_end in sph_candidates:
-        if is_end:
-            r_eff = s_rpx
-        else:
-            h = zc + 0.02 - sz
-            if h >= s_rang:
-                continue
-            r_eff = s_rpx if h <= 0.0 else min(s_rpx, scale * math.sqrt(max(0.0, s_rang * s_rang - h * h)))
-        if _add_disc(sx - cx, sy - cy, r_eff):
-            return []
-
-    for k_cap, c_r, z_th in cap_candidates:
-        ax, ay, bx, by, ux, uy, nx, ny, clen, c_za, c_dz = cap_geom[k_cap]
-        if c_za - zc >= z_th and _add_disc(ax - cx, ay - cy, c_r):
-            return []
-        if c_za + c_dz - zc >= z_th and _add_disc(bx - cx, by - cy, c_r):
-            return []
-        # Depth-restricted axial range [t0, t1] subset of [0, 1].
-        t0, t1 = 0.0, 1.0
-        if abs(c_dz) <= 1e-12:
-            if c_za - zc < z_th:
-                continue
-        elif c_dz > 0.0:
-            t0 = max(0.0, (zc + z_th - c_za) / c_dz)
-        else:
-            t1 = min(1.0, (zc + z_th - c_za) / c_dz)
-        if t1 <= t0 + 1e-12:
-            continue
-        dx_a, dy_a = cx - ax, cy - ay
-        dn = dx_a * nx + dy_a * ny
-        if abs(dn) >= c_r + rp:
-            continue
-        du = dx_a * ux + dy_a * uy
-        u_lo, u_hi = t0 * clen, t1 * clen
-        if du + rp <= u_lo or du - rp >= u_hi:
-            continue
-        psi_n = math.atan2(nx * ey_x + ny * ey_y, nx * ex_x + ny * ex_y)
-        n_ivs = _cos_range_intervals(psi_n, (-c_r - dn) / rp, (c_r - dn) / rp)
-        if not n_ivs:
-            continue
-        psi_u = math.atan2(ux * ey_x + uy * ey_y, ux * ex_x + uy * ex_y)
-        u_ivs = _cos_range_intervals(psi_u, (u_lo - du) / rp, (u_hi - du) / rp)
-        for na, nb in n_ivs:
-            for ua, ub in u_ivs:
-                lo_i = max(na, ua)
-                hi_i = min(nb, ub)
-                if hi_i > lo_i + 1e-9:
-                    occ.append((lo_i, hi_i))
-
-    return _subtract_intervals(occ, 0.0, math.pi, min_gap=1e-4)
-
-
-def _capsule_path_d(
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    ux: float,
-    uy: float,
-    nx: float,
-    ny: float,
-    length: float,
-    rp: float,
-    l_vis: list[tuple[float, float]],
-    b_vis: list[tuple[float, float]],
-    r_vis: list[tuple[float, float]],
-    a_vis: list[tuple[float, float]],
-) -> str:
-    """Assemble contiguous visible rail and circular-arc primitives into one SVG path string."""
-    vx, vy = bx - ax, by - ay
-    # Pieces along cyclic boundary: L rail (A->B), B arc (L->R), R rail (B->A), A arc (R->L).
-    pieces: list[tuple[float, float, float, float, str, float]] = []
-    for s0, s1 in l_vis:
-        x0, y0 = ax + rp * nx + s0 * vx, ay + rp * ny + s0 * vy
-        x1, y1 = ax + rp * nx + s1 * vx, ay + rp * ny + s1 * vy
-        pieces.append((x0, y0, x1, y1, f"L {x1:.1f},{y1:.1f}", (s1 - s0) * length))
-    for th0, th1 in b_vis:
-        c0, s0 = math.cos(th0), math.sin(th0)
-        c1, s1 = math.cos(th1), math.sin(th1)
-        x0, y0 = bx + rp * (c0 * nx + s0 * ux), by + rp * (c0 * ny + s0 * uy)
-        x1, y1 = bx + rp * (c1 * nx + s1 * ux), by + rp * (c1 * ny + s1 * uy)
-        pieces.append((x0, y0, x1, y1, f"A {rp:.2f},{rp:.2f} 0 0,0 {x1:.1f},{y1:.1f}", (th1 - th0) * rp))
-    for s0, s1 in reversed(r_vis):
-        x0, y0 = ax - rp * nx + s1 * vx, ay - rp * ny + s1 * vy
-        x1, y1 = ax - rp * nx + s0 * vx, ay - rp * ny + s0 * vy
-        pieces.append((x0, y0, x1, y1, f"L {x1:.1f},{y1:.1f}", (s1 - s0) * length))
-    for th0, th1 in a_vis:
-        c0, s0 = math.cos(th0), math.sin(th0)
-        c1, s1 = math.cos(th1), math.sin(th1)
-        x0, y0 = ax - rp * (c0 * nx + s0 * ux), ay - rp * (c0 * ny + s0 * uy)
-        x1, y1 = ax - rp * (c1 * nx + s1 * ux), ay - rp * (c1 * ny + s1 * uy)
-        pieces.append((x0, y0, x1, y1, f"A {rp:.2f},{rp:.2f} 0 0,0 {x1:.1f},{y1:.1f}", (th1 - th0) * rp))
-    if not pieces:
-        return ""
-
-    # Chain contiguous pieces into minimal subpaths; merge wrap-around seam if cyclic loop is unbroken.
-    chains: list[list[tuple[float, float, float, float, str, float]]] = []
-    for p in pieces:
-        if chains and math.hypot(p[0] - chains[-1][-1][2], p[1] - chains[-1][-1][3]) <= 0.15:
-            chains[-1].append(p)
-        else:
-            chains.append([p])
-    if len(chains) > 1 and math.hypot(chains[0][0][0] - chains[-1][-1][2], chains[0][0][1] - chains[-1][-1][3]) <= 0.15:
-        chains[-1].extend(chains[0])
-        chains.pop(0)
-
-    d_parts: list[str] = []
-    for ch in chains:
-        if sum(p[5] for p in ch) < 0.8:
-            continue
-        closed = len(ch) >= 2 and math.hypot(ch[0][0] - ch[-1][2], ch[0][1] - ch[-1][3]) <= 0.15
-        cmds = " ".join(p[4] for p in ch)
-        d_parts.append(f"M {ch[0][0]:.1f},{ch[0][1]:.1f} {cmds}" + (" Z" if closed else ""))
-    return " ".join(d_parts)
-
-
-def _render_tube_visibility_outlines(
-    ctx: _PaintContext,
-    svg: list[str],
-    hidden: set[int],
-    band_slots: list[int],
-) -> None:
-    """Compute analytical 2D visible outlines for tube bonds and splice them per depth band."""
-    capsules = ctx.bond_capsules
-    out_idx = np.array([i for i, cap in enumerate(capsules) if cap.needs_outline], dtype=int)
-    if len(out_idx) == 0:
-        return
-
-    n_cap = len(capsules)
-    pt_a = np.array([[c.x1, c.y1] for c in capsules], dtype=float)
-    pt_b = np.array([[c.x2, c.y2] for c in capsules], dtype=float)
-    z_a = np.array([c.z1 for c in capsules], dtype=float)
-    z_b = np.array([c.z2 for c in capsules], dtype=float)
-    ai_arr = np.array([c.ai for c in capsules], dtype=int)
-    aj_arr = np.array([c.aj for c in capsules], dtype=int)
-    r_fill = np.array([c.r_fill for c in capsules], dtype=float)
-    sw_arr = np.array([c.stroke_w for c in capsules], dtype=float)
-    opaque_arr = np.array([c.opaque for c in capsules], dtype=bool)
-    r_path = r_fill + 0.5 * sw_arr
-
-    vec = pt_b - pt_a
-    lengths = np.linalg.norm(vec, axis=1)
-    len_safe = np.where(lengths > 1e-6, lengths, 1.0)
-    unit = vec / len_safe[:, None]
-    nrm = np.stack([-unit[:, 1], unit[:, 0]], axis=-1)
-    len2 = len_safe * len_safe
-
-    # Conservative per-capsule bounding boxes for sweep-and-prune candidate discovery.
-    max_sw_out = float(np.max(sw_arr[out_idx]))
-    q_pad = r_path[out_idx] + 0.5 * sw_arr[out_idx] + 1.0
-    q_x0 = np.minimum(pt_a[out_idx, 0], pt_b[out_idx, 0]) - q_pad
-    q_x1 = np.maximum(pt_a[out_idx, 0], pt_b[out_idx, 0]) + q_pad
-    q_y0 = np.minimum(pt_a[out_idx, 1], pt_b[out_idx, 1]) - q_pad
-    q_y1 = np.maximum(pt_a[out_idx, 1], pt_b[out_idx, 1]) + q_pad
-
-    o_pad = r_fill + sw_arr + 0.5 * max_sw_out + 1.0
-    o_x0 = np.minimum(pt_a[:, 0], pt_b[:, 0]) - o_pad
-    o_x1 = np.maximum(pt_a[:, 0], pt_b[:, 0]) + o_pad
-    o_y0 = np.minimum(pt_a[:, 1], pt_b[:, 1]) - o_pad
-    o_y1 = np.maximum(pt_a[:, 1], pt_b[:, 1]) + o_pad
-
-    # Visible atom spheres, including unbonded marker glyphs resolved via _atom_glyph.
-    atom_ids: list[int] = []
-    atom_r_ang: list[float] = []
-    atom_sw_px: list[float] = []
-    for m in range(len(ctx.radii)):
-        if m in hidden or ctx.atoms[m].style.skeletal_style:
-            continue
-        glyph_r, glyph_sw, _, _ = _atom_glyph(
-            ctx.graph.nodes[m],
-            ctx.cfg,
-            ctx.ref_scale,
-            has_solid_bond=m in ctx.has_solid_bond,
-            interlocked=ctx.cfg.atom_interlocking,
-        )
-        if glyph_r > 0.0:
-            atom_ids.append(m)
-            atom_r_ang.append(glyph_r)
-            atom_sw_px.append(glyph_sw * ctx.scale_ratio)
-
-    a_idx = np.array(atom_ids, dtype=int)
-    a_xy = np.stack([ctx.px[a_idx], ctx.py[a_idx]], axis=-1) if len(a_idx) else np.empty((0, 2), dtype=float)
-    a_z = ctx.pos[a_idx, 2].astype(float) if len(a_idx) else np.empty(0, dtype=float)
-    a_rang = np.array(atom_r_ang, dtype=float)
-    a_rpx = a_rang * ctx.scale
-    a_sw = np.array(atom_sw_px, dtype=float)
-    a_opaque = np.array([ctx.atoms[m].opacity >= 0.99 for m in atom_ids], dtype=bool)
-    inv_scale = 1.0 / ctx.scale if ctx.scale > 0 else 0.0
-    inv_scale2 = inv_scale * inv_scale
-
-    # 1. Discover overlapping (outlined bond i, candidate occluder bond k) pairs and prune early.
-    pi, pk = _bbox_overlap_pairs(q_x0, q_x1, q_y0, q_y1, o_x0, o_x1, o_y0, o_y1, a_indices=out_idx, exclude_self=True)
-    l_occ: list[list[tuple[float, float]]] = [[] for _ in range(n_cap)]
-    r_occ: list[list[tuple[float, float]]] = [[] for _ in range(n_cap)]
-    arc_a_caps: list[list[tuple[int, float, float]]] = [[] for _ in range(n_cap)]
-    arc_b_caps: list[list[tuple[int, float, float]]] = [[] for _ in range(n_cap)]
-
-    # Pre-extract per-capsule Python float tuples once (O(M) instead of O(pairs)).
-    cap_geom = [
-        (ax, ay, bx, by, ux, uy, nx, ny, clen, za, zb - za)
-        for ax, ay, bx, by, ux, uy, nx, ny, clen, za, zb in zip(
-            pt_a[:, 0].tolist(),
-            pt_a[:, 1].tolist(),
-            pt_b[:, 0].tolist(),
-            pt_b[:, 1].tolist(),
-            unit[:, 0].tolist(),
-            unit[:, 1].tolist(),
-            nrm[:, 0].tolist(),
-            nrm[:, 1].tolist(),
-            len_safe.tolist(),
-            z_a.tolist(),
-            z_b.tolist(),
-            strict=True,
-        )
-    ]
-
-    if len(pi) > 0:
-        same_a = ai_arr[pk] == ai_arr[pi]
-        same_b = aj_arr[pk] == aj_arr[pi]
-        cross_ab = (ai_arr[pk] == aj_arr[pi]) | (aj_arr[pk] == ai_arr[pi])
-        is_adj = same_a | same_b | cross_ab
-        keep = is_adj | opaque_arr[pk]
-        # Cosine of the 2D angle between outgoing directions at the shared vertex (>0.7 = acutely folded <45°).
-        dot_uk = np.sum(unit[pi] * unit[pk], axis=-1)
-        adj_dot = np.where(same_a | same_b, dot_uk, -dot_uk)
-        folded_adj = is_adj & (adj_dot > 0.7)
-        # Normal bonded joints (>45° in 2D) merge seamlessly regardless of tilt; acutely folded rims
-        # keep the foreground bond's outer silhouette once it clears the receding bond's depth.
-        z_max_k = np.maximum(z_a[pk], z_b[pk])
-        z_min_i = np.minimum(z_a[pi], z_b[pi])
-        z_th_all = np.where(
-            is_adj,
-            np.where(folded_adj, -1.5 * r_fill[pk] * inv_scale, -1e9),
-            np.where(pk > pi, -0.02, 0.02),
-        )
-        keep &= (z_max_k - z_min_i) >= z_th_all
-        pi, pk, is_adj, z_th = pi[keep], pk[keep], is_adj[keep], z_th_all[keep]
-
-        if len(pi) > 0:
-            # Adjacent joints seal 120° elbows; non-adjacent crossings kiss foreground border without overdraw.
-            c_r = np.where(
-                is_adj,
-                np.maximum(0.25, r_fill[pk] + 0.5 * np.maximum(sw_arr[pi], sw_arr[pk]) - 0.05),
-                np.maximum(0.25, r_fill[pk] + sw_arr[pk] + 0.5 * sw_arr[pi] - 0.10),
-            )
-            d_i = vec[pi]
-            d2_i = len2[pi]
-            dz_i = z_b[pi] - z_a[pi]
-            dz_k = z_b[pk] - z_a[pk]
-            off_n = r_path[pi, None] * nrm[pi]
-            for sign, rail_target in ((1.0, l_occ), (-1.0, r_occ)):
-                _rail_capsule_occlusions(
-                    rail_target,
-                    pi,
-                    pt_a[pi] + sign * off_n,
-                    d_i,
-                    z_a[pi],
-                    dz_i,
-                    d2_i,
-                    pt_a[pk],
-                    pt_b[pk],
-                    unit[pk],
-                    nrm[pk],
-                    len_safe[pk],
-                    c_r,
-                    z_a[pk],
-                    dz_k,
-                    z_th,
-                )
-            # Only attach candidates whose bounding box actually touches each endcap circle.
-            pad_k = c_r + r_path[pi]
-            kx0 = np.minimum(pt_a[pk, 0], pt_b[pk, 0]) - pad_k
-            kx1 = np.maximum(pt_a[pk, 0], pt_b[pk, 0]) + pad_k
-            ky0 = np.minimum(pt_a[pk, 1], pt_b[pk, 1]) - pad_k
-            ky1 = np.maximum(pt_a[pk, 1], pt_b[pk, 1]) + pad_k
-            z_max_kept = np.maximum(z_a[pk], z_b[pk])
-            for end_pt, end_z, arc_target in ((pt_a, z_a, arc_a_caps), (pt_b, z_b, arc_b_caps)):
-                hits = np.flatnonzero(
-                    (end_pt[pi, 0] >= kx0)
-                    & (end_pt[pi, 0] <= kx1)
-                    & (end_pt[pi, 1] >= ky0)
-                    & (end_pt[pi, 1] <= ky1)
-                    & ((z_max_kept - end_z[pi]) >= z_th)
-                )
-                for i_cap, k_cap, cr_v, zt_v in zip(
-                    pi[hits].tolist(), pk[hits].tolist(), c_r[hits].tolist(), z_th[hits].tolist(), strict=True
-                ):
-                    arc_target[i_cap].append((k_cap, cr_v, zt_v))
-
-    # 2. Discover overlapping (outlined bond i, candidate atom sphere m) pairs.
-    arc_a_sphs: list[list[tuple[float, float, float, float, float, bool]]] = [[] for _ in range(n_cap)]
-    arc_b_sphs: list[list[tuple[float, float, float, float, float, bool]]] = [[] for _ in range(n_cap)]
-    if len(a_idx) > 0:
-        s_pad = a_rpx + 0.5 * a_sw + 0.5 * max_sw_out + 1.0
-        si, sm = _bbox_overlap_pairs(
-            q_x0,
-            q_x1,
-            q_y0,
-            q_y1,
-            a_xy[:, 0] - s_pad,
-            a_xy[:, 0] + s_pad,
-            a_xy[:, 1] - s_pad,
-            a_xy[:, 1] + s_pad,
-            a_indices=out_idx,
-        )
-        if len(si) > 0:
-            s_end = (a_idx[sm] == ai_arr[si]) | (a_idx[sm] == aj_arr[si])
-            s_keep = s_end | (a_opaque[sm] & (a_z[sm] + a_rang[sm] > np.minimum(z_a[si], z_b[si]) + 0.02))
-            si, sm, s_end = si[s_keep], sm[s_keep], s_end[s_keep]
-            if len(si) > 0:
-                s_r = np.where(
-                    s_end,
-                    np.maximum(0.25, a_rpx[sm] + 0.5 * sw_arr[si] - 0.25 * a_sw[sm]),
-                    np.maximum(0.25, a_rpx[sm] + 0.5 * a_sw[sm] + 0.5 * sw_arr[si] - 0.10),
-                )
-                d_s = vec[si]
-                d2_s = len2[si]
-                dz_s = z_b[si] - z_a[si]
-                off_ns = r_path[si, None] * nrm[si]
-                for sign, rail_target in ((1.0, l_occ), (-1.0, r_occ)):
-                    _rail_sphere_occlusions(
-                        rail_target,
-                        si,
-                        pt_a[si] + sign * off_ns,
-                        d_s,
-                        z_a[si],
-                        dz_s,
-                        d2_s,
-                        a_xy[sm],
-                        a_z[sm],
-                        s_r,
-                        a_rang[sm],
-                        s_end,
-                        inv_scale2,
-                    )
-                sr_sum = s_r + r_path[si]
-                for end_pt, arc_target in ((pt_a, arc_a_sphs), (pt_b, arc_b_sphs)):
-                    sh = np.flatnonzero(
-                        (np.abs(end_pt[si, 0] - a_xy[sm, 0]) <= sr_sum)
-                        & (np.abs(end_pt[si, 1] - a_xy[sm, 1]) <= sr_sum)
-                    )
-                    for i_cap, sx, sy, sz, sr_v, srang_v, end_v in zip(
-                        si[sh].tolist(),
-                        a_xy[sm[sh], 0].tolist(),
-                        a_xy[sm[sh], 1].tolist(),
-                        a_z[sm[sh]].tolist(),
-                        s_r[sh].tolist(),
-                        a_rang[sm[sh]].tolist(),
-                        s_end[sh].tolist(),
-                        strict=True,
-                    ):
-                        arc_target[i_cap].append((sx, sy, sz, sr_v, srang_v, end_v))
-
-    # 3. Build visible outline paths and splice into each bond's painter depth slot in one O(N) pass.
-    insertions: dict[int, list[str]] = {}
-    for i in out_idx.tolist():
-        cap = capsules[i]
-        ax, ay, bx, by, ux, uy, nx, ny, clen, za, dz = cap_geom[i]
-        rp = float(r_path[i])
-
-        l_vis = _subtract_intervals(l_occ[i], 0.0, 1.0)
-        r_vis = _subtract_intervals(r_occ[i], 0.0, 1.0)
-        b_vis = _visible_arc_intervals(
-            bx, by, za + dz, rp, nx, ny, ux, uy, cap_geom, arc_b_caps[i], arc_b_sphs[i], ctx.scale
-        )
-        a_vis = _visible_arc_intervals(
-            ax, ay, za, rp, -nx, -ny, -ux, -uy, cap_geom, arc_a_caps[i], arc_a_sphs[i], ctx.scale
-        )
-        d_str = _capsule_path_d(ax, ay, bx, by, ux, uy, nx, ny, clen, rp, l_vis, b_vis, r_vis, a_vis)
-        if not d_str:
-            continue
-
-        bucket = insertions.setdefault(band_slots[cap.band], [])
-        stroke = _bond_outline_stroke(ctx, bucket, cap.x1, cap.y1, cap.x2, cap.y2, cap.stroke_i, cap.stroke_j)
-        bucket.append(
-            f'  <path d="{d_str}" fill="none" stroke="{stroke}" '
-            f'stroke-width="{cap.stroke_w:.1f}" stroke-linecap="round" stroke-linejoin="round"{cap.op_attr}/>'
-        )
-
-    if not insertions:
-        return
-    rebuilt: list[str] = []
-    prev = 0
-    for slot in sorted(insertions):
-        rebuilt.extend(svg[prev:slot])
-        rebuilt.extend(insertions[slot])
-        prev = slot
-    rebuilt.extend(svg[prev:])
-    svg[:] = rebuilt
 
 
 def _schedule_bonds(
@@ -2137,6 +1519,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         cy=cy,
         canvas_w=canvas_w,
         canvas_h=canvas_h,
+        cb_svg_w=cb_svg_w,
         ref_scale=ref_scale,
         scale_ratio=scale_ratio,
         bw=bw,
@@ -2148,9 +1531,9 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         atom_material_ids={},
         atom_material_defs=[],
         bond_outline_layer=[],
-        bond_capsules=[],
-        collect_capsules=False,
-        capsule_band=0,
+        painted_bonds={},
+        vertex_clip_ids={},
+        clip_tube_joints=False,
         bs_counter=itertools.count(),
         shade_color_cache={},
     )
@@ -2213,7 +1596,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
 
     # --- Main depth-sorted molecule loop ---
     bond_schedule = _schedule_bonds(ctx, bonds, z_rank, hidden)
-    ctx.collect_capsules = any(
+    ctx.clip_tube_joints = any(
         fill_phase == "both"
         and battrs.style == BondStyle.SOLID
         and not battrs.config.skeletal_style
@@ -2225,16 +1608,6 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         if geom is not None
     )
     molecule_insert_idx = len(svg)
-    band_slots: list[int] = []
-    band_cap_start = 0
-
-    def _close_capsule_band() -> None:
-        nonlocal band_cap_start
-        if ctx.collect_capsules and len(ctx.bond_capsules) > band_cap_start:
-            band_slots.append(len(svg))
-            ctx.capsule_band += 1
-            band_cap_start = len(ctx.bond_capsules)
-
     deferred_atom_layers: list[str] = []
     atom_polys: list[np.ndarray | None] | None = None
     if cfg.atom_interlocking and n > 0:
@@ -2251,7 +1624,6 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             pv_pos += 1
             if va.draw_on_top:
                 continue
-            _close_capsule_band()
             fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
             lw = (va.width * scale_ratio) if va.width is not None else vec_lw
             _draw_arrow_svg(
@@ -2274,27 +1646,36 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             continue
 
         while overlay_idx < len(overlays) and overlays[overlay_idx][0] < float(pos[ai][2]):
-            _close_capsule_band()
             svg.extend(overlays[overlay_idx][1])
             overlay_idx += 1
 
         outgoing_bonds = bond_schedule.get(ai, ())
-        # Phase 1 — bond outlines behind atom disc.
+        # Phase 1 — bond outlines behind atom disc (when this atom has a visible disc).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            if fill_phase == "fill" and battrs.outline_color and battrs.outline_width > 0:
+            split_outline = fill_phase == "fill" or (
+                ctx.clip_tube_joints and radii[ai] > 0.0 and battrs.style == BondStyle.SOLID
+            )
+            if split_outline and battrs.outline_color and battrs.outline_width > 0:
                 _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
 
         _paint_atom(ctx, svg, ai, atom_polys, deferred_atom_layers)
 
-        # Phase 2 — bond fills on top of atom disc.
+        # Phase 2 — bond fills on top of atom disc (plus clipped outlines for zero-radius tube joints).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            if battrs.style != BondStyle.SOLID:
-                _close_capsule_band()
-            _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=fill_phase)
+            p2 = (
+                "fill"
+                if (
+                    fill_phase == "both"
+                    and ctx.clip_tube_joints
+                    and radii[ai] > 0.0
+                    and battrs.style == BondStyle.SOLID
+                    and battrs.outline_color
+                    and battrs.outline_width > 0
+                )
+                else fill_phase
+            )
+            _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=p2)
 
-    if ctx.collect_capsules:
-        band_slots.append(len(svg))
-        _render_tube_visibility_outlines(ctx, svg, hidden, band_slots)
     if ctx.bond_outline_layer:
         svg[molecule_insert_idx:molecule_insert_idx] = ctx.bond_outline_layer
     while overlay_idx < len(overlays):
