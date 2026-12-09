@@ -135,7 +135,7 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 
 | Flag | Description |
 |------|-------------|
-| `--hull [INDICES ...]` | Draw convex hull (no args = all heavy atoms; `rings` = auto aromatic rings; `metals` = coordination polyhedra around metals; `faces` = 2D structural faces; or 1-indexed subsets e.g. `1-6` or `1-6 7-12`) |
+| `--hull [INDICES ...]` | Draw convex hull (no args = all heavy atoms; `rings` = auto aromatic rings; `metals` = coordination polyhedra around metals; `faces` = 2D structural faces; `pores` = 3D pore hulls; or 1-indexed subsets e.g. `1-6` or `1-6 7-12`) |
 | `--hull-color COLOR [...]` | Hull fill color(s) (hex or named, one per subset) |
 | `--hull-opacity FLOAT` | Hull fill opacity (0–1) |
 | `--hull-color-type {type,size,env}` | Ring colouring: `type` (atom types + size, default), `size` (size only), `env` (type + ring fusion) |

@@ -24,6 +24,7 @@ xyzrender calc.nw               # NWChem
 xyzrender calc.in               # Q-Chem (or QE / ABINIT — auto-detected)
 xyzrender calc.fdf              # SIESTA
 xyzrender calc.abi              # ABINIT
+xyzrender calc.mop              # MOPAC (Cartesian; Z-matrix not supported)
 xyzrender calc.coord            # Turbomole (Bohr auto-detected)
 ```
 
@@ -63,7 +64,7 @@ xyzrender molecule.mol2      # MOL2 — Tripos aromatic bonds
 xyzrender structure.pdb      # PDB — ATOM/HETATM + CONECT records
 ```
 
-**PDB with CRYST1:** if the PDB contains a `CRYST1` record, the unit cell is parsed and crystal rendering is used automatically.
+**PDB details:** multi-model PDB files read the first `MODEL` only, and disordered sites select one `altLoc` per atom (preferring blank/`A`/`1`, otherwise keeping the first alternate conformation present). If the PDB contains a `CRYST1` record, the unit cell is parsed and crystal rendering is used automatically.
 
 **Multi-record SDF:** use `--mol-frame N` to select a record (default: 0):
 
@@ -136,7 +137,7 @@ VASP, Quantum ESPRESSO, SIESTA, ABINIT, and CP2K periodic input files are auto-d
 
 ```bash
 xyzrender NV63.vasp             # VASP POSCAR/CONTCAR
-xyzrender NV63.in               # Quantum ESPRESSO pw.in
+xyzrender NV63.in               # Quantum ESPRESSO pw.in (ibrav=0 with CELL_PARAMETERS in bohr/angstrom)
 xyzrender calc.fdf              # SIESTA FDF
 xyzrender calc.abi              # ABINIT
 xyzrender calc.inp              # CP2K (cell from &CELL block)

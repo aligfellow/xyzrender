@@ -13,9 +13,9 @@ output then uses the selected model, including any later viewer edits.
 | `api.load` and `readers` | Raw input → canonical Angstrom geometry, resolved state/cell intent and an actual chemical reference. Readers parse, construct chemistry and bind source geometry to models. Declared analysis graphs retain their chemistry. |
 | `api.measure` and `measure._measure_graph` | Admitted graph + canonical modes → numeric result dict; the formatter only adds symbols, 1-based display labels and table text. |
 | `config.build_config` and `build_render_config` | Preset/mapping/typed base + explicit overrides → owned working config. Normalize incoming layers once; preserve omitted typed values and share read-only assets. |
-| `api._prepare_source_style` | Actual primary model + raw requests → owned config, contextual defaults and bound primary-source indices. |
-| `api._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
-| `api._finish_scene` | Admitted model/config → one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
+| `scene._prepare_source_style` | Actual primary model + raw requests → owned config, contextual defaults and bound primary-source indices. |
+| `scene._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
+| `scene._finish_scene` | Admitted model/config → one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
 | Dynamic GIF producers | Admitted frame sources → actual frame topology/contacts, followed by shared appearance and drawing conversion. |
 | `config.bind_appearance` | Scientific graph + config → display bond rules, manual pairs, concrete atom/bond appearance and scalar legend. |
 | `align` and `utils.RigidTransform` | Explicit view/motion → one transform for atom positions, cell origins/directions and attached geometry. |
@@ -149,8 +149,8 @@ remain a separate correspondence and are not used to relabel user requests.
 | Global numeric bond/unbond rules | 1-based current drawing-node IDs, applied after scientific analysis and composition. |
 | `radius_scale` | Resolves late on the composed graph, but numeric selectors still honor preserved original labels and can match multiple copies. |
 | Explicit hull lists / diffuse anchors | Hull lists become current drawing IDs; anchors select final node-enumeration positions. Face/pore analysis retains the unit graph before tiling. |
-| Overlay rules / manual TS pairs | Bond/unbond rules run before `show`. Manual TS pairs index the remaining post-`show` sequence (typed config 0-based, CLI 1-based). This legacy difference must not be assumed for new options. |
-| `align_atoms` | Overlay lists use 0-based positions; selector strings use 1-based labels. Ensemble-load numeric lists use 1-based input. |
+| Overlay rules / manual TS pairs | Bond/unbond rules run before `show`. Manual TS pairs index the original pre-`show` overlay atoms (typed config 0-based, CLI 1-based) and are remapped after `show` filtering. |
+| `align_atoms` | Public API lists (`render(..., overlay=..., align_atoms=...)` and `load(..., ensemble=True, align_atoms=...)`) and selector strings both use 1-based labels. Only the low-level `overlay.align()` helper takes 0-based lists. |
 | Missing dynamic anchors | Omit annotations with absent IDs; clear missing vector host hints while retaining fixed arrows. Manual/map bond endpoints must exist in every frame. Variable-count frame rows are not inferred persistent atom identities. |
 
 ## Extending the flow

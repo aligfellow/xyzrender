@@ -272,16 +272,15 @@ mol1 = load("isothio_xtb.xyz", charge=1)
 mol2 = load("isothio_uma.xyz", charge=1)
 render(mol1, overlay=mol2)                         # overlay mol2 onto mol1
 render(mol1, overlay=mol2, overlay_color="green")  # custom overlay color
-render(mol1, overlay=mol2, align_atoms=[0, 1, 2])  # explicit 0-indexed overlay subset
+render(mol1, overlay=mol2, align_atoms=[1, 2, 3])  # explicit 1-indexed overlay subset
 render(mol1, overlay=mol2, align_atoms="M,L")      # metal + coord shell (organometallic)
 render_gif(mol1, overlay=mol2, gif_rot="y")        # spinning overlay GIF
 ```
 
-For overlays, an `align_atoms` numeric list uses **0-indexed positions** in each
-structure's atom list. Selector strings such as `"1-3"` use **1-indexed labels**;
-symbol/category strings (`"M,L"`, `"Fe,P"`, …) resolve separately on each graph.
-By contrast, `load(..., ensemble=True, align_atoms=[1, 2, 3])` takes a
-**1-indexed numeric list**. These existing conventions differ.
+For both overlays and ensembles (`load(..., ensemble=True, align_atoms=[1, 2, 3])`),
+`align_atoms` uses **1-indexed** atom numbers whether given as a list (`[1, 2, 3]`)
+or a selector string (`"1-3"`). Symbol/category strings (`"M,L"`, `"Fe,P"`, …)
+resolve separately on each graph.
 
 Symbol specs allow different atom ordering between structures. Metal-containing
 specs run metal-fragment overlay so paired metals coincide exactly; non-metal
