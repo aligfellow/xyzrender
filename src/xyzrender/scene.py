@@ -222,11 +222,16 @@ def _apply_hull_pore_workflow(
             unit_cell_hull_indices = pore_indices
 
     # 3. Graph Normalization & Tiling Selection
-    subsets = None
-    if unit_cell_hull_indices and (is_face or is_pore):
-        subsets = normalize_hull_subsets(unit_cell_hull_indices)
-        if is_supercell:
-            subsets = _tile_supercell_indices(subsets, supercell, graph.number_of_nodes())
+    # Distinguish "not computed" (None) from "computed and found 0" ([]) so
+    # apply_hull_to_config does not fall back to re-detecting with default ring bounds.
+    subsets: list[list[int]] | None = None
+    if is_face or is_pore:
+        if unit_cell_hull_indices:
+            subsets = normalize_hull_subsets(unit_cell_hull_indices)
+            if is_supercell:
+                subsets = _tile_supercell_indices(subsets, supercell, graph.number_of_nodes())
+        else:
+            subsets = []
 
     # Calculate fallback for apply_graph flatly
     _apply_graph = color_graph
@@ -338,6 +343,7 @@ def _finish_scene(
             supercell=cell.supercell,
             ghosts=cell.ghosts,
             axes=cell.axes,
+            opacity=overlay.opacity,
         )
     unit_graph = rmol.graph
     if rmol.cell_data is not None:
@@ -483,6 +489,7 @@ def _realize_ensemble(
     supercell: tuple[int, int, int],
     ghosts: bool | None,
     axes: bool | None,
+    opacity: float | None = None,
 ) -> Molecule:
     """Realize molecular comparison geometry without inventing a shared cell."""
     from xyzrender.ensemble import merge_graphs
@@ -495,11 +502,16 @@ def _realize_ensemble(
         raise ValueError("ensemble molecular display does not support periodic expansion or cell axes")
     ens = mol.ensemble
     assert ens is not None
+    conformer_opacities = (
+        [opacity if i != ens.reference_idx else None for i in range(len(ens.positions))]
+        if opacity is not None
+        else ens.opacities
+    )
     graph = merge_graphs(
         mol.graph,
         ens.positions,
         conformer_colors=ens.colors,
-        conformer_opacities=ens.opacities,
+        conformer_opacities=conformer_opacities,
         conformer_graphs=ens.conformer_graphs,
         z_nudge=z_nudge,
         _reference_idx=ens.reference_idx,

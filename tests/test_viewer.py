@@ -245,3 +245,80 @@ def test_viewer_wrapping_rebases_source_without_losing_known_view(tmp_path, monk
         assert mol.ensemble._sources[ref].data.atoms == list(frame.atoms)
         assert mol.ensemble._sources[other] is before.ensemble._sources[other]
         assert mol.ensemble._nci_types == before.ensemble._nci_types
+
+
+def test_rotate_with_viewer_skips_nci_dummies_and_handles_non_contiguous_ids(monkeypatch):
+    """rotate_with_viewer filters '*' dummy nodes and supports non-contiguous node IDs."""
+    import networkx as nx
+    import numpy as np
+
+    import xyzrender.viewer as viewer_mod
+
+    graph = nx.Graph()
+    graph.add_node(2, symbol="C", position=(1.0, 0.0, 0.0))
+    graph.add_node(5, symbol="O", position=(0.0, 1.0, 0.0))
+    graph.add_node(9, symbol="*", position=(0.5, 0.5, 0.0))
+    graph.add_edge(2, 5, bond_order=1.0)
+    graph.add_edge(2, 9, bond_order=1.0, NCI=True)
+
+    # 90-degree rotation around z: (x, y, z) -> (-y, x, z)
+    rot_90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    seen_atoms: list = []
+
+    def fake_ase_viewer(atoms, lattice=None):
+        seen_atoms.extend(atoms)
+        pos = np.array([p for _, p in atoms], dtype=float)
+        c = pos.mean(axis=0)
+        new_pos = (pos - c) @ rot_90.T + c
+        lines = ["rot:" + ",".join(f"{v:.10f}" for v in rot_90.flatten()), str(len(atoms)), "test"]
+        for (sym, _), p in zip(atoms, new_pos, strict=True):
+            lines.append(f"{sym} {p[0]:.10f} {p[1]:.10f} {p[2]:.10f}")
+        return "\n".join(lines)
+
+    monkeypatch.setattr(viewer_mod, "_run_ase_viewer", fake_ase_viewer)
+    rot, c1, c2 = viewer_mod.rotate_with_viewer(graph, backend="ase")
+    assert rot is not None
+    assert c1 is not None
+    assert c2 is not None
+    assert [sym for sym, _ in seen_atoms] == ["C", "O"]
+    np.testing.assert_allclose(graph.nodes[2]["position"], (1.0, 1.0, 0.0), atol=1e-6)
+    np.testing.assert_allclose(graph.nodes[5]["position"], (0.0, 0.0, 0.0), atol=1e-6)
+    # Dummy '*' centroid stays at centroid (0.5, 0.5, 0.0) under rotation around (0.5, 0.5, 0.0)
+    np.testing.assert_allclose(graph.nodes[9]["position"], (0.5, 0.5, 0.0), atol=1e-6)
+
+
+def test_orient_recomputes_nci_centroid_after_wrapping(monkeypatch):
+    """Public orient() recomputes derived '*' NCI centroids when the viewer wraps atoms."""
+    import networkx as nx
+    import numpy as np
+
+    import xyzrender as xr
+    import xyzrender.viewer as viewer_mod
+
+    graph = nx.Graph()
+    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
+    graph.add_node(2, symbol="O", position=(1.0, 2.0, 0.0))
+    graph.add_node(3, symbol="*", position=(1.0, 0.0, 0.0))
+    graph.add_edge(0, 1, bond_order=1.0)
+    graph.add_edge(2, 3, bond_order=0.0, NCI=True)
+    graph.graph["nci_centroid"] = [3]
+    graph.graph["nci_centroid_sites"] = {3: (0, 1)}
+
+    mol = xr.Molecule(graph=graph)
+    rot_id = np.eye(3)
+
+    # Viewer wraps atom 0 by +5 Å along x (RMSD > 0.1 triggers wrapped path)
+    wrapped_pos = np.array([[5.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 2.0, 0.0]])
+
+    def fake_ase_viewer(atoms, lattice=None):
+        lines = ["rot:" + ",".join(f"{v:.10f}" for v in rot_id.flatten()), str(len(atoms)), "wrapped"]
+        for (sym, _), p in zip(atoms, wrapped_pos, strict=True):
+            lines.append(f"{sym} {p[0]:.10f} {p[1]:.10f} {p[2]:.10f}")
+        return "\n".join(lines)
+
+    monkeypatch.setattr(viewer_mod, "_run_ase_viewer", fake_ase_viewer)
+    xr.orient(mol, viewer="ase")
+
+    # Derived NCI centroid must follow the wrapped member midpoint (3.5, 0, 0), not rigid shift
+    np.testing.assert_allclose(mol.graph.nodes[3]["position"], (3.5, 0.0, 0.0), atol=1e-6)

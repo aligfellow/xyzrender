@@ -229,6 +229,7 @@ def _render_config_fields(config_data: dict) -> dict:
         "ts_color",
         "nci_color",
         "atom_stroke_color",
+        "skeletal_label_color",
         "label_color",
         "cmap_unlabeled",
         "cell_color",

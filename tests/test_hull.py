@@ -1104,3 +1104,17 @@ def test_pore_fractional_coords_non_orthorhombic():
         min_radius=0.5,
     )
     assert len(pores) == 1
+
+
+def test_hull_faces_empty_filter_does_not_fallback_to_defaults():
+    """Filtering out all faces via ring_min_size must not silently re-detect with defaults."""
+    from unittest.mock import patch
+
+    from xyzrender import load, render, renderer
+
+    mol = load(Path(__file__).parent.parent / "examples" / "structures" / "caffeine.xyz")
+    with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as painter:
+        render(mol, hull="faces", ring_min_size=10, ring_max_size=20, orient=False)
+    cfg = painter.call_args.args[0].config
+    assert cfg.show_convex_hull is False
+    assert cfg.hull_atom_indices == []
