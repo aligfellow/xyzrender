@@ -1183,8 +1183,18 @@ def _schedule_bonds(
     valid = dist > 1e-6
     unit = np.zeros_like(rij)
     unit[valid] = rij[valid] / dist[valid, None]
-    start = ctx.pos[bi] + unit * (ctx.radii[bi] * 0.9)[:, None]
-    end = ctx.pos[bj] - unit * (ctx.radii[bj] * 0.9)[:, None]
+    eff_r = ctx.radii.copy()
+    for m in range(len(eff_r)):
+        if m not in ctx.has_solid_bond:
+            eff_r[m] = _atom_glyph(
+                ctx.graph.nodes[m],
+                ctx.cfg,
+                ctx.ref_scale,
+                has_solid_bond=False,
+                interlocked=ctx.cfg.atom_interlocking,
+            )[0]
+    start = ctx.pos[bi] + unit * (eff_r[bi] * 0.9)[:, None]
+    end = ctx.pos[bj] - unit * (eff_r[bj] * 0.9)[:, None]
     valid &= ((end - start) * unit).sum(axis=1) > 0
 
     sx = ctx.canvas_w / 2 + ctx.scale * (start[:, 0] - ctx.cx)
@@ -1649,11 +1659,20 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             overlay_idx += 1
 
         outgoing_bonds = bond_schedule.get(ai, ())
+        has_disc = radii[ai] > 0.0 or (
+            ai not in ctx.has_solid_bond
+            and _atom_glyph(
+                ctx.graph.nodes[ai],
+                cfg,
+                ref_scale,
+                has_solid_bond=False,
+                interlocked=cfg.atom_interlocking,
+            )[0]
+            > 0.0
+        )
         # Phase 1 — bond outlines behind atom disc (when this atom has a visible disc).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            split_outline = fill_phase == "fill" or (
-                ctx.clip_tube_joints and radii[ai] > 0.0 and battrs.style == BondStyle.SOLID
-            )
+            split_outline = fill_phase == "fill" or (ctx.clip_tube_joints and has_disc)
             if split_outline and battrs.outline_color and battrs.outline_width > 0:
                 _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
 
@@ -1666,8 +1685,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
                 if (
                     fill_phase == "both"
                     and ctx.clip_tube_joints
-                    and radii[ai] > 0.0
-                    and battrs.style == BondStyle.SOLID
+                    and has_disc
                     and battrs.outline_color
                     and battrs.outline_width > 0
                 )
