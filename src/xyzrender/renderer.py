@@ -840,6 +840,24 @@ def _bond_outline_stroke(
     return f"url(#{sid})"
 
 
+# Tube bond outline strategy (zero-atom-scale styles: tube, mtube, wire, etc.):
+#
+# Tested alternatives and trade-offs:
+# 1. Back-layer shadow (`bond_outline_layer` behind the molecule): buttery-smooth bonded joints
+#    and minimal SVG, but foreground bonds lose crossing borders over rear bonds and outlines
+#    cannot interleave with MO/NCI surfaces, pores, or vectors.
+# 2. Global 2D capsule visibility clipping (sampled or analytical in NumPy): handles standalone
+#    crossings, but duplicates the painter compositor, adds substantial code/CPU cost, and either
+#    breaks depth interleaving against overlays/markers/dashes or lets later fills nibble caps.
+# 3. SVG `<mask>` per joint (`<rect fill="white"/>` + black `<line>`s): clean and non-nested in
+#    resvg/browsers/Inkscape, but ignored by cairosvg (breaking PDF export and PNG fallback) and
+#    allocates an offscreen RGBA layer per mask.
+# 4. Chosen: paint `[outline <line>, fill <line>]` at each bond's native painter slot and wrap
+#    only the outline in nested SVG 1.0 `<g clip-path="url(#jc...)">` cutouts (outer rect minus
+#    each already-painted adjacent solid bond's stadium, `clip-rule="evenodd"`). Nesting is
+#    required because overlapping holes flip parity in a single evenodd/nonzero path; depth is
+#    typically 1-3, each `<clipPath>` is cached once per bond, painter depth order is preserved
+#    for all overlays/crossings, and clipping stays true vector in resvg, cairosvg/PDF, and browsers.
 def _stadium_cutout_d(x1: float, y1: float, x2: float, y2: float, r: float, w: int, h: int) -> str:
     """Build an evenodd SVG cutout path: outer enclosing rectangle minus a rounded stadium."""
     ox0 = min(0.0, x1, x2) - r - 100.0
