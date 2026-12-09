@@ -362,14 +362,7 @@ def build_esp_surface(
     # contour thresholds are reached further out → wider ring spacing.
     # Back regions are unshifted → rings pack tighter → depth cueing.
     # (Additive avoids the edge-clustering of multiplicative Z-modulation.)
-    z_surf_vals = up_z[surface_mask]
-    if z_surf_vals.size > 0:
-        z_s_lo = float(z_surf_vals.min())
-        z_s_range = max(float(z_surf_vals.max()) - z_s_lo, 1e-10)
-        z_01 = np.clip((up_z - z_s_lo) / z_s_range, 0.0, 1.0)
-    else:
-        z_01 = np.ones((h, w))
-    contour_field = up_dens + isovalue * 0.5 * z_01
+    contour_field = up_dens + isovalue * 0.5 * z_norm
     # Extra smoothing prevents checkerboard artifacts from grid structure
     contour_field = gaussian_blur_2d(contour_field, _PROJ_BLUR * 0.25)
 

@@ -181,7 +181,7 @@ def test_ref_corotates_centroid_dummy_nodes(tmp_path):
     ref_path = tmp_path / "ref_rot.xyz"
     ref_mol.to_xyz(ref_path)
 
-    _apply_reference(mol, RenderConfig(), ref_path)
+    _apply_reference(mol, RenderConfig(), ref_path, ref_mol=load(ref_path, quick=True))
 
     for sn in star_nodes:
         after = fingerprint(mol.graph, sn)

@@ -605,10 +605,8 @@ def _warped_scan_lines(
     (*axis* = 1) line.  Endpoints are interpolated to the exact isovalue
     crossing so the line starts and ends precisely on the outer contour.
 
-    The warp basis is a **heavily-blurred binary mask** (not the raw scalar
-    field).  This is smooth everywhere — no nuclear cusps or field spikes —
-    and naturally peaks in the geometric center of the surface, creating a
-    uniform 3D-curvature impression for any surface type (MO, density, NCI).
+    The warp amplitude is derived from the normalized scalar field *work*
+    (smooth for MO/NCI lobes; density surfaces fall back to contour mode).
 
     Returns open polylines as ``(M, 2)`` arrays in ``[row, col]`` coords.
     """

@@ -69,7 +69,6 @@ def _read_qm_input(
         parse_qm_input,
         parse_siesta_fdf,
     )
-    from xyzrender.parsers import MolData
 
     p = path
     ext = Path(p).suffix.lower()
@@ -147,7 +146,6 @@ def _read_cube_source(
 ) -> tuple[SourceInput, CubeData]:
     """Parse cube content, including explicit load_cube calls with any suffix."""
     from xyzrender.cube import parse_cube
-    from xyzrender.parsers import MolData
 
     cube = parse_cube(path)
     return SourceInput(
@@ -348,49 +346,6 @@ def load_cube(
         "Cube graph: %d atoms, %d bonds, MO %s", graph.number_of_nodes(), graph.number_of_edges(), cube.mo_index
     )
     return graph, cube
-
-
-def graph_from_moldata(
-    data: object,
-    charge: int = 0,
-    multiplicity: int | None = None,
-    kekule: bool = False,
-    rebuild: bool = False,
-    quick: bool = False,
-) -> nx.Graph:
-    """Build a graph from MolData, using file bonds or xyzgraph detection.
-
-    Parameters
-    ----------
-    data:
-        :class:`~xyzrender.parsers.MolData` instance from any format parser.
-    charge:
-        Formal charge override (0 = use value from file).
-    multiplicity:
-        Spin multiplicity override.
-    kekule:
-        Convert aromatic bonds to Kekulé form.
-    rebuild:
-        If ``True``, ignore file connectivity and use xyzgraph detection.
-
-    Returns
-    -------
-    networkx.Graph
-        Molecular graph.
-    """
-    from xyzrender.parsers import MolData
-
-    assert isinstance(data, MolData)
-    return build_source(
-        SourceInput(
-            data,
-            charge=charge if charge != 0 else data.charge,
-            multiplicity=multiplicity,
-            kekule=kekule,
-            rebuild=rebuild,
-            quick=quick,
-        )
-    )
 
 
 def build_source(source: SourceInput) -> nx.Graph:
@@ -874,8 +829,6 @@ def _iter_xyz_sources(
     Keeping this iterator lazy preserves first-frame loading when later
     frames are malformed; blank header lines and varying counts are valid.
     """
-    from xyzrender.parsers import MolData
-
     stream = iter(lines)
     frame_index = 0
     line_number = 0
@@ -1079,7 +1032,6 @@ def _read_text_source(
         int(header.strip())
     except ValueError:
         from xyzrender.inputs import _get_charge_mult
-        from xyzrender.parsers import MolData
 
         raw_lines = list(lines)
         file_charge, file_mult = _get_charge_mult(raw_lines, 0)
@@ -1186,8 +1138,6 @@ def _read_qm_sources(
             )
     else:
         coords = [coords[frame]]
-
-    from xyzrender.parsers import MolData
 
     atomnos = getattr(data, "atomnos", None)
     if atomnos is None:

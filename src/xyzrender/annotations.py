@@ -228,28 +228,6 @@ def _ensure_bond_for_cmap(i: int, j: int, graph, *, context: str) -> None:
     graph.add_edge(i, j, bond_order=1.0, NCI=True)
 
 
-def prepare_bond_cmap_graph(graph, values: dict[tuple[int, int], float] | None):
-    """Materialize explicit 0-based map pairs on an owned render graph.
-
-    Run after NCI decoration and graph merging, including each GIF frame. Existing
-    bonds keep their style; missing pairs use the established dotted NCI style.
-    The input graph is returned unchanged when all pairs already exist.
-    """
-    if values is None:
-        return graph
-    for i, j in values:
-        if i == j:
-            raise ValueError(f"bond cmap: atom indices must differ (got {i + 1} {j + 1})")
-        if i not in graph or j not in graph:
-            raise ValueError(f"bond cmap: atom pair ({i + 1}, {j + 1}) not in molecule")
-    missing = [(i, j) for i, j in values if not graph.has_edge(i, j)]
-    if not missing:
-        return graph
-    graph = graph.copy()
-    graph.add_edges_from(missing, bond_order=1.0, NCI=True)
-    return graph
-
-
 def _parse_spec(tokens: list[str], graph, mapping: Mapping[int, int] | None) -> list[Annotation]:
     """Parse one annotation spec (one -l invocation or one file line).
 
@@ -569,7 +547,7 @@ def load_vectors(
 
     ``color``
         CSS hex (``"#ff0000"``) or named color (``"red"``).  Default
-        ``"#444444"``.
+        ``"firebrick"`` (or *default_color*).
 
     ``label``
         Optional text placed near the arrowhead.  Default ``""`` (no label).
@@ -591,12 +569,9 @@ def load_vectors(
         ]
     """
     import json
-    import logging
 
     from xyzrender.colors import resolve_color
     from xyzrender.types import VectorArrow
-
-    _log = logging.getLogger(__name__)
 
     if isinstance(path, list) and all(isinstance(arrow, VectorArrow) for arrow in path):
         return deepcopy(path)
@@ -629,7 +604,7 @@ def load_vectors(
         real_ids = node_ids
     positions = np.array([graph.nodes[i]["position"] for i in real_ids], dtype=float)
     centroid = positions.mean(axis=0)
-    _log.debug("load_vectors COM: %s (from %d real atoms)", centroid, len(real_ids))
+    logger.debug("load_vectors COM: %s (from %d real atoms)", centroid, len(real_ids))
 
     arrows: list[VectorArrow] = []
     for idx, entry in enumerate(raw):
@@ -711,5 +686,5 @@ def load_vectors(
             )
         )
 
-    _log.info("Loaded %d vector arrows from %s", len(arrows), path)
+    logger.info("Loaded %d vector arrows from %s", len(arrows), path)
     return arrows

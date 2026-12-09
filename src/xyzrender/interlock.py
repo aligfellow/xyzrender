@@ -109,25 +109,30 @@ def compute_interlock_polygons(
         r_diff_sq = (rc[:, None] - rc[None, :]) ** 2
         intersects = (d3d_sq < r_sum_sq) & (d3d_sq > np.maximum(r_diff_sq, 1e-18))
         ia, ib = np.where(np.triu(intersects, k=1))
-        pair_arcs: dict[tuple[int, int], np.ndarray] = {}
+        atom_arcs: list[list[np.ndarray]] = [[] for _ in range(k_n)]
         if ia.size:
             for (a_idx, b_idx), arc in zip(
                 zip(ia.tolist(), ib.tolist(), strict=True),
                 _intersection_circles(cc[ia], rc[ia], cc[ib], rc[ib]),
                 strict=True,
             ):
-                pair_arcs[(a_idx, b_idx)] = arc
+                atom_arcs[a_idx].append(arc)
+                atom_arcs[b_idx].append(arc)
+
+        overlaps_3d = d3d_sq < r_sum_sq
+        np.fill_diagonal(overlaps_3d, False)
 
         for k, atom_idx in enumerate(members):
+            nbr_mask = overlaps_3d[k]
+            if not nbr_mask.any():
+                continue
             sil = cc[k] + perim * rc[k]  # (S, 3) screen-stable perimeter
 
-            arcs = [arc for (a, b), arc in pair_arcs.items() if k in (a, b)]
+            arcs = atom_arcs[k]
             pts = np.concatenate([sil, *arcs], axis=0) if arcs else sil
 
-            mask = np.ones(k_n, dtype=bool)
-            mask[k] = False
-            others_c = cc[mask]
-            others_r = rc[mask]
+            others_c = cc[nbr_mask]
+            others_r = rc[nbr_mask]
             eps = 1e-6 * float(rc[k])
             others_r_eps_sq = (others_r - eps) ** 2
             diff = sil[:, None, :] - others_c[None, :, :]

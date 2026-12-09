@@ -20,7 +20,6 @@ import numpy as np
 if TYPE_CHECKING:
     import os
     from collections.abc import Callable, Mapping, Sequence
-    from os import PathLike
 
     from xyzrender.types import CellData, VectorArrow
 
@@ -46,7 +45,6 @@ from xyzrender.export import svg_to_pdf, svg_to_png, svg_to_tiff
 from xyzrender.readers import _molecule_from_source, _unwrap_source_input
 from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, original_index_map
 from xyzrender.types import (
-    _STYLE_SOURCE,
     EnsembleFrames,
     Molecule,
     OverlayConfig,
@@ -78,7 +76,7 @@ class CellOptions:
 class OverlayOptions:
     """Overlay structure alignment and styling options forwarded to scene preparation."""
 
-    overlay: str | os.PathLike | Molecule | None = None
+    overlay: Molecule | None = None
     color: str | None = None
     opacity: float | None = None
     align_atoms: str | list[int] | None = None
@@ -325,6 +323,7 @@ def _finish_scene(
     animated: bool = False,
     detect_nci: bool | str | list[str] = False,
     ref: str | os.PathLike | None = None,
+    ref_mol: Molecule | None = None,
     labels: Sequence[str | Sequence[str]] | None = None,
     label_file: str | None = None,
     stereo: bool | list[str] = False,
@@ -356,7 +355,7 @@ def _finish_scene(
     if detect_nci:
         _redetect_nci(rmol, detect_nci)
     if ref is not None:
-        _apply_reference(rmol, cfg, Path(ref))
+        _apply_reference(rmol, cfg, Path(ref), ref_mol=ref_mol)
     from xyzrender.annotations import bind_annotations
 
     bind_annotations(cfg, rmol.graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style)
@@ -780,37 +779,6 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
         cfg.pore_node_ids = remapped_pores or None
 
     return result
-
-
-def _resolve_render_molecule(
-    molecule: str | PathLike | Molecule,
-    *,
-    unwrap: bool,
-    only: _AtomSelector | list[_AtomSelector] | None = None,
-    exclude: _AtomSelector | list[_AtomSelector] | None = None,
-    camera: bool = True,
-) -> Molecule:
-    """Own selected geometry; file inputs admit a camera only when requested.
-
-    Already loaded models retain their admitted axes. Rendering resolves any
-    new automatic-view request after source selection and style binding.
-    """
-    from xyzrender.api import load
-
-    mol = (
-        _prepare_model(molecule, unwrap=unwrap)
-        if isinstance(molecule, Molecule)
-        else load(molecule, unwrap=unwrap, camera=camera)
-    )
-    if only is not None or exclude is not None:
-        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
-    else:
-        mol = mol.copy()
-    # Every admitted primary node is a source here. Composition assigns fresh
-    # display-copy origins later, including for rewrapped public-helper output.
-    for data in mol.graph.nodes.values():
-        data.pop(_STYLE_SOURCE, None)
-    return mol
 
 
 def _apply_normalized_atoms(
@@ -1463,12 +1431,17 @@ def _resolve_bond_cmap(
     return read_bond_cmap(str(bond_cmap), graph)
 
 
-def _apply_reference(rmol: Molecule, cfg: RenderConfig, ref_path: Path) -> None:
-    """Load a reference view or save the current/automatic view once.
+def _apply_reference(
+    rmol: Molecule,
+    cfg: RenderConfig,
+    ref_path: Path,
+    *,
+    ref_mol: Molecule | None = None,
+) -> None:
+    """Align *rmol* to an admitted *ref_mol*, or save the current/automatic view once.
 
-    The caller owns the model/config. Fit real atoms, move every attached
-    point/direction, and consume automatic orientation. Saving preserves a
-    known view. Ensembles retain their existing molecular reference policy.
+    The caller owns the model/config and admits any existing reference file via
+    :func:`xyzrender.api.load` before calling this function.
     """
     if rmol.cell_data is not None and rmol.ensemble is None:
         msg = "--ref is not supported for periodic structures"
@@ -1479,11 +1452,12 @@ def _apply_reference(rmol: Molecule, cfg: RenderConfig, ref_path: Path) -> None:
         rmol.to_xyz(ref_path, title="xyzrender orientation reference")
         return
 
+    if ref_mol is None:
+        msg = f"Existing reference file {ref_path} must be loaded before _apply_reference()"
+        raise ValueError(msg)
+
     if rmol.oriented:
         logger.warning("ref overrides existing orientation (ref file %s exists)", ref_path)
-    from xyzrender.api import load
-
-    ref_mol = load(ref_path, quick=True)
 
     # Reference XYZ is real-only (to_xyz strips *).  Mobile graph may contain
     # * dummies — load all nodes and fit on real atoms only, but apply the
@@ -1530,23 +1504,11 @@ def _apply_reference(rmol: Molecule, cfg: RenderConfig, ref_path: Path) -> None:
     apply_view(rmol, cfg, pose, positions=all_pos)
 
 
-def _load_overlay(primary: Molecule, path: str | os.PathLike, *, ts_detect: bool = False) -> Molecule:
-    """Admit a raw overlay using only the primary's charge/spin defaults."""
-    from xyzrender.api import load
-
-    return load(
-        path,
-        charge=primary.graph.graph.get("total_charge", 0),
-        multiplicity=primary.graph.graph.get("multiplicity"),
-        ts_detect=ts_detect,
-    )
-
-
 def _apply_overlay(
     mol: Molecule,
     rmol: Molecule,
     cfg: "RenderConfig",
-    overlay: "str | os.PathLike | Molecule",
+    overlay: Molecule,
     *,
     view_pose: RigidTransform | None,
     overlay_color: str | None,
@@ -1554,7 +1516,7 @@ def _apply_overlay(
     align_atoms: "str | list[int] | None",
     has_surfaces: bool,
 ) -> Molecule:
-    """Load, align, and merge an overlay molecule onto *rmol*.
+    """Align and merge an admitted overlay molecule onto *rmol*.
 
     Consumes the resolved primary view, validates crystal/surface exclusivity,
     Kabsch-aligns the overlay, resolves any per-overlay
@@ -1571,10 +1533,7 @@ def _apply_overlay(
         msg = "overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)"
         raise ValueError(msg)
 
-    if isinstance(overlay, Molecule):
-        overlay_mol = overlay
-    else:
-        overlay_mol = _load_overlay(mol, overlay)
+    overlay_mol = overlay
     g1 = rmol.graph
     g2 = copy.deepcopy(overlay_mol.graph)
     capture_hydrogen_visibility(g2, cfg)

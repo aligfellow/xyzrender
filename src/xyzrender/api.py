@@ -60,17 +60,18 @@ from xyzrender.scene import (
     OverlayOptions,
     _apply_hull_pore_workflow,
     _apply_reference,
+    _filter_molecule_atoms,
     _finish_scene,
     _output_converter,
     _prepare_ensemble,
     _prepare_model,
     _prepare_source_style,
     _resolve_ensemble_colors,
-    _resolve_render_molecule,
     _validate_and_compute_surfaces,
     _write_output,
 )
 from xyzrender.types import (
+    _STYLE_SOURCE,
     EnsembleFrames,
     GIFResult,
     Molecule,
@@ -97,6 +98,69 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _AtomSelector = str | list[int]
+
+
+def _resolve_render_molecule(
+    molecule: str | os.PathLike | Molecule,
+    *,
+    unwrap: bool,
+    only: _AtomSelector | list[_AtomSelector] | None = None,
+    exclude: _AtomSelector | list[_AtomSelector] | None = None,
+    camera: bool = True,
+) -> Molecule:
+    """Own selected geometry; file inputs admit a camera only when requested.
+
+    Already loaded models retain their admitted axes. Rendering resolves any
+    new automatic-view request after source selection and style binding.
+    """
+    mol = (
+        _prepare_model(molecule, unwrap=unwrap)
+        if isinstance(molecule, Molecule)
+        else load(molecule, unwrap=unwrap, camera=camera)
+    )
+    if only is not None or exclude is not None:
+        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
+    else:
+        mol = mol.copy()
+    for data in mol.graph.nodes.values():
+        data.pop(_STYLE_SOURCE, None)
+    return mol
+
+
+def _load_overlay(primary: Molecule, path: str | os.PathLike, *, ts_detect: bool = False) -> Molecule:
+    """Admit a raw overlay using only the primary's charge/spin defaults."""
+    return load(
+        path,
+        charge=primary.graph.graph.get("total_charge", 0),
+        multiplicity=primary.graph.graph.get("multiplicity"),
+        ts_detect=ts_detect,
+    )
+
+
+def _admit_reference_mol(mol: Molecule, ref: str | os.PathLike | None) -> Molecule | None:
+    """Load an existing orientation reference file before pure scene assembly."""
+    if ref is None or (mol.cell_data is not None and mol.ensemble is None):
+        return None
+    ref_path = Path(ref)
+    return load(ref_path, quick=True) if ref_path.is_file() else None
+
+
+def _admit_overlay_mol(
+    mol: Molecule,
+    overlay: str | os.PathLike | Molecule | None,
+    *,
+    has_surfaces: bool,
+) -> Molecule | None:
+    """Admit a path-based overlay before pure scene assembly, preserving exclusivity errors."""
+    if overlay is None:
+        return None
+    if mol.ensemble is not None:
+        raise ValueError("ensemble cannot be combined with overlay=")
+    if mol.cell_data is not None:
+        raise ValueError("overlay= is mutually exclusive with crystal/cell display")
+    if has_surfaces:
+        raise ValueError("overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)")
+    return overlay if isinstance(overlay, Molecule) else _load_overlay(mol, overlay)
 
 
 # ---------------------------------------------------------------------------
@@ -1143,11 +1207,14 @@ def render(
         opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
     )
     has_surface = bool(active_surfaces)
+    ref_mol = _admit_reference_mol(mol, ref)
+    overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=has_surface)
     scene = _finish_scene(
         mol,
         cfg,
         detect_nci=detect_nci,
         ref=ref,
+        ref_mol=ref_mol,
         labels=labels,
         label_file=label_file,
         stereo=stereo,
@@ -1164,7 +1231,7 @@ def render(
             unwrap=unwrap,
         ),
         overlay=OverlayOptions(
-            overlay=overlay,
+            overlay=overlay_mol,
             color=overlay_color,
             opacity=opacity,
             align_atoms=align_atoms,
@@ -1755,7 +1822,7 @@ def render_gif(
 
         # Resolve the caller's reference once, before dispatching any GIF mode.
         if ref is not None:
-            _apply_reference(rmol, cfg, Path(ref))
+            _apply_reference(rmol, cfg, Path(ref), ref_mol=_admit_reference_mol(rmol, ref))
             reference_graph = None  # The explicit file view now owns the pose.
 
         if gif_trj:
@@ -1812,17 +1879,21 @@ def render_gif(
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
+    gif_has_surface = bool(mo or dens)
+    ref_mol = _admit_reference_mol(mol, ref)
+    overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=gif_has_surface)
     scene = _finish_scene(
         mol,
         cfg,
         animated=True,
         detect_nci=detect_nci,
         ref=ref,
+        ref_mol=ref_mol,
         labels=labels,
         label_file=label_file,
         stereo=stereo,
         stereo_style=stereo_style,
-        surface_active=bool(mo or dens),
+        surface_active=gif_has_surface,
         mo=mo,
         hide_metals=hide_metals,
         cell=CellOptions(
@@ -1834,7 +1905,7 @@ def render_gif(
             unwrap=unwrap,
         ),
         overlay=OverlayOptions(
-            overlay=overlay,
+            overlay=overlay_mol,
             color=overlay_color,
             opacity=opacity,
             align_atoms=align_atoms,
