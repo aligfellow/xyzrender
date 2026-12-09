@@ -458,8 +458,6 @@ class _PaintedBond:
     x2: float
     y2: float
     r_cut: float
-    ux: float
-    uy: float
     clip_id: str = ""
 
 
@@ -499,8 +497,7 @@ class _PaintContext:
     atom_material_ids: dict[tuple, str]
     atom_material_defs: list[str]
     bond_outline_layer: list[str]
-    painted_bonds: dict[int, list[tuple[_PaintedBond, bool]]]
-    vertex_clip_ids: dict[tuple[int, int, int, int], str]
+    painted_bonds: dict[int, list[_PaintedBond]]
     clip_tube_joints: bool
     bs_counter: itertools.count
     shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
@@ -844,8 +841,12 @@ def _bond_outline_stroke(
 
 
 def _stadium_cutout_d(x1: float, y1: float, x2: float, y2: float, r: float, w: int, h: int) -> str:
-    """Build an evenodd SVG cutout path: outer canvas rectangle minus a rounded stadium."""
-    outer = f"M -100,-100 H {w + 100} V {h + 100} H -100 Z"
+    """Build an evenodd SVG cutout path: outer enclosing rectangle minus a rounded stadium."""
+    ox0 = min(0.0, x1, x2) - r - 100.0
+    oy0 = min(0.0, y1, y2) - r - 100.0
+    ox1 = max(float(w), x1, x2) + r + 100.0
+    oy1 = max(float(h), y1, y2) + r + 100.0
+    outer = f"M {ox0:.1f},{oy0:.1f} H {ox1:.1f} V {oy1:.1f} H {ox0:.1f} Z"
     dx, dy = x2 - x1, y2 - y1
     length = math.hypot(dx, dy)
     if length < 1e-6:
@@ -863,49 +864,21 @@ def _stadium_cutout_d(x1: float, y1: float, x2: float, y2: float, r: float, w: i
     )
 
 
-def _joint_clip_ids(
-    ctx: _PaintContext,
-    svg: list[str],
-    ai: int,
-    aj: int,
-    lx1: float,
-    ly1: float,
-    lx2: float,
-    ly2: float,
-) -> list[str]:
+def _joint_clip_ids(ctx: _PaintContext, svg: list[str], ai: int, aj: int) -> list[str]:
     """Return lazily emitted ``<clipPath>`` IDs for already-painted adjacent solid bonds."""
-    dx, dy = lx2 - lx1, ly2 - ly1
-    length = math.hypot(dx, dy)
-    ux, uy = (dx / length, dy / length) if length > 1e-6 else (0.0, 0.0)
     clip_ids: list[str] = []
     seen: set[int] = set()
-    for atom, out_x, out_y in ((ai, ux, uy), (aj, -ux, -uy)):
-        for pb, at_start in ctx.painted_bonds.get(atom, ()):
+    for atom in (ai, aj):
+        for pb in ctx.painted_bonds.get(atom, ()):
             pid = id(pb)
             if pid in seen:
                 continue
             seen.add(pid)
-            pb_x, pb_y = (pb.ux, pb.uy) if at_start else (-pb.ux, -pb.uy)
-            # Acutely folded adjacent bonds (<45° in 2D) only mask the shared vertex disc so the
-            # foreground rim bond retains a crisp border over the receding bond behind it.
-            if out_x * pb_x + out_y * pb_y > 0.7:
-                vx, vy = (pb.x1, pb.y1) if at_start else (pb.x2, pb.y2)
-                vkey = (atom, round(vx * 10), round(vy * 10), round(pb.r_cut * 10))
-                cid = ctx.vertex_clip_ids.get(vkey)
-                if cid is None:
-                    cid = f"jv{next(ctx.bs_counter)}"
-                    ctx.vertex_clip_ids[vkey] = cid
-                    d = _stadium_cutout_d(vx, vy, vx, vy, pb.r_cut, ctx.cb_svg_w, ctx.canvas_h)
-                    svg.append(f'  <defs><clipPath id="{cid}"><path d="{d}" clip-rule="evenodd"/></clipPath></defs>')
-                clip_ids.append(cid)
-            else:
-                if not pb.clip_id:
-                    pb.clip_id = f"jc{next(ctx.bs_counter)}"
-                    d = _stadium_cutout_d(pb.x1, pb.y1, pb.x2, pb.y2, pb.r_cut, ctx.cb_svg_w, ctx.canvas_h)
-                    svg.append(
-                        f'  <defs><clipPath id="{pb.clip_id}"><path d="{d}" clip-rule="evenodd"/></clipPath></defs>'
-                    )
-                clip_ids.append(pb.clip_id)
+            if not pb.clip_id:
+                pb.clip_id = f"jc{next(ctx.bs_counter)}"
+                d = _stadium_cutout_d(pb.x1, pb.y1, pb.x2, pb.y2, pb.r_cut, ctx.cb_svg_w, ctx.canvas_h)
+                svg.append(f'  <defs><clipPath id="{pb.clip_id}"><path d="{d}" clip-rule="evenodd"/></clipPath></defs>')
+            clip_ids.append(pb.clip_id)
     return clip_ids
 
 
@@ -954,7 +927,7 @@ def _emit_bond_line(
             f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
         )
         if clip_tube:
-            cids = _joint_clip_ids(ctx, svg, ai, aj, lx1, ly1, lx2, ly2)
+            cids = _joint_clip_ids(ctx, svg, ai, aj)
             for cid in cids:
                 line = f'<g clip-path="url(#{cid})">{line.strip()}</g>'
             svg.append(f"  {line.strip()}")
@@ -1018,12 +991,9 @@ def _emit_bond_line(
         svg.append("  </g>")
 
     if ctx.clip_tube_joints and not dash and w > 0 and not op_attr:
-        dx, dy = lx2 - lx1, ly2 - ly1
-        length = math.hypot(dx, dy)
-        ux, uy = (dx / length, dy / length) if length > 1e-6 else (0.0, 0.0)
-        pb = _PaintedBond(lx1, ly1, lx2, ly2, max(0.25, 0.5 * w - 0.15), ux, uy)
-        ctx.painted_bonds.setdefault(ai, []).append((pb, True))
-        ctx.painted_bonds.setdefault(aj, []).append((pb, False))
+        pb = _PaintedBond(lx1, ly1, lx2, ly2, max(0.25, 0.5 * w - 0.15))
+        ctx.painted_bonds.setdefault(ai, []).append(pb)
+        ctx.painted_bonds.setdefault(aj, []).append(pb)
 
 
 def _paint_bond(
@@ -1191,7 +1161,7 @@ def _schedule_bonds(
                 ctx.cfg,
                 ctx.ref_scale,
                 has_solid_bond=False,
-                interlocked=ctx.cfg.atom_interlocking,
+                interlocked=ctx.cfg.atom_interlocking and bool(ctx.radii[m] > 0.0),
             )[0]
     start = ctx.pos[bi] + unit * (eff_r[bi] * 0.9)[:, None]
     end = ctx.pos[bj] - unit * (eff_r[bj] * 0.9)[:, None]
@@ -1542,7 +1512,6 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         atom_material_defs=[],
         bond_outline_layer=[],
         painted_bonds={},
-        vertex_clip_ids={},
         clip_tube_joints=False,
         bs_counter=itertools.count(),
         shade_color_cache={},
@@ -1666,13 +1635,15 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
                 cfg,
                 ref_scale,
                 has_solid_bond=False,
-                interlocked=cfg.atom_interlocking,
+                interlocked=atom_polys is not None and atom_polys[ai] is not None,
             )[0]
             > 0.0
         )
-        # Phase 1 — bond outlines behind atom disc (when this atom has a visible disc).
+        # Phase 1 — bond outlines behind atom disc (preserving skeletal single-pass rendering).
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            split_outline = fill_phase == "fill" or (ctx.clip_tube_joints and has_disc)
+            split_outline = fill_phase == "fill" or (
+                ctx.clip_tube_joints and has_disc and not battrs.config.skeletal_style
+            )
             if split_outline and battrs.outline_color and battrs.outline_width > 0:
                 _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
 
@@ -1686,6 +1657,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
                     fill_phase == "both"
                     and ctx.clip_tube_joints
                     and has_disc
+                    and not battrs.config.skeletal_style
                     and battrs.outline_color
                     and battrs.outline_width > 0
                 )

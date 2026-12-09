@@ -489,35 +489,78 @@ class TestStyleRegions:
         dark_px = int(np.sum((center_patch[:, :, 0] < 80) & (center_patch[:, :, 1] < 80)))
         assert dark_px == 0
 
-    def test_tube_foreshortened_adjacent_bond_keeps_foreground_outline(self):
-        """A deeper receding adjacent bond at a narrow (<45°) 2D fold uses a vertex-only cutout
-        so the foreground rim bond keeps its black silhouette border over the deeper bond."""
+    def test_tube_foreshortened_adjacent_bond_continuous_under_rotation(self):
+        """Rotating a foreshortened 120° joint by 0.02° across acute 2D angles must vary continuously
+        without an abrupt clipping-topology jump."""
+        import io
+
+        import networkx as nx
+        import numpy as np
+        import resvg_py
+        from PIL import Image
+
+        def _render_pose(deg_x: float) -> np.ndarray:
+            a = np.deg2rad(120.0)
+            pts = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [1.5 * np.cos(a), 1.5 * np.sin(a), 0.0]])
+            ry, rx = np.deg2rad(70.0), np.deg2rad(deg_x)
+            rot_y = np.array([[np.cos(ry), 0, np.sin(ry)], [0, 1, 0], [-np.sin(ry), 0, np.cos(ry)]])
+            rot_x = np.array([[1, 0, 0], [0, np.cos(rx), -np.sin(rx)], [0, np.sin(rx), np.cos(rx)]])
+            pts = pts @ (rot_x @ rot_y).T
+            g = nx.Graph()
+            for idx, pt in enumerate(pts):
+                g.add_node(idx, symbol="C", position=tuple(pt))
+            g.add_edge(0, 1, bond_order=1.0)
+            g.add_edge(0, 2, bond_order=1.0)
+            g.graph["aromatic_rings"] = []
+            from xyzrender.types import Molecule
+
+            svg = str(render(Molecule(graph=g), config="tube", orient=False, fog=False))
+            return np.array(
+                Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg, width=400, background="white"))).convert(
+                    "RGB"
+                )
+            )
+
+        img_a = _render_pose(6.22)
+        img_b = _render_pose(6.24)
+        black_a = (img_a[:, :, 0] < 40) & (img_a[:, :, 1] < 40) & (img_a[:, :, 2] < 40)
+        black_b = (img_b[:, :, 0] < 40) & (img_b[:, :, 1] < 40) & (img_b[:, :, 2] < 40)
+        # Black outline pixel count changes smoothly (previous dot>0.7 jump added >2,000 black pixels).
+        assert abs(int(black_b.sum()) - int(black_a.sum())) < 150
+
+    def test_skeletal_overlay_drawn_once_in_mixed_tube_scene(self):
+        """A skeletal overlay/region with outline width > 0 on a tube base must still render in one pass."""
         import networkx as nx
 
-        from xyzrender.renderer import render_svg
+        from xyzrender.config import build_config
+        from xyzrender.types import Molecule, OverlayConfig
 
-        g = nx.Graph()
-        g.add_node(0, symbol="C", position=[0.0, 0.0, 0.0])
-        g.add_node(1, symbol="C", position=[-0.12, 2.0, -2.0])
-        g.add_node(2, symbol="C", position=[0.12, 2.0, 2.0])
-        g.add_edge(0, 1, bond_order=1.0)
-        g.add_edge(0, 2, bond_order=1.0)
+        g_tube = nx.Graph()
+        g_tube.add_node(0, symbol="C", position=[-2.0, 0.0, -1.0])
+        g_tube.add_node(1, symbol="C", position=[2.0, 0.0, -1.0])
+        g_tube.add_edge(0, 1, bond_order=1.0)
+        g_tube.graph["aromatic_rings"] = []
 
-        cfg = RenderConfig(
-            atom_scale=0.0,
-            atom_stroke_width=0.0,
-            bond_width=35.0,
-            bond_outline_color="#000000",
-            bond_outline_width=3.0,
-            bond_gradient=False,
-            fog=False,
-            gradient=False,
-            auto_orient=False,
+        g_skel = nx.Graph()
+        g_skel.add_node(0, symbol="N", position=[0.0, -1.5, 1.0])
+        g_skel.add_node(1, symbol="O", position=[0.0, 1.5, 1.0])
+        g_skel.add_edge(0, 1, bond_order=1.0)
+        g_skel.graph["aromatic_rings"] = []
+
+        skel_cfg = build_config("skeletal", bond_outline_width=3.0)
+        svg = str(
+            render(
+                Molecule(graph=g_tube),
+                config="tube",
+                overlay=Molecule(graph=g_skel),
+                overlay_config=OverlayConfig(config=skel_cfg, opacity=0.3),
+                auto_align=False,
+                orient=False,
+                fog=False,
+            )
         )
-        svg = render_svg(g, cfg, _unique_ids=False)
-        # Acutely folded pair uses a vertex disc clipPath ("jv...") rather than a full-bond stadium ("jc...").
-        assert 'id="jv' in svg
-        assert 'id="jc' not in svg
+        skel_lines = [line for line in svg.split("\n") if "<line" in line and 'opacity="0.30"' in line]
+        assert len(skel_lines) == 1
 
     def test_tube_outline_covered_by_closer_atom_sphere(self):
         """A closer visible sphere (e.g. metal in mtube or unbonded marker in tube) paints cleanly
@@ -583,12 +626,12 @@ class TestStyleRegions:
 
         # Rear tube outlines precede foreground MO surface lobes (depth-interleaved <g opacity=...>).
         mol_mo = load(STRUCTURES / "caffeine_homo.cube")
-        svg_mo = str(render(mol_mo, config="tube", mo=True))
+        svg_mo = str(render(mol_mo, config="tube", mo=True, fog=False))
         mo_groups = [m.start() for m in re.finditer(r'<g opacity="0\.', svg_mo)]
-        bond_lines = [m.start() for m in re.finditer(r"<line ", svg_mo)]
+        outline_lines = [m.start() for m in re.finditer(r'<line[^>]*stroke="#000000"', svg_mo)]
         assert mo_groups
-        assert bond_lines
-        assert min(bond_lines) < max(mo_groups)
+        assert outline_lines
+        assert min(outline_lines) < max(mo_groups)
 
     def test_tube_short_foreshortened_bond_renders_valid_outline(self):
         """A short foreshortened bond (~2 px projected length) emits valid non-NaN outline lines."""
