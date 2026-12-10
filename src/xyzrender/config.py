@@ -106,6 +106,11 @@ def _merge_onto_default(overrides: dict) -> dict:
     return base
 
 
+def list_presets() -> list[str]:
+    """Return sorted names of built-in style presets (excludes ``named_colors``)."""
+    return sorted(p.stem for p in _PRESET_DIR.glob("*.json") if p.stem != "named_colors")
+
+
 def load_config(name_or_path: str | Mapping[str, Any], *, merge_defaults: bool = True) -> dict:
     """Own a preset definition from a name, JSON file or mapping.
 
