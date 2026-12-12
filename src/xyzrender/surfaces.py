@@ -59,26 +59,34 @@ def resolve_surface_nodes(
         from xyzrender.selectors import resolve_atom_indices
 
         return tuple(sorted(resolve_atom_indices(spec, graph)))
-    from xyzrender.selectors import original_index_map
+    from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
 
-    mapping = original_index_map(graph, real_atoms=True)
+    # Set-valued _xyzrender_original_index map matches resolve_atom_indices across supercell replicas
+    orig_to_nodes: dict[int, list[int]] | None = None
+    if any(_ORIGINAL_INDEX_ATTR in data for _, data in graph.nodes(data=True)):
+        orig_to_nodes = {}
+        for n, data in graph.nodes(data=True):
+            if data.get("symbol") == "*":
+                continue
+            orig = int(data.get(_ORIGINAL_INDEX_ATTR, n))
+            orig_to_nodes.setdefault(orig, []).append(n)
     resolved: list[int] = []
     for idx in spec:
         if isinstance(idx, bool) or not isinstance(idx, int) or idx < 1:
             msg = f"{what}: atom index must be an integer >= 1, got {idx!r}"
             raise ValueError(msg)
         raw = idx - 1
-        if mapping is not None:
-            if raw not in mapping:
+        if orig_to_nodes is not None:
+            nodes = orig_to_nodes.get(raw)
+            if not nodes:
                 msg = f"{what}: atom {idx} is out of range or was excluded from the render"
                 raise ValueError(msg)
-            node = mapping[raw]
+            resolved.extend(nodes)
         else:
             if raw not in graph or graph.nodes[raw].get("symbol") == "*":
                 msg = f"{what}: atom {idx} is out of range or was excluded from the render"
                 raise ValueError(msg)
-            node = raw
-        resolved.append(node)
+            resolved.append(raw)
     return tuple(sorted(set(resolved)))
 
 

@@ -835,19 +835,21 @@ def test_gif_label_header_renders_without_cairosvg(monkeypatch):
 
 def test_pore_sphere_respects_surface_style_and_outline(caffeine_mol):
     """Pore spheres respect surface_style (flat/banded/smooth) and optional surface_outline_width."""
+    from dataclasses import replace
+
     from xyzrender.renderer import render_svg
 
-    base_kw = {
-        "auto_orient": False,
-        "pore_spheres": True,
-        "pore_node_ids": [[0, 1, 2, 3]],
-        "pore_centroids": [(0.0, 0.0, 0.0)],
-        "pore_radii": [1.5],
-    }
-    svg_flat = render_svg(caffeine_mol.graph, RenderConfig(**base_kw, surface_style="flat"))
+    base_cfg = RenderConfig(
+        auto_orient=False,
+        pore_spheres=True,
+        pore_node_ids=[[0, 1, 2, 3]],
+        pore_centroids=[(0.0, 0.0, 0.0)],
+        pore_radii=[1.5],
+    )
+    svg_flat = render_svg(caffeine_mol.graph, replace(base_cfg, surface_style="flat"))
     assert "pore_" not in svg_flat
 
-    svg_default = render_svg(caffeine_mol.graph, RenderConfig(**base_kw, surface_style="banded"))
+    svg_default = render_svg(caffeine_mol.graph, replace(base_cfg, surface_style="banded"))
     assert "pore_" in svg_default
     assert "<radialGradient" in svg_default
     # Default pore spheres use the shared 3-stop sphere radialGradient (hi -> base -> lo)
@@ -855,8 +857,8 @@ def test_pore_sphere_respects_surface_style_and_outline(caffeine_mol):
 
     svg_band = render_svg(
         caffeine_mol.graph,
-        RenderConfig(
-            **base_kw,
+        replace(
+            base_cfg,
             surface_style="banded",
             surface_bands=5,
             surface_outline_width=2.0,
@@ -868,14 +870,14 @@ def test_pore_sphere_respects_surface_style_and_outline(caffeine_mol):
     assert svg_band.count("<stop offset=") >= 10
     assert 'stroke="#334455"' in svg_band
 
-    svg_cartoon = render_svg(caffeine_mol.graph, RenderConfig(**base_kw, gradient="bands", gradient_bands=4))
+    svg_cartoon = render_svg(caffeine_mol.graph, replace(base_cfg, gradient="bands", gradient_bands=4))
     assert svg_cartoon.count("<stop offset=") >= 8
 
     # Named CSS4 colour resolves cleanly in both solid and banded pore-sphere modes
     for style in ("solid", "banded"):
         svg_named = render_svg(
             caffeine_mol.graph,
-            RenderConfig(**base_kw, pore_sphere_color="gold", surface_style=style),
+            replace(base_cfg, pore_sphere_color="gold", surface_style=style),
         )
         assert 'pore_ffd700"' in svg_named
 
@@ -1228,8 +1230,9 @@ def test_ocr_audit_regression_guards(caffeine_mol, tmp_path):
             px = gif.convert("RGB").getpixel((8, 8))
             assert px != (0, 0, 0)
         gif.seek(getattr(gif, "n_frames", 1) - 1)
-        r_px, _, _ = gif.convert("RGB").getpixel((8, 8))
-        assert r_px > 180
+        last_px = gif.convert("RGB").getpixel((8, 8))
+        assert isinstance(last_px, tuple)
+        assert last_px[0] > 180
 
     # 7. Property-coloured surf respects wireframe contour style
     from xyzrender.mol_surface import build_molecular_surface, molecular_surface_svg
@@ -1301,8 +1304,10 @@ def test_esp_wireframe_contour_mesh_dot_distinct_and_pdf_safe(caffeine_dens_cube
     assert "h.1" not in svgs["contour"]
 
 
-def test_third_pass_ocr_bugfixes(caffeine_mol, caffeine_dens_cube):
+def test_surface_selectors_occlusion_simplify_and_config_validation(caffeine_mol, caffeine_dens_cube):
     """Regression tests for selector validation, scalar occlusion, RDP bisect, outline opacity, config bounds."""
+    from typing import Any, cast
+
     from xyzrender.colors import Color, surface_shading_ramp
     from xyzrender.config import build_config
     from xyzrender.contours import extract_neutral_shade_bands, simplify_loop
@@ -1311,7 +1316,8 @@ def test_third_pass_ocr_bugfixes(caffeine_mol, caffeine_dens_cube):
     from xyzrender.surfaces import resolve_surface_nodes
 
     # 1. resolve_surface_nodes validates 1-based bounds and excluded indices
-    for bad in ([0], [-1], [999], [True]):
+    bad_specs: list[Any] = [[0], [-1], [999], [True]]
+    for bad in bad_specs:
         with pytest.raises(ValueError, match="surf:"):
             resolve_surface_nodes(bad, caffeine_mol.graph)
 
@@ -1357,7 +1363,7 @@ def test_third_pass_ocr_bugfixes(caffeine_mol, caffeine_dens_cube):
     with pytest.raises(ValueError, match="surface_outline_width"):
         build_config("default", surface_outline_width=-1.0)
     with pytest.raises(ValueError, match="surface_bands"):
-        build_config("default", surface_bands=2.5)
+        build_config("default", surface_bands=cast("Any", 2.5))
 
     # 7. Schematic density outline respects surface_opacity
     dens_s = build_density_contours(caffeine_dens_cube, isovalue=0.002, color="steelblue", surface_style="schematic")
@@ -1370,7 +1376,7 @@ def test_third_pass_ocr_bugfixes(caffeine_mol, caffeine_dens_cube):
     assert 'opacity="0.380"' in svg_s
 
 
-def test_kiss_and_ocr_edge_case_regressions():
+def test_surface_edge_cases_negative_iso_bands_and_selectors():
     """Regressions for surface_bands=2, negative iso, thin MO halo, uniform strength=0, void contour & selectors."""
     import networkx as nx
 
@@ -1453,3 +1459,138 @@ def test_kiss_and_ocr_edge_case_regressions():
     recompute_surface(surf_b, g_stripped, cfg_rep, cache, prime_only=False)
     assert cfg_rep.mol_surfaces
     assert cfg_rep.mol_surfaces[0].prop_base_color != ""
+
+
+def test_gif_stitch_preserves_mid_trajectory_new_colour(tmp_path):
+    """A new atom colour appearing only in one unsampled trajectory frame must not be recoloured."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xyzrender.gif import _stitch_gif
+
+    pngs: list[bytes] = []
+    for fi in range(15):
+        im = Image.new("RGB", (64, 64), (255, 255, 255))
+        im.paste((0, 60, 220), (4 + fi * 2, 16, 20 + fi * 2, 32))
+        if fi == 7:
+            im.paste((240, 20, 20), (36, 36, 52, 52))
+        buf = BytesIO()
+        im.save(buf, format="PNG")
+        pngs.append(buf.getvalue())
+
+    out = tmp_path / "traj_color.gif"
+    _stitch_gif(pngs, str(out), fps=10)
+    with Image.open(out) as gim:
+        assert getattr(gim, "n_frames", 1) == 15
+        gim.seek(7)
+        arr = np.asarray(gim.convert("RGB"))
+        red_px = int(((arr[:, :, 0] > 200) & (arr[:, :, 1] < 60) & (arr[:, :, 2] < 60)).sum())
+        assert red_px >= 240
+
+
+def test_raycast_catches_thin_front_sheet_over_rear_block():
+    """Conservative front-voxel bracketing must never skip a 1-voxel front sheet onto a rear block."""
+    from xyzrender.contours import raycast_cube_isosurface
+    from xyzrender.cube import BOHR_TO_ANG, CubeData
+
+    nx_g, ny_g, nz_g = 15, 15, 100
+    step_bohr = 0.10 / BOHR_TO_ANG
+    dens = np.zeros((nx_g, ny_g, nz_g), dtype=np.float32)
+    dens[3:12, 3:12, 90] = 0.002
+    dens[3:12, 3:12, 40:52] = 0.010
+    z_vals = np.arange(nz_g, dtype=np.float32) * 0.10
+    esp = np.broadcast_to(z_vals[None, None, :], (nx_g, ny_g, nz_g)).astype(np.float32).copy()
+    steps = np.diag([step_bohr, step_bohr, step_bohr])
+    c_dens = CubeData(
+        atoms=[], origin=np.zeros(3), grid_shape=(nx_g, ny_g, nz_g), steps=steps, grid_data=dens, mo_index=None
+    )
+    c_esp = CubeData(
+        atoms=[], origin=np.zeros(3), grid_shape=(nx_g, ny_g, nz_g), steps=steps, grid_data=esp, mo_index=None
+    )
+    rc = raycast_cube_isosurface(c_dens, 0.001, None, None, None, esp_cube=c_esp, res=72, nz=64)
+    assert rc is not None
+    assert rc.hit.any()
+    assert rc.esp_front is not None
+    assert float(np.median(rc.z_front[rc.hit])) > 8.95
+    assert float(np.median(rc.esp_front[rc.hit])) > 8.95
+
+    # Extreme adversarial: nz=500, barely-above-iso (1.001*iso) Sheet 2 behind Sheet 1 silhouette halo
+    dens_ext = np.zeros((15, 15, 500), dtype=np.float32)
+    dens_ext[5:8, 5:8, 450] = 0.001001
+    dens_ext[3:12, 3:12, 250] = 0.001001
+    dens_ext[3:12, 3:12, 20:40] = 0.010
+    c_ext = CubeData(
+        atoms=[], origin=np.zeros(3), grid_shape=(15, 15, 500), steps=steps, grid_data=dens_ext, mo_index=None
+    )
+    rc_ext = raycast_cube_isosurface(c_ext, 0.001, None, None, None, res=60, nz=64)
+    assert rc_ext is not None
+    xs_e = np.linspace(rc_ext.x_min, rc_ext.x_max, rc_ext.resolution)
+    ys_e = np.linspace(rc_ext.y_min, rc_ext.y_max, rc_ext.resolution)
+    gx_e, gy_e = np.meshgrid(xs_e, ys_e)
+    # Interior of Sheet 2 outside Sheet 1 (x in [0.85, 1.05], y in [0.45, 0.75]) must hit Sheet 2 at z ~ 25.0 A
+    sheet2_patch = (gx_e > 0.82) & (gx_e < 1.05) & (gy_e > 0.45) & (gy_e < 0.75) & rc_ext.hit
+    assert sheet2_patch.any()
+    assert float(rc_ext.z_front[sheet2_patch].min()) > 24.95
+
+
+def test_molecular_surface_scalars_permutation_invariant():
+    """Reordering identical atoms and scalars must produce an invariant projected scalar field."""
+    from xyzrender.mol_surface import _project_25d_spheres
+
+    pos = np.array([[-0.9, 0.0, 0.0], [0.9, 0.0, 0.0]], dtype=float)
+    rad = np.array([1.7, 1.7], dtype=float)
+    sc = np.array([-1.0, 1.0], dtype=float)
+    _, _, _, _, f1 = _project_25d_spheres(pos, rad, atom_scalars=sc, grid_res=80)
+    _, _, _, _, f2 = _project_25d_spheres(pos[::-1], rad[::-1], atom_scalars=sc[::-1], grid_res=80)
+    assert f1 is not None
+    assert f2 is not None
+    assert float(np.max(np.abs(f1 - f2))) < 1e-5
+
+
+def test_resolve_surface_nodes_list_and_string_match_supercell_replicas():
+    """List and string surface selectors must select identical replica subsets on replicated crystals."""
+    import networkx as nx
+
+    from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
+    from xyzrender.surfaces import resolve_surface_nodes
+
+    g = nx.Graph()
+    g.add_node(0, symbol="C", position=(4.0, 0.0, 0.0), **{_ORIGINAL_INDEX_ATTR: 1})
+    g.add_node(1, symbol="C", position=(24.0, 0.0, 0.0), **{_ORIGINAL_INDEX_ATTR: 1})
+    assert resolve_surface_nodes("2", g) == (0, 1)
+    assert resolve_surface_nodes([2], g) == (0, 1)
+
+
+def test_clip_rule_evenodd_bare_hex_and_elongated_surf_bounds():
+    """Verify clip-rule=evenodd, bare-hex resolution, and tight loop bounds for elongated --surf."""
+    import re
+
+    import networkx as nx
+
+    from xyzrender.api import render
+    from xyzrender.mol_surface import build_molecular_surface, molecular_surface_svg
+    from xyzrender.types import Molecule
+
+    pos = np.array([[-0.9, 0.0, 0.0], [0.9, 0.0, 0.0]], dtype=float)
+    rad = np.array([1.7, 1.7], dtype=float)
+    ms_flat = build_molecular_surface(pos, rad, color="ff0000", surface_style="flat", grid_res=60)
+    svg_flat = "\n".join(molecular_surface_svg(ms_flat, 20.0, 0.0, 0.0, 300, 300))
+    assert 'fill="#ff0000"' in svg_flat
+    assert 'fill="ff0000"' not in svg_flat
+
+    ms_prop = build_molecular_surface(pos, rad, atom_scalars=np.array([-1.0, 1.0]), surface_style="banded", grid_res=60)
+    svg_prop = "\n".join(molecular_surface_svg(ms_prop, 20.0, 0.0, 0.0, 300, 300))
+    assert 'clip-rule="evenodd"' in svg_prop
+    assert '<clipPath id="' in svg_prop
+    assert 'fill-rule="evenodd"/></clipPath>' not in svg_prop
+
+    g_chain = nx.Graph()
+    for i in range(15):
+        g_chain.add_node(i, symbol="C", atomic_number=6, position=(i * 1.54, 0.0, 0.0))
+        if i > 0:
+            g_chain.add_edge(i - 1, i, bond_order=1.0)
+    svg_chain = str(render(Molecule(graph=g_chain), orient=False, surf=True))
+    m_vb = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg_chain)
+    assert m_vb is not None
+    assert int(m_vb.group(2)) < int(m_vb.group(1)) * 0.5

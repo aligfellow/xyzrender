@@ -589,7 +589,7 @@ def esp_surface_svg(
         cap = ' stroke-linecap="round"'
         lines: list[str] = [
             "  <defs>",
-            f'    <clipPath id="{cid}"><path d="{d_outer}" fill-rule="evenodd"/></clipPath>',
+            f'    <clipPath id="{cid}"><path d="{d_outer}" clip-rule="evenodd"/></clipPath>',
             "  </defs>",
             f'  <g opacity="{opacity:.3f}">',
             f'    <g clip-path="url(#{cid})">',
@@ -652,7 +652,7 @@ def esp_surface_svg(
             cid = f"esp_clip_{seq}_{i}"
             clip_ids.append(cid)
             lines.append(f'    <clipPath id="{cid}">')
-            lines.append(f'      <path d="{d}" fill-rule="evenodd"/>')
+            lines.append(f'      <path d="{d}" clip-rule="evenodd"/>')
             lines.append("    </clipPath>")
     lines.append("  </defs>")
 

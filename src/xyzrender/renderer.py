@@ -256,7 +256,11 @@ def scene_bounds(
         bounds.append(surface_bounds)
     for ms in cfg.mol_surfaces:
         if ms.lobe is not None and ms.lobe.loops:
-            bounds.append((np.array([ms.x_min, ms.y_min]), np.array([ms.x_max, ms.y_max])))
+            x0 = ms.lobe_x_min if ms.lobe_x_min is not None else ms.x_min
+            y0 = ms.lobe_y_min if ms.lobe_y_min is not None else ms.y_min
+            x1 = ms.lobe_x_max if ms.lobe_x_max is not None else ms.x_max
+            y1 = ms.lobe_y_max if ms.lobe_y_max is not None else ms.y_max
+            bounds.append((np.array([x0, y0]), np.array([x1, y1])))
     return np.array([lo for lo, _ in bounds]).min(axis=0), np.array([hi for _, hi in bounds]).max(axis=0)
 
 

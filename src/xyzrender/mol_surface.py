@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import itertools
-import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from xyzrender.colors import Color, palette_color
+from xyzrender.colors import Color, palette_color, resolve_color
 from xyzrender.contours import (
     MIN_LOOP_PERIMETER,
     SHADED_STYLES,
@@ -38,8 +37,6 @@ from xyzrender.cube import BOHR_TO_ANG, CubeData
 if TYPE_CHECKING:
     from xyzrender.types import RenderConfig
 
-logger = logging.getLogger(__name__)
-
 _MOL_SURF_SEQ = itertools.count(1)
 
 
@@ -53,6 +50,10 @@ class MolecularSurface:
     x_max: float = 0.0
     y_min: float = 0.0
     y_max: float = 0.0
+    lobe_x_min: float | None = None
+    lobe_x_max: float | None = None
+    lobe_y_min: float | None = None
+    lobe_y_max: float | None = None
     color: str = "#6898c8"
     surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "schematic" | "contour" | "dot" | "mesh"
     opacity: float = 0.65
@@ -122,8 +123,9 @@ def _project_25d_spheres(
     xs = np.linspace(x_min, x_max, grid_res, dtype=np.float32)
     ys = np.linspace(y_min, y_max, grid_res, dtype=np.float32)
 
-    order = np.argsort(positions[:, 2] + eff_r)[::-1]
-    for idx in order:
+    # Pass 1: Complete the exact front z-buffer and occupancy (commutative max -> permutation-invariant)
+    n_atoms = len(positions)
+    for idx in range(n_atoms):
         px = np.float32(positions[idx, 0])
         py = np.float32(positions[idx, 1])
         pz = np.float32(positions[idx, 2])
@@ -149,12 +151,34 @@ def _project_25d_spheres(
             patch_z[closer] = z_local[closer]
         soft = np.clip((r - np.sqrt(d2)) / np.float32(max(cell * 1.4, 0.2)), np.float32(0.0), np.float32(1.0))
         occ[r0:r1, c0:c1] = np.maximum(occ[r0:r1, c0:c1], soft)
-        if atom_scalars is not None and scalar_num is not None and scalar_wt is not None:
-            # Decay by depth behind the front z-buffer so occluded back atoms never bleed through.
-            depth_behind = np.maximum(patch_z - z_local, np.float32(0.0))
+
+    # Pass 2: Accumulate scalar property weights against the COMPLETED z-buffer (100% invariant to atom order)
+    if atom_scalars is not None and scalar_num is not None and scalar_wt is not None:
+        for idx in range(n_atoms):
+            px = np.float32(positions[idx, 0])
+            py = np.float32(positions[idx, 1])
+            pz = np.float32(positions[idx, 2])
+            r = np.float32(eff_r[idx])
+            r2 = r * r
+            c0 = max(0, int((float(px) - float(r) - x_min) / cell))
+            c1 = min(grid_res, int((float(px) + float(r) - x_min) / cell) + 2)
+            r0 = max(0, int((float(py) - float(r) - y_min) / cell))
+            r1 = min(grid_res, int((float(py) + float(r) - y_min) / cell) + 2)
+            if c0 >= c1 or r0 >= r1:
+                continue
+            dx = xs[c0:c1][None, :] - px
+            dy = ys[r0:r1][:, None] - py
+            d2 = dx * dx + dy * dy
+            inside = d2 < r2
+            if not inside.any():
+                continue
+            dz = np.sqrt(np.maximum(r2 - d2, np.float32(0.0)))
+            z_local = pz + dz
+            depth_behind = np.maximum(z_buf[r0:r1, c0:c1] - z_local, np.float32(0.0))
+            on_front = depth_behind <= np.float32(1e-4)
             w = np.where(
                 inside,
-                np.exp(-depth_behind * np.float32(1.5)) * np.where(closer, np.float32(2.0), np.float32(0.3)),
+                np.exp(-depth_behind * np.float32(1.5)) * np.where(on_front, np.float32(2.0), np.float32(0.3)),
                 np.float32(0.0),
             )
             scalar_num[r0:r1, c0:c1] += w * np.float32(atom_scalars[idx])
@@ -192,6 +216,30 @@ def _project_25d_spheres(
         scalar_smooth = np.divide(sb, sw, out=np.zeros_like(sb), where=sw > 1e-12)
 
     return (x_min, x_max, y_min, y_max), occ_smooth, z_smooth, normals, scalar_smooth
+
+
+def _tight_loop_bounds(
+    lobe: LobeContour2D | None,
+    resolution: int,
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Compute tight Angstrom XY bounds from contour loops (avoids forcing elongated molecules square)."""
+    if lobe is None or not lobe.loops or resolution <= 1:
+        return None, None, None, None
+    pts = np.vstack(lobe.loops)
+    if len(pts) == 0:
+        return None, None, None, None
+    dx = (x_max - x_min) / (resolution - 1)
+    dy = (y_max - y_min) / (resolution - 1)
+    return (
+        float(x_min + pts[:, 1].min() * dx),
+        float(x_min + pts[:, 1].max() * dx),
+        float(y_min + pts[:, 0].min() * dy),
+        float(y_min + pts[:, 0].max() * dy),
+    )
 
 
 def build_molecular_surface(
@@ -332,6 +380,9 @@ def build_molecular_surface(
                 lps = pad_and_contour(np.where(mask, z_c, z_lo - 5.0), float(thr), crop, min_perimeter=8.0, spacing=3.4)
                 lobe.mesh_iso_loops.extend(lps)
 
+    color = resolve_color(color)
+    outline_color = resolve_color(outline_color) if outline_color else ""
+    lx_min, lx_max, ly_min, ly_max = _tight_loop_bounds(lobe, grid_res, x_min, x_max, y_min, y_max)
     return MolecularSurface(
         lobe=lobe,
         resolution=grid_res,
@@ -339,6 +390,10 @@ def build_molecular_surface(
         x_max=x_max,
         y_min=y_min,
         y_max=y_max,
+        lobe_x_min=lx_min,
+        lobe_x_max=lx_max,
+        lobe_y_min=ly_min,
+        lobe_y_max=ly_max,
         color=color,
         surface_style=surface_style,
         opacity=opacity,
@@ -630,6 +685,8 @@ def project_cavity_surface(
     outline_color: str = "",
 ) -> MolecularSurface:
     """Project a precomputed :class:`CavityVolume3D` to a pure-vector shaded surface."""
+    color = resolve_color(color)
+    outline_color = resolve_color(outline_color) if outline_color else ""
     iso = 0.15
     sc = np.zeros(3) if source_center is None else np.asarray(source_center, dtype=float)
     tc = np.zeros(3) if target_center is None else np.asarray(target_center, dtype=float)
@@ -690,6 +747,7 @@ def project_cavity_surface(
             min_perimeter=6.0,
         )
         lobe.mesh_iso_loops = iso_loops
+    lx_min, lx_max, ly_min, ly_max = _tight_loop_bounds(lobe, rc.resolution, rc.x_min, rc.x_max, rc.y_min, rc.y_max)
     return MolecularSurface(
         lobe=lobe,
         resolution=rc.resolution,
@@ -697,6 +755,10 @@ def project_cavity_surface(
         x_max=rc.x_max,
         y_min=rc.y_min,
         y_max=rc.y_max,
+        lobe_x_min=lx_min,
+        lobe_x_max=lx_max,
+        lobe_y_min=ly_min,
+        lobe_y_max=ly_max,
         color=color,
         surface_style=surface_style,
         opacity=opacity,
@@ -728,7 +790,9 @@ def molecular_surface_svg(
         return []
 
     eff_out_w = surf.outline_width if outline_width is None else outline_width
-    eff_out_col = surf.outline_color if outline_color is None else outline_color
+    raw_out_col = surf.outline_color if outline_color is None else outline_color
+    eff_out_col = resolve_color(raw_out_col) if raw_out_col else ""
+    fill_hex = resolve_color(surf.color)
 
     if surf.prop_base_color:
         d_outer = combined_path_d(surf.lobe.loops, surf, scale, cx, cy, canvas_w, canvas_h)
@@ -741,7 +805,7 @@ def molecular_surface_svg(
             dash = ' stroke-dasharray="0 4.5" stroke-linecap="round"' if surf.surface_style == "dot" else ""
             lines: list[str] = [
                 "  <defs>",
-                f'    <clipPath id="{cid}"><path d="{d_outer}" fill-rule="evenodd"/></clipPath>',
+                f'    <clipPath id="{cid}"><path d="{d_outer}" clip-rule="evenodd"/></clipPath>',
                 "  </defs>",
                 f'  <g opacity="{surf.opacity:.3f}">',
                 f'    <g clip-path="url(#{cid})">',
@@ -779,12 +843,12 @@ def molecular_surface_svg(
         )
 
     # Single-colour surface delegates directly to contours.render_lobe_svg
-    out_col = eff_out_col or Color.from_str(surf.color).darken(strength=1.2).hex
+    out_col = eff_out_col or Color.from_hex(fill_hex).darken(strength=1.2).hex
     _style = "contour" if surf.surface_style == "mesh" else surf.surface_style
     return render_lobe_svg(
         surf.lobe,
         surf,
-        surf.color,
+        fill_hex,
         surf.opacity,
         scale,
         cx,

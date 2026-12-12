@@ -1270,6 +1270,86 @@ class CubeRaycast2D:
     gy: np.ndarray  # (res, res) float — world y (Å)
 
 
+def _exact_cell_first_hit(
+    vflat: np.ndarray,
+    vshape: tuple[int, int, int],
+    u0: np.ndarray,
+    v0: np.ndarray,
+    w0: np.ndarray,
+    du: np.float32,
+    dv: np.float32,
+    dw: np.float32,
+    z_in: np.ndarray,
+    z_out: np.ndarray,
+    iso32: np.float32,
+    oob_val: np.float32,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact first crossing of the trilinear cubic ``f(z) >= iso32`` on ``[z_in, z_out]`` inside one cell.
+
+    Along any line segment inside a single trilinear voxel cell, the interpolated
+    field is an exact cubic polynomial ``f(s) = a s^3 + b s^2 + c s + d`` on
+    ``s in [0, 1]``.  Evaluating its closed-form critical points (roots of
+    ``3 a s^2 + 2 b s + c = 0``) guarantees no superlevel excursion inside the
+    cell can ever be skipped, regardless of thinness or cube aspect ratio.
+    """
+    dz = z_out - z_in
+    z1 = z_in + np.float32(1.0 / 3.0) * dz
+    z2 = z_in + np.float32(2.0 / 3.0) * dz
+    f0 = _trilinear_sample_flat(vflat, vshape, u0 + z_in * du, v0 + z_in * dv, w0 + z_in * dw, oob_val)
+    f1 = _trilinear_sample_flat(vflat, vshape, u0 + z1 * du, v0 + z1 * dv, w0 + z1 * dw, oob_val)
+    f2 = _trilinear_sample_flat(vflat, vshape, u0 + z2 * du, v0 + z2 * dv, w0 + z2 * dw, oob_val)
+    f3 = _trilinear_sample_flat(vflat, vshape, u0 + z_out * du, v0 + z_out * dv, w0 + z_out * dw, oob_val)
+
+    # Exact cubic coefficients from Lagrange basis at s = 0, 1/3, 2/3, 1
+    a = np.float32(4.5) * (f3 - np.float32(3.0) * f2 + np.float32(3.0) * f1 - f0)
+    b = np.float32(4.5) * (np.float32(2.0) * f0 - np.float32(5.0) * f1 + np.float32(4.0) * f2 - f3)
+    c = np.float32(0.5) * (np.float32(-11.0) * f0 + np.float32(18.0) * f1 - np.float32(9.0) * f2 + np.float32(2.0) * f3)
+
+    disc = b * b - np.float32(3.0) * a * c
+    has_q = (np.abs(a) > np.float32(1e-12)) & (disc >= np.float32(0.0))
+    sq = np.sqrt(np.maximum(disc, np.float32(0.0)))
+    denom = np.where(has_q, np.float32(3.0) * a, np.float32(1.0))
+    r1 = np.where(has_q, (-b - sq) / denom, np.float32(-1.0))
+    r2 = np.where(has_q, (-b + sq) / denom, np.float32(-1.0))
+    is_quad = (~has_q) & (np.abs(b) > np.float32(1e-12))
+    rq = np.where(is_quad, -c / np.where(is_quad, np.float32(2.0) * b, np.float32(1.0)), np.float32(-1.0))
+    r1 = np.where(is_quad, rq, r1)
+
+    c_lo, c_hi = np.minimum(r1, r2), np.maximum(r1, r2)
+    s_c1 = np.where((c_lo > np.float32(0.0)) & (c_lo < np.float32(1.0)), c_lo, np.float32(0.5))
+    s_c2 = np.where((c_hi > np.float32(0.0)) & (c_hi < np.float32(1.0)), c_hi, np.float32(0.5))
+    fc1 = ((a * s_c1 + b) * s_c1 + c) * s_c1 + f0
+    fc2 = ((a * s_c2 + b) * s_c2 + c) * s_c2 + f0
+
+    f_max = np.maximum(np.maximum(f0, f3), np.maximum(fc1, fc2))
+    hit = f_max >= iso32
+    z_hit = np.full_like(f0, np.nan)
+    if not hit.any():
+        return hit, z_hit, f_max
+
+    h_idx = np.nonzero(hit)[0]
+    ah, bh, ch, dh = a[h_idx], b[h_idx], c[h_idx], f0[h_idx]
+    f0h, f1h, f2h, f3h = f0[h_idx], fc1[h_idx], fc2[h_idx], f3[h_idx]
+    s1h, s2h = s_c1[h_idx], s_c2[h_idx]
+
+    at0 = f0h >= iso32
+    in1 = (~at0) & (f1h >= iso32)
+    in2 = (~at0) & (~in1) & (f2h >= iso32)
+    in3 = (~at0) & (~in1) & (~in2) & (f3h >= iso32)
+    sa = np.where(in1, np.float32(0.0), np.where(in2, s1h, np.where(in3, s2h, np.float32(0.0))))
+    sb = np.where(in1, s1h, np.where(in2, s2h, np.where(in3, np.float32(1.0), np.float32(0.0))))
+    # 7 iterations of pure polynomial bisection (no 3D memory lookups, <0.008 voxel precision)
+    for _ in range(7):
+        sm = np.float32(0.5) * (sa + sb)
+        fm = ((ah * sm + bh) * sm + ch) * sm + dh
+        above = fm >= iso32
+        sb = np.where(above, sm, sb)
+        sa = np.where(above, sa, sm)
+    s_res = np.where(at0, np.float32(0.0), np.float32(0.5) * (sa + sb))
+    z_hit[h_idx] = z_in[h_idx] + s_res * dz[h_idx]
+    return hit, z_hit, f_max
+
+
 def raycast_cube_isosurface(
     dens_cube: CubeData,
     isovalue: float,
@@ -1287,17 +1367,21 @@ def raycast_cube_isosurface(
     nz: int = 64,
     fixed_bounds: tuple[float, float, float, float] | None = None,
 ) -> CubeRaycast2D | None:
-    """March orthographic rays front-to-back through a 3D cube for exact front-surface geometry.
+    """March orthographic rays front-to-back through a 3D cube via exact active-cell 3D DDA.
 
-    Uses float32 flat-stride trilinear interpolation over only the active-voxel
-    XY footprint (~50-75 ms on an 80³ cube) while giving exact front-most
-    ``z_front``, exact outward front normals (zero back-face contamination),
-    exact chord ``thickness``, and exact quantitative ``esp_front``.
+    Uses a conservative 3D active-cell mask (trilinear maximum principle: a cell
+    can cross ``isovalue`` only if at least one of its 8 corners is ``>= isovalue``),
+    Amanatides-Woo voxel-face traversal, and closed-form cubic root bracketing
+    inside active cells so thin front sheets can never be skipped at any cube size
+    or rotation angle.
     """
     from xyzrender.utils import transform_points
 
+    _ = nz  # retained for signature compatibility; 3D DDA never caps z traversal
     vol = vol_override if vol_override is not None else dens_cube.grid_data
     vflat, vshape = _as_f32_flat(vol)
+    if vshape[0] < 2 or vshape[1] < 2 or vshape[2] < 2:
+        return None
     vol32 = vflat.reshape(vshape)
     iso32 = np.float32(isovalue)
     v_min = float(vflat.min()) if vflat.size else 0.0
@@ -1313,20 +1397,37 @@ def raycast_cube_isosurface(
         ac = np.zeros(3, dtype=float) if atom_centroid is None else np.asarray(atom_centroid, dtype=float)
         tc = np.zeros(3, dtype=float) if target_centroid is None else np.asarray(target_centroid, dtype=float)
 
+    above_v = vol32 >= iso32
     if active_pts_rot is not None:
         if len(active_pts_rot) == 0:
             return None
         pts_rot = active_pts_rot
     else:
-        active = np.argwhere(vol32 >= iso32)
+        active = np.argwhere(above_v)
         if active.size == 0:
             return None
         pts_rot = transform_points((dens_cube.origin + active @ dens_cube.steps) * BOHR_TO_ANG, r_mat, ac, tc)
-    vox_ang = float(np.linalg.norm(dens_cube.steps, axis=1).max()) * BOHR_TO_ANG
-    z_pad = max(0.35, min(0.8, 2.0 * vox_ang))
-    z_min = float(pts_rot[:, 2].min()) - z_pad
-    z_max = float(pts_rot[:, 2].max()) + z_pad
 
+    nx_c, ny_c, nz_c = vshape[0] - 1, vshape[1] - 1, vshape[2] - 1
+    cell_active = (
+        above_v[:-1, :-1, :-1]
+        | above_v[1:, :-1, :-1]
+        | above_v[:-1, 1:, :-1]
+        | above_v[1:, 1:, :-1]
+        | above_v[:-1, :-1, 1:]
+        | above_v[1:, :-1, 1:]
+        | above_v[:-1, 1:, 1:]
+        | above_v[1:, 1:, 1:]
+    )
+    ca_idx = np.argwhere(cell_active)
+    if ca_idx.size == 0:
+        return None
+    ca_flat = np.ascontiguousarray(cell_active).ravel()
+    cs0, cs1 = ny_c * nz_c, nz_c
+    lo_c = ca_idx.min(axis=0).astype(np.float32)
+    hi_c = (ca_idx.max(axis=0) + 1).astype(np.float32)
+
+    vox_ang = float(np.linalg.norm(dens_cube.steps, axis=1).max()) * BOHR_TO_ANG
     if fixed_bounds is not None:
         x_min, x_max, y_min, y_max = fixed_bounds
     else:
@@ -1344,15 +1445,10 @@ def raycast_cube_isosurface(
     xs = np.linspace(x_min, x_max, res, dtype=np.float32)
     ys = np.linspace(y_min, y_max, res, dtype=np.float32)
     gx, gy = np.meshgrid(xs, ys)
-    # Adaptive z-step count: >= 2.2 samples per voxel along z, capped at nz
-    n_steps = min(nz, max(16, int(np.ceil((z_max - z_min) / max(0.45 * vox_ang, 1e-3))) + 1))
-    zs = np.linspace(z_max, z_min, n_steps, dtype=np.float32)
 
     # Dilated 2D active-pixel mask cropped strictly to the active voxel bounding box (~15x faster for small lobes)
     ax_i = np.clip(((pts_rot[:, 0] - x_min) / span * (res - 1)).astype(int), 0, res - 1)
     ay_i = np.clip(((pts_rot[:, 1] - y_min) / span * (res - 1)).astype(int), 0, res - 1)
-    # Dilate by at least one physical voxel width so coarse SDF cubes never develop pixel gaps;
-    # scale threshold inversely with sigma^2 so peak impulse 1/(2*pi*sigma^2) never drops below it.
     roi_sigma = min(max(2.0, vox_ang / span * res * 0.95), 14.0)
     roi_thresh = np.float32(0.125 / (2.0 * np.pi * roi_sigma * roi_sigma))
     roi_pad = int(4 * roi_sigma + 0.5) + 1
@@ -1378,40 +1474,130 @@ def raycast_cube_isosurface(
     v0 = px_r * mat[0, 1] + py_r * mat[1, 1] + offset[1]
     w0 = px_r * mat[0, 2] + py_r * mat[1, 2] + offset[2]
     du_dz, dv_dz, dw_dz = mat[2, 0], mat[2, 1], mat[2, 2]
+    du, dv, dw = -du_dz, -dv_dz, -dw_dz  # grid velocity as rays march front-to-back (+s = -z)
 
+    # Exact ray-AABB slab intersection with active-cell box [lo_c, hi_c] in camera z
     n_pix = ry.size
+    z_enter = np.full(n_pix, np.inf, dtype=np.float32)
+    z_exit = np.full(n_pix, -np.inf, dtype=np.float32)
+    valid_ray = np.ones(n_pix, dtype=bool)
+    for p0_a, d_a, lo_a, hi_a in (
+        (u0, du_dz, lo_c[0], hi_c[0]),
+        (v0, dv_dz, lo_c[1], hi_c[1]),
+        (w0, dw_dz, lo_c[2], hi_c[2]),
+    ):
+        if abs(float(d_a)) < 1e-8:
+            valid_ray &= (p0_a >= lo_a) & (p0_a <= hi_a)
+        else:
+            za = (lo_a - p0_a) / d_a
+            zb = (hi_a - p0_a) / d_a
+            z_enter = np.minimum(z_enter, np.maximum(za, zb))
+            z_exit = np.maximum(z_exit, np.minimum(za, zb))
+    valid_ray &= z_enter >= z_exit
+
     hit_r = np.zeros(n_pix, dtype=bool)
     zf_r = np.full(n_pix, np.nan, dtype=np.float32)
     zb_r = np.full(n_pix, np.nan, dtype=np.float32)
     mv_r = np.full(n_pix, oob_val, dtype=np.float32)
-    prev_val = np.full(n_pix, oob_val, dtype=np.float32)
-    prev_z = np.float32(zs[0])
-    dz_step = np.float32(zs[1] - zs[0]) if n_steps > 1 else np.float32(0.0)
-    step_u, step_v, step_w = dz_step * du_dz, dz_step * dv_dz, dz_step * dw_dz
-    u_cur = u0 + prev_z * du_dz
-    v_cur = v0 + prev_z * dv_dz
-    w_cur = w0 + prev_z * dw_dz
 
-    for idx_z, z_val in enumerate(zs):
-        val = _trilinear_sample_flat(vflat, vshape, u_cur, v_cur, w_cur, oob_val)
-        np.maximum(mv_r, val, out=mv_r)
-        above = val >= iso32
-        first = (~hit_r) & above
-        if first.any():
-            if idx_z == 0:
-                zf_r[first] = z_val
-            else:
-                dv_s = val[first] - prev_val[first]
-                t = np.clip(np.where(np.abs(dv_s) > 1e-12, (iso32 - prev_val[first]) / dv_s, 0.5), 0.0, 1.0)
-                zf_r[first] = prev_z + t * (z_val - prev_z)
-            hit_r |= first
-        if above.any():
-            zb_r[above] = z_val
-        prev_val = val
-        prev_z = z_val
-        u_cur += step_u
-        v_cur += step_v
-        w_cur += step_w
+    if valid_ray.any():
+        idx_a = np.nonzero(valid_ray)[0]
+        eps = np.float32(1e-5)
+        z_start = z_enter[idx_a]
+        z_end = z_exit[idx_a]
+        u_a, v_a, w_a = u0[idx_a], v0[idx_a], w0[idx_a]
+        z_nudge = z_start - eps * np.maximum(z_start - z_end, np.float32(1.0)) * np.float32(0.01)
+        iu = np.floor(np.clip(u_a + z_nudge * du_dz, lo_c[0], hi_c[0] - eps)).astype(np.int32)
+        iv = np.floor(np.clip(v_a + z_nudge * dv_dz, lo_c[1], hi_c[1] - eps)).astype(np.int32)
+        iw = np.floor(np.clip(w_a + z_nudge * dw_dz, lo_c[2], hi_c[2] - eps)).astype(np.int32)
+
+        su = 1 if float(du) > 1e-8 else (-1 if float(du) < -1e-8 else 0)
+        sv = 1 if float(dv) > 1e-8 else (-1 if float(dv) < -1e-8 else 0)
+        sw = 1 if float(dw) > 1e-8 else (-1 if float(dw) < -1e-8 else 0)
+
+        def _init_dda_axis(p_a: np.ndarray, d_s: np.float32, ic: np.ndarray, step_i: int):
+            if step_i == 0:
+                return np.full_like(p_a, np.inf), np.float32(np.inf)
+            nxt = (ic + (1 if step_i > 0 else 0)).astype(np.float32)
+            z_nxt = (p_a - nxt) / d_s
+            return np.maximum(z_start - z_nxt, np.float32(0.0)).astype(np.float32), np.float32(1.0 / abs(float(d_s)))
+
+        t_max_u, d_tu = _init_dda_axis(u_a, du, iu, su)
+        t_max_v, d_tv = _init_dda_axis(v_a, dv, iv, sv)
+        t_max_w, d_tw = _init_dda_axis(w_a, dw, iw, sw)
+
+        s_cur = np.zeros(idx_a.size, dtype=np.float32)
+        s_max = np.maximum(z_start - z_end, np.float32(0.0)).astype(np.float32)
+        max_dda = int((hi_c - lo_c).sum()) + 4
+        alive = np.ones(idx_a.size, dtype=bool)
+
+        for _ in range(max_dda):
+            if not alive.any():
+                break
+            s_next = np.minimum(np.minimum(t_max_u, t_max_v), np.minimum(t_max_w, s_max))
+            in_grid = alive & (iu >= 0) & (iu < nx_c) & (iv >= 0) & (iv < ny_c) & (iw >= 0) & (iw < nz_c)
+            if in_grid.any():
+                ig = np.nonzero(in_grid)[0]
+                is_act = ca_flat[iu[ig] * cs0 + iv[ig] * cs1 + iw[ig]]
+                if is_act.any():
+                    ac_loc = ig[is_act]
+                    g_ids = idx_a[ac_loc]
+                    z_in_c = z_start[ac_loc] - s_cur[ac_loc]
+                    z_out_c = z_start[ac_loc] - s_next[ac_loc]
+                    unhit_m = ~hit_r[g_ids]
+                    if unhit_m.any():
+                        ac_u = ac_loc[unhit_m]
+                        g_u = g_ids[unhit_m]
+                        h_c, zh_c, fm_c = _exact_cell_first_hit(
+                            vflat,
+                            vshape,
+                            u_a[ac_u],
+                            v_a[ac_u],
+                            w_a[ac_u],
+                            du_dz,
+                            dv_dz,
+                            dw_dz,
+                            z_in_c[unhit_m],
+                            z_out_c[unhit_m],
+                            iso32,
+                            oob_val,
+                        )
+                        mv_r[g_u] = np.maximum(mv_r[g_u], fm_c)
+                        if h_c.any():
+                            hg = g_u[h_c]
+                            hit_r[hg] = True
+                            zf_r[hg] = zh_c[h_c]
+                            zb_r[hg] = z_out_c[unhit_m][h_c]
+                    hit_m = ~unhit_m
+                    if hit_m.any():
+                        # Already-hit rays only need cheap midpoint sample for max_val and z_back
+                        ac_h = ac_loc[hit_m]
+                        g_h = g_ids[hit_m]
+                        zm = np.float32(0.5) * (z_in_c[hit_m] + z_out_c[hit_m])
+                        vm = _trilinear_sample_flat(
+                            vflat,
+                            vshape,
+                            u_a[ac_h] + zm * du_dz,
+                            v_a[ac_h] + zm * dv_dz,
+                            w_a[ac_h] + zm * dw_dz,
+                            oob_val,
+                        )
+                        mv_r[g_h] = np.maximum(mv_r[g_h], vm)
+                        ab_h = vm >= iso32
+                        if ab_h.any():
+                            zb_r[g_h[ab_h]] = z_out_c[hit_m][ab_h]
+
+            adv_u = alive & (t_max_u <= t_max_v) & (t_max_u <= t_max_w)
+            adv_v = alive & (~adv_u) & (t_max_v <= t_max_w)
+            adv_w = alive & (~adv_u) & (~adv_v)
+            s_cur = s_next
+            iu = np.where(adv_u, iu + su, iu)
+            t_max_u = np.where(adv_u, t_max_u + d_tu, t_max_u)
+            iv = np.where(adv_v, iv + sv, iv)
+            t_max_v = np.where(adv_v, t_max_v + d_tv, t_max_v)
+            iw = np.where(adv_w, iw + sw, iw)
+            t_max_w = np.where(adv_w, t_max_w + d_tw, t_max_w)
+            alive &= (s_cur < s_max - eps) & (iu >= 0) & (iu < nx_c) & (iv >= 0) & (iv < ny_c) & (iw >= 0) & (iw < nz_c)
 
     hit = np.zeros((res, res), dtype=bool)
     z_front = np.full((res, res), np.nan, dtype=np.float32)
@@ -1599,7 +1785,7 @@ def render_clipped_bands_svg(
     """Emit a clipped ``<g>`` of filled contour/shade ``<path>`` layers with optional outline."""
     lines = [
         "  <defs>",
-        f'    <clipPath id="{clip_id}"><path d="{d_outer}" fill-rule="evenodd"/></clipPath>',
+        f'    <clipPath id="{clip_id}"><path d="{d_outer}" clip-rule="evenodd"/></clipPath>',
         "  </defs>",
         f'  <g opacity="{opacity:.3f}">',
         f'    <g clip-path="url(#{clip_id})" fill-rule="evenodd" stroke="none">',

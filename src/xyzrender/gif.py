@@ -1068,10 +1068,6 @@ def _parallel_render(
     start_method = multiprocessing.get_start_method()
     main_path = getattr(sys.modules["__main__"], "__file__", None)
     inline = start_method in ("spawn", "forkserver") and main_path and not Path(main_path).is_file()
-    if not inline and start_method == "forkserver":
-        # Preload heavy read-only modules once in the clean forkserver daemon so workers
-        # skip per-call re-imports without ever forcing unsafe fork() in the parent.
-        multiprocessing.set_forkserver_preload(["numpy", "xyzrender.gif", "xyzrender.renderer", "xyzrender.export"])
     n_workers = min(total, multiprocessing.cpu_count()) or 1
     with TemporaryDirectory(prefix="xyzrender-frames-") as spool_dir:
         bound_worker = partial(worker, spool_dir=spool_dir)
@@ -1283,13 +1279,7 @@ def _render_frames(
 
 
 def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
-    """Stitch PNG frames into an animated GIF.
-
-    Opaque GIFs use a shared 128-colour global palette with dithering disabled
-    and dirty-bbox cropping (``disposal=1, optimize=False``) to avoid
-    Floyd-Steinberg speckle, palette shimmer, and redundant full-canvas LZW
-    encoding.  Transparent GIFs retain RGBA quantization.
-    """
+    """Stitch PNG frames into an animated GIF."""
     try:
         from PIL import Image
     except ImportError:
@@ -1301,76 +1291,6 @@ def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
 
     duration = int(1000 / fps)
     logger.debug("Stitching %d frames at %d fps (%d ms/frame)", len(pngs), fps, duration)
-
-    def _frame_is_opaque(im) -> bool:
-        if im.mode == "RGB":
-            return True
-        if im.mode == "RGBA":
-            return im.getchannel("A").getextrema()[0] == 255
-        return im.convert("RGBA").getchannel("A").getextrema()[0] == 255
-
-    class _TransparentFrameError(Exception):
-        """Internal sentinel to fall back to RGBA GIF when a non-sampled frame has alpha."""
-
-    # Sample up to 6 frames once to check opacity and build the shared global palette
-    n_frames = len(pngs)
-    n_sample = min(n_frames, 6)
-    sample_idxs = [0] if n_sample == 1 else [round(i * (n_frames - 1) / (n_sample - 1)) for i in range(n_sample)]
-    all_sampled_opaque = True
-    atlas = None
-    sw = sh = 0
-    for idx, fi in enumerate(sample_idxs):
-        with Image.open(BytesIO(pngs[fi])) as im:
-            if not _frame_is_opaque(im):
-                all_sampled_opaque = False
-                break
-            rgb = im if im.mode == "RGB" else im.convert("RGB")
-            if atlas is None:
-                sw, sh = rgb.size
-                atlas = Image.new("RGB", (sw, sh * len(sample_idxs)))
-            atlas.paste(rgb, (0, idx * sh))
-
-    if all_sampled_opaque and atlas is not None:
-        pal_img = atlas.quantize(colors=128, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-        del atlas
-        # Replace FASTOCTREE zero-padded unused slots within the actual palette size so
-        # unsampled frames never snap to black while keeping the 7-bit 128-colour GCT/LZW table.
-        pal = pal_img.getpalette()
-        if pal is not None:
-            n_pal = len(pal) // 3
-            hist = pal_img.histogram()[:n_pal]
-            active_idx = next((idx for idx, count in enumerate(hist) if count > 0), None)
-            if active_idx is not None:
-                ar, ag, ab = pal[active_idx * 3 : active_idx * 3 + 3]
-                if any(count == 0 for count in hist):
-                    for idx, count in enumerate(hist):
-                        if count == 0:
-                            pal[idx * 3 : idx * 3 + 3] = [ar, ag, ab]
-                    pal_img.putpalette(pal)
-
-        def _quantize_frame(png_data: bytes):
-            with Image.open(BytesIO(png_data)) as im:
-                if not _frame_is_opaque(im):
-                    raise _TransparentFrameError
-                rgb = im if im.mode == "RGB" else im.convert("RGB")
-                return rgb.quantize(palette=pal_img, dither=Image.Dither.NONE)
-
-        try:
-            first_q = _quantize_frame(pngs[0])
-            # disposal=1 + optimize=False crops every opaque frame to its exact dirty bounding box
-            # without Pillow's slow Python pixel-transparency pass that fragments LZW runs.
-            first_q.save(
-                output,
-                save_all=True,
-                append_images=(_quantize_frame(p) for p in pngs[1:]),
-                duration=duration,
-                loop=0,
-                disposal=1,
-                optimize=False,
-            )
-            return
-        except _TransparentFrameError:
-            pass
 
     def _rgba_frame(png_data: bytes):
         with Image.open(BytesIO(png_data)) as im:
