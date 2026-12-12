@@ -465,12 +465,13 @@ def ring_fingerprint(
 def _ring_colors(
     subsets: list[list[int]],
     graph: nx.Graph | None = None,
-    palette: list[str] | None = None,
+    palette: str | list[str] | None = None,
     *,
     mode: str = "type",
 ) -> list[str]:
     """Map ring subsets to hex colours via fingerprint."""
-    pal = palette or ["steelblue", "firebrick", "mediumseagreen", "mediumpurple", "darkgoldenrod", "cadetblue"]
+    from xyzrender.colors import discrete_palette
+
     # For "env" mode: precompute atoms shared between rings.
     shared: set[int] | None = None
     if mode == "env":
@@ -482,7 +483,8 @@ def _ring_colors(
         shared = {a for a, c in atom_counts.items() if c > 1}
     fps = [ring_fingerprint(s, graph, mode=mode, shared_atoms=shared) for s in subsets]
     unique_fps = sorted(set(fps))
-    fp_map = {fp: pal[i % len(pal)] for i, fp in enumerate(unique_fps)}
+    pal = discrete_palette(palette, max(len(unique_fps), 1))
+    fp_map = dict(zip(unique_fps, pal, strict=False))
     return [fp_map[fp] for fp in fps]
 
 
@@ -573,14 +575,14 @@ def resolve_hull_metals(graph: nx.Graph) -> list[list[int]]:
 def _metal_shell_colors(
     subsets: list[list[int]],
     graph: nx.Graph | None = None,
-    palette: list[str] | None = None,
+    palette: str | list[str] | None = None,
 ) -> list[str]:
     """Map metal-shell subsets to colours (CPK of the central metal when known)."""
     from xyzgraph import DATA
 
-    from xyzrender.colors import get_color
+    from xyzrender.colors import discrete_palette, get_color
 
-    pal = palette or ["steelblue", "firebrick", "mediumseagreen", "mediumpurple", "darkgoldenrod", "cadetblue"]
+    pal = discrete_palette(palette, max(len(subsets), 1))
     shell_to_sym: dict[frozenset[int], str] = {}
     if graph is not None:
         for nid, data in graph.nodes(data=True):
