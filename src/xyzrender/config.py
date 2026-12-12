@@ -226,6 +226,7 @@ def _render_config_fields(config_data: dict) -> dict:
         "bond_outline_color",
         "vdw_outline_color",
         "mo_outline_color",
+        "surface_outline_color",
         "ts_color",
         "nci_color",
         "atom_stroke_color",
@@ -236,6 +237,9 @@ def _render_config_fields(config_data: dict) -> dict:
         "mo_pos_color",
         "mo_neg_color",
         "dens_color",
+        "surf_color",
+        "void_color",
+        "pore_sphere_color",
         "mol_color",
         "vector_color",
     )
@@ -281,10 +285,28 @@ def _render_config_fields(config_data: dict) -> dict:
     if "radius_scale" in merged and isinstance(merged["radius_scale"], dict):
         merged["radius_scale"] = [(sel, factor) for sel, factor in merged["radius_scale"].items()]
 
-    # Validate surface_style
-    if "surface_style" in merged and merged["surface_style"] not in ("solid", "mesh", "contour", "dot"):
-        msg = f"Invalid surface_style: {merged['surface_style']!r} (must be 'solid', 'mesh', 'contour', or 'dot')"
+    # Validate surface_style and surface_bands
+    _valid_surface_styles = ("banded", "smooth", "flat", "schematic", "mesh", "contour", "dot")
+    if merged.get("surface_style") == "solid":
+        logger.warning("surface_style='solid' is deprecated; use 'banded' (default), 'flat', or 'schematic' instead")
+        merged["surface_style"] = "schematic"
+    if "surface_style" in merged and merged["surface_style"] not in _valid_surface_styles:
+        msg = f"Invalid surface_style: {merged['surface_style']!r} (must be one of {', '.join(_valid_surface_styles)})"
         raise ValueError(msg)
+    if "surface_bands" in merged and merged["surface_bands"] is not None:
+        sb = merged["surface_bands"]
+        if isinstance(sb, bool) or not isinstance(sb, int) or sb < 2:
+            raise ValueError("surface_bands must be an integer >= 2")
+    if "surface_gradient_strength" in merged and merged["surface_gradient_strength"] < 0:
+        raise ValueError("surface_gradient_strength must be >= 0")
+    if "surface_outline_width" in merged and merged["surface_outline_width"] < 0:
+        raise ValueError("surface_outline_width must be >= 0")
+    if "surf_layer" in merged and merged["surf_layer"] not in ("front", "back"):
+        raise ValueError("surf_layer must be one of front, back")
+    if "surf_probe" in merged and merged["surf_probe"] < 0:
+        raise ValueError("surf_probe must be >= 0")
+    if "void_probe" in merged and merged["void_probe"] is not None and merged["void_probe"] <= 0:
+        raise ValueError("void_probe must be > 0")
     if "glow_strength" in merged and merged["glow_strength"] < 0:
         raise ValueError("glow_strength must be >= 0")
 
@@ -311,6 +333,7 @@ def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -
     cfg.cell_data = deepcopy(cfg.cell_data)
     cfg.annotations = list(cfg.annotations)
     cfg.style_regions = list(cfg.style_regions)
+    cfg.mol_surfaces = list(cfg.mol_surfaces)
     cfg.overlay = copy(cfg.overlay)
     return cfg
 
@@ -406,6 +429,15 @@ def build_config(
     glow_strength: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
     surface_style: str | None = None,
+    surface_bands: int | None = None,
+    surface_gradient_strength: float | None = None,
+    surface_outline_width: float | None = None,
+    surface_outline_color: str | None = None,
+    surf_color: str | None = None,
+    surf_probe: float | None = None,
+    surf_layer: str | None = None,
+    void_color: str | None = None,
+    void_probe: float | None = None,
 ) -> RenderConfig:
     """Build a :class:`~xyzrender.types.RenderConfig` from a preset and style kwargs.
 
@@ -524,6 +556,15 @@ def build_config(
         "glow_strength": glow_strength,
         "radius_scale": radius_scale,
         "surface_style": surface_style,
+        "surface_bands": surface_bands,
+        "surface_gradient_strength": surface_gradient_strength,
+        "surface_outline_width": surface_outline_width,
+        "surface_outline_color": surface_outline_color,
+        "surf_color": surf_color,
+        "surf_probe": surf_probe,
+        "surf_layer": surf_layer,
+        "void_color": void_color,
+        "void_probe": void_probe,
     }
     if bond_color is not None and bond_color_by_element is None:
         overrides["bond_color_by_element"] = False

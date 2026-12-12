@@ -121,8 +121,15 @@ Surfaces:
   --nci-surf CUBE         Interaction surface cube (auto low_field / high_field)
   --iso F                 Isovalue — MO: 0.05, dens: 0.001; tune per cube for interaction surfaces:
                           NCIPLOT RDG: 0.3, IGMH δg_inter: 0.005, IGMH δg_intra: 0.05-0.3
+  --surf [ATOMS]          Smooth external molecular surface (all or selected atoms)
+  --void [ATOMS]          3D enclosed internal void volume (all or host atoms)
   --hull [INDICES]        Convex hull (all / "rings" / "metals" / atom subsets)
-  --surface-style STYLE   solid, mesh, contour, dot
+  --surface-style STYLE   banded (default), smooth, flat, schematic, mesh, contour, dot
+  --surface-bands N       Shading band count or legacy ring count (>= 2)
+  --surface-gradient-strength F
+                          Surface shading contrast strength (0 = flat, default: 1.25)
+  --surface-outline-width [PX]
+                          Optional outline width across MO/dens/ESP/surf/void/pores/NCI
 
 Overlay / Ensemble:
   --overlay FILE          Overlay molecule (Kabsch/MCS aligned)
@@ -418,10 +425,72 @@ def main() -> None:
     surf_g.add_argument("--opacity", type=float, default=None, help="Surface opacity (default: 1.0, >1 boosts)")
     surf_g.add_argument(
         "--surface-style",
-        choices=["solid", "mesh", "contour", "dot"],
         default=None,
+        metavar="STYLE",
         dest="surface_style",
-        help="Surface rendering style: solid (default), mesh (wireframe grid), contour, dot",
+        help="Surface style: banded (default), smooth, flat, schematic (fading dens/ESP rings), mesh, contour, dot",
+    )
+    surf_g.add_argument(
+        "--surface-bands",
+        type=int,
+        default=None,
+        dest="surface_bands",
+        help="Number of shading bands (banded/smooth) or contour rings (stylised dens/ESP); must be >= 2",
+    )
+    surf_g.add_argument(
+        "--surface-gradient-strength",
+        type=float,
+        default=None,
+        dest="surface_gradient_strength",
+        help="Shading contrast strength for surfaces (default: 1.25; 0 = flat, higher = deeper contrast)",
+    )
+    surf_g.add_argument(
+        "--surface-outline-width",
+        type=float,
+        nargs="?",
+        const=2.0,
+        default=None,
+        dest="surface_outline_width",
+        help="Outline width in px across MO, density, ESP, surf, void, pores, and NCI (bare flag = 2.0; 0 = off)",
+    )
+    surf_g.add_argument(
+        "--surface-outline-color",
+        default=None,
+        dest="surface_outline_color",
+        help="Surface outline color (hex or named; default: black)",
+    )
+    surf_g.add_argument(
+        "--surf",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="ATOMS",
+        help="Smooth external molecular surface (bare = all atoms, or selector e.g. '1-138', '84-165')",
+    )
+    surf_g.add_argument("--surf-color", default=None, help="External surface color (hex or named; default: steelblue)")
+    surf_g.add_argument(
+        "--surf-probe", type=float, default=None, help="External surface probe radius in Å (default: 1.4)"
+    )
+    surf_g.add_argument(
+        "--surf-layer",
+        choices=["front", "back"],
+        default=None,
+        help="External surface depth layer: front (default) or back",
+    )
+    surf_g.add_argument(
+        "--void",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="ATOMS",
+        help="3D rolling-ball enclosed internal void surface (bare = all atoms, or host selector e.g. '1-138')",
+    )
+    surf_g.add_argument("--void-color", default=None, help="Internal void surface color (hex or named; default: peru)")
+    surf_g.add_argument(
+        "--void-probe",
+        type=float,
+        default=None,
+        help="Manual rolling-ball probe radius in Å for --void (default: auto critical window radius)",
     )
     surf_g.add_argument(
         "--hull",
@@ -1359,6 +1428,17 @@ def main() -> None:
         "flat_mo": args.flat_mo,
         "dens_color": args.dens_color,
         "surface_style": args.surface_style,
+        "surface_bands": args.surface_bands,
+        "surface_gradient_strength": args.surface_gradient_strength,
+        "surface_outline_width": args.surface_outline_width,
+        "surface_outline_color": args.surface_outline_color,
+        "surf": True if args.surf == "" else args.surf,
+        "surf_color": args.surf_color,
+        "surf_probe": args.surf_probe,
+        "surf_layer": args.surf_layer,
+        "void": True if args.void == "" else args.void,
+        "void_color": args.void_color,
+        "void_probe": args.void_probe,
         "opacity": args.opacity,
         "overlay": args.overlay,
         "overlay_color": args.overlay_color,
@@ -1402,6 +1482,7 @@ def main() -> None:
                 animation_mol,
                 **common,
                 **motion,
+                esp=args.esp,
                 diffuse_frames=args.diffuse_frames,
                 diffuse_noise=args.diffuse_noise,
                 diffuse_bonds=args.diffuse_bonds,

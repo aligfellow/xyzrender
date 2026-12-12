@@ -900,6 +900,17 @@ def render(
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
     surface_style: str | None = None,
+    surface_bands: int | None = None,
+    surface_gradient_strength: float | None = None,
+    surface_outline_width: float | None = None,
+    surface_outline_color: str | None = None,
+    surf: bool | str | list[int] | None = None,
+    surf_color: str | None = None,
+    surf_probe: float | None = None,
+    surf_layer: str | None = None,
+    void: bool | str | list[int] | None = None,
+    void_color: str | None = None,
+    void_probe: float | None = None,
     # --- Convex hull ---
     hull: bool | str | list[int] | list[list[int]] | None = None,
     hull_color: str | list[str] | None = None,
@@ -1192,6 +1203,15 @@ def render(
         glow_strength=glow_strength,
         radius_scale=radius_scale,
         surface_style=surface_style,
+        surface_bands=surface_bands,
+        surface_gradient_strength=surface_gradient_strength,
+        surface_outline_width=surface_outline_width,
+        surface_outline_color=surface_outline_color,
+        surf_color=surf_color,
+        surf_probe=surf_probe,
+        surf_layer=surf_layer,
+        void_color=void_color,
+        void_probe=void_probe,
         haptic=haptic,
         mo=mo,
         hy=hy,
@@ -1261,6 +1281,10 @@ def render(
         logger.warning("nci_mode ignored (no NCI surface)")
     if hull is None and (hull_color is not None or hull_opacity is not None or hull_edge is not None):
         logger.warning("hull params ignored (hull not active)")
+    if (surf is None or surf is False) and (surf_color is not None or surf_probe is not None or surf_layer is not None):
+        logger.warning("surf params ignored (surf not active)")
+    if (void is None or void is False) and (void_color is not None or void_probe is not None):
+        logger.warning("void params ignored (void not active)")
 
     _validate_and_compute_surfaces(
         scene,
@@ -1268,6 +1292,8 @@ def render(
         dens=dens,
         esp=esp,
         nci=nci,
+        surf=surf,
+        void=void,
         overrides=SurfaceOverrides(
             iso=iso,
             mo_pos_color=mo_pos_color,
@@ -1423,6 +1449,7 @@ def render_gif(
     # --- Surfaces (gif_rot only) ---
     mo: bool = False,
     dens: bool = False,
+    esp: str | os.PathLike | None = None,
     iso: float | None = None,
     mo_pos_color: str | None = None,
     mo_neg_color: str | None = None,
@@ -1433,6 +1460,17 @@ def render_gif(
     flat_mo: bool | None = None,
     dens_color: str | None = None,
     surface_style: str | None = None,
+    surface_bands: int | None = None,
+    surface_gradient_strength: float | None = None,
+    surface_outline_width: float | None = None,
+    surface_outline_color: str | None = None,
+    surf: bool | str | list[int] | None = None,
+    surf_color: str | None = None,
+    surf_probe: float | None = None,
+    surf_layer: str | None = None,
+    void: bool | str | list[int] | None = None,
+    void_color: str | None = None,
+    void_probe: float | None = None,
     # --- Reference hull / pore features ---
     hull: bool | str | list[int] | list[list[int]] | None = None,
     hull_color: str | list[str] | None = None,
@@ -1579,8 +1617,12 @@ def render_gif(
         has_filter=only is not None or exclude is not None,
     )
 
-    if (mo or dens) and (has_vibration or gif_trj or gif_diffuse):
-        active_surf = "mo" if mo else "dens"
+    has_esp = esp is not None
+    has_surf = surf is not None and surf is not False
+    has_void = void is not None and void is not False
+
+    if (mo or dens or has_esp or has_surf or has_void) and (has_vibration or gif_trj or gif_diffuse):
+        active_surf = "mo" if mo else ("dens" if dens else ("esp" if has_esp else ("surf" if has_surf else "void")))
         active_gif = (
             "gif_ts" if gif_ts else ("gif_vib" if gif_vib is not None else ("gif_trj" if gif_trj else "gif_diffuse"))
         )
@@ -1591,8 +1633,8 @@ def render_gif(
         msg = "render_gif: overlay= is only supported with gif_rot"
         raise ValueError(msg)
 
-    if overlay is not None and (mo or dens):
-        msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens)"
+    if overlay is not None and (mo or dens or has_esp):
+        msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens/esp)"
         raise ValueError(msg)
 
     if rot_frames != 120 and not gif_rot and bounce_deg is None:
@@ -1701,7 +1743,7 @@ def render_gif(
         vector=vector,
         vector_scale=vector_scale,
         vector_color=vector_color,
-        surface_modes=tuple(name for name, active in (("mo", mo), ("dens", dens)) if active),
+        surface_modes=tuple(name for name, active in (("mo", mo), ("dens", dens), ("esp", has_esp)) if active),
         nci_bonds=nci_bonds,
         vdw=vdw,
         idx=idx,
@@ -1764,6 +1806,15 @@ def render_gif(
         glow_strength=glow_strength,
         radius_scale=radius_scale,
         surface_style=surface_style,
+        surface_bands=surface_bands,
+        surface_gradient_strength=surface_gradient_strength,
+        surface_outline_width=surface_outline_width,
+        surface_outline_color=surface_outline_color,
+        surf_color=surf_color,
+        surf_probe=surf_probe,
+        surf_layer=surf_layer,
+        void_color=void_color,
+        void_probe=void_probe,
         haptic=haptic,
         mo=mo,
         hy=hy,
@@ -1879,7 +1930,7 @@ def render_gif(
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
-    gif_has_surface = bool(mo or dens)
+    gif_has_surface = bool(mo or dens or esp is not None)
     ref_mol = _admit_reference_mol(mol, ref)
     overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=gif_has_surface)
     scene = _finish_scene(
@@ -1947,12 +1998,13 @@ def render_gif(
     rmol, cfg = scene.model, scene.config
 
     # Surfaces
-    surfaces = ()
-    if mo or dens:
+    bound: list = []
+    if mo or dens or has_esp:
         from xyzrender.config import build_surface_params
+        from xyzrender.cube import parse_cube
         from xyzrender.surfaces import bind_surface
 
-        mo_p, dens_p, _, _ = build_surface_params(
+        mo_p, dens_p, esp_p, _ = build_surface_params(
             cfg,
             SurfaceOverrides(
                 iso=iso,
@@ -1965,10 +2017,26 @@ def render_gif(
             ),
             has_mo=mo,
             has_dens=dens,
+            has_esp=has_esp,
         )
-        surfaces = tuple(
-            bind_surface(rmol, rmol.cube_data, cfg, params) for params in (mo_p, dens_p) if params is not None
-        )
+        bound.extend(bind_surface(rmol, rmol.cube_data, cfg, params) for params in (mo_p, dens_p) if params is not None)
+        if esp_p is not None and esp is not None:
+            if rmol.cube_data is None:
+                msg = "esp= requires a density .cube or .cub file loaded via load()"
+                raise ValueError(msg)
+            if cfg.cmap_range is not None and cfg.cmap_symm:
+                msg = "--cmap-range and --cmap-symm are mutually exclusive"
+                raise ValueError(msg)
+            esp_cube = parse_cube(str(esp))
+            bound.append(bind_surface(rmol, rmol.cube_data, cfg, esp_p, aux_cube=esp_cube))
+    if has_surf or has_void:
+        from xyzrender.surfaces import bind_surface, build_mol_surface_params
+
+        s_params, v_params = build_mol_surface_params(cfg, rmol.graph, surf=surf, void=void)
+        for m_params in (s_params, v_params):
+            if m_params is not None:
+                bound.append(bind_surface(rmol, None, cfg, m_params))
+    surfaces = tuple(bound)
 
     _render_rotation_gif(
         scene,
