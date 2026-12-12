@@ -82,8 +82,8 @@ def parse_cube(path: str | Path) -> CubeData:
             if len(mo_parts) >= 2:
                 mo_index = int(mo_parts[1])
 
-        # Volumetric data — parse all remaining floats at once
-        grid_data = np.fromstring(f.read(), dtype=np.float64, sep=" ")
+        # Volumetric data — parse all remaining floats directly as float32 (halves RAM & avoids copies)
+        grid_data = np.fromstring(f.read(), dtype=np.float32, sep=" ")
 
     expected = grid_shape[0] * grid_shape[1] * grid_shape[2]
     if grid_data.size != expected:

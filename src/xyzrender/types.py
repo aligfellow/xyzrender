@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from xyzrender.contours import SurfaceContours
     from xyzrender.cube import CubeData
     from xyzrender.esp import ESPSurface
+    from xyzrender.mol_surface import MolecularSurface
     from xyzrender.nci import NCIContours
     from xyzrender.parsers import MolData
 
@@ -549,6 +550,11 @@ _DEFAULT_DENS_COLOR: str = "steelblue"
 
 _DEFAULT_ESP_ISOVALUE: float = 0.001
 
+_DEFAULT_SURF_COLOR: str = "steelblue"
+_DEFAULT_SURF_PROBE: float = 1.4
+_DEFAULT_SURF_LAYER: str = "front"
+_DEFAULT_VOID_COLOR: str = "peru"
+
 _DEFAULT_NCI_ISOVALUE: float = 0.3
 _DEFAULT_NCI_MODE: str = "avg"
 
@@ -613,6 +619,25 @@ class ESPParams:
     """
 
     isovalue: float = _DEFAULT_ESP_ISOVALUE
+
+
+@dataclass(frozen=True)
+class SurfParams:
+    """Parameters for smooth external molecular surface rendering (``--surf``)."""
+
+    indices: tuple[int, ...] | None = None  # 0-indexed node IDs, or None for all real atoms
+    color: str = _DEFAULT_SURF_COLOR
+    probe: float = _DEFAULT_SURF_PROBE
+    layer: str = _DEFAULT_SURF_LAYER
+
+
+@dataclass(frozen=True)
+class VoidParams:
+    """Parameters for 3D rolling-ball enclosed void surface rendering (``--void``)."""
+
+    indices: tuple[int, ...] | None = None  # 0-indexed host node IDs, or None for all real atoms
+    color: str = _DEFAULT_VOID_COLOR
+    probe: float | None = None  # None = auto critical window radius
 
 
 @dataclass
@@ -769,9 +794,19 @@ class RenderConfig:
     dens_contours: SurfaceContours | None = None
     esp_surface: ESPSurface | None = None
     nci_contours: NCIContours | None = None
+    mol_surfaces: list[MolecularSurface] = field(default_factory=list)
     surface_opacity: float = 1.0
     flat_mo: bool = False
-    surface_style: str = "solid"  # "solid" | "mesh" | "contour" | "dot"
+    surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "schematic" | "mesh" | "contour" | "dot"
+    surface_bands: int | None = None  # optional override for shaded bands / stylised contour ring count
+    surface_gradient_strength: float = 1.25  # contrast range for shaded surface gradients (0 = flat)
+    surface_outline_width: float = 0.0  # 0 = no outline (MO, density, ESP, pores, NCI, surf, void)
+    surface_outline_color: str = "#000000"
+    surf_color: str = _DEFAULT_SURF_COLOR
+    surf_probe: float = _DEFAULT_SURF_PROBE
+    surf_layer: str = _DEFAULT_SURF_LAYER
+    void_color: str = _DEFAULT_VOID_COLOR
+    void_probe: float | None = None
     # Annotations and measurements
     annotations: list[Annotation] = field(default_factory=list)
     show_indices: bool = False
@@ -870,7 +905,7 @@ class RenderConfig:
     hull_edge_width_ratio: float = 0.4  # stroke width = bond_width * this
     pore_spheres: bool = False  # draw inscribed sphere at each pore centroid
     pore_sphere_opacity: float = 0.5
-    pore_sphere_color: str = "#f0d060"  # warm yellow default
+    pore_sphere_color: str = "darkgoldenrod"  # warm antique gold default
     # Pore geometry: node-ID lists per pore (for hull drawing).
     pore_node_ids: list[list[int]] | None = None
     # Pore sphere placement: true centroid + radius from coarse-grained detection.

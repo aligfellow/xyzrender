@@ -263,7 +263,7 @@ def _render_label_header(
     label_color: str,
 ) -> bytes:
     """Rasterize the static frequency header overlay once per unique layout."""
-    import cairosvg
+    from xyzrender.export import svg_to_png_exact
 
     text_attrs = (
         f'x="50%" y="{label_top:.1f}" '
@@ -277,11 +277,7 @@ def _render_label_header(
         f'stroke-width="{stroke_width}" stroke-linejoin="round">{label_text}</text>'
         f'<text {text_attrs} fill="{label_color}">{label_text}</text></svg>'
     )
-    return cairosvg.svg2png(
-        bytestring=label_svg.encode(),
-        output_width=width,
-        output_height=header_height,
-    )
+    return svg_to_png_exact(label_svg, width, header_height)
 
 
 def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes:
@@ -668,7 +664,9 @@ def _render_rotation_gif(
     # Cube-invariant work remains shared; each worker computes its contours once.
     surface_caches = tuple({} for _ in surfaces)
     for surface, cache in zip(surfaces, surface_caches, strict=True):
-        recompute_surface(surface, graph, copy.copy(config), cache)
+        prime_cfg = copy.copy(config)
+        prime_cfg.mol_surfaces = []
+        recompute_surface(surface, graph, prime_cfg, cache, prime_only=True)
     extra_bounds = surface_rotation_bounds(surfaces, pivot, surface_caches)
     worker = partial(
         _render_rot_frame,
@@ -985,14 +983,11 @@ def _render_rot_frame(
     surface_caches: tuple[dict, ...],
     spool_dir: str,
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
-    """Prepare one owned rotation task; parent inputs are never restored/reset."""
+    """Prepare one owned rotation task; worker-shared inputs are never mutated."""
     idx, angle = idx_angle
-    frame_cfg = copy.copy(scene.config)
-    frame_cfg.cell_data = copy.deepcopy(scene.config.cell_data)
-    scene = DrawingScene(scene.graph, frame_cfg, scene.legend)
     return _prepare_frame(
         idx,
-        scene,
+        copy.deepcopy(scene),
         spool_dir=spool_dir,
         rotation_axis=rotation_axis,
         angle=angle,
@@ -1014,12 +1009,43 @@ def _collect_jobs(pool, worker, items, total: int):
             results[idx] = value
             _progress(completed, total)
     else:
-        futures = [pool.submit(worker, item) for item in items]
+        submit_fn = _run_pool_worker if getattr(pool, "bound_worker", None) is worker else worker
+        futures = [pool.submit(submit_fn, item) for item in items]
         for completed, future in enumerate(as_completed(futures), 1):
             idx, value = future.result()
             results[idx] = value
             _progress(completed, total)
     return results
+
+
+_POOL_STATE: list = [None]
+
+
+def _init_pool_worker(worker) -> None:
+    """Bind constant frame-preparation payload once per worker process (avoids Nx IPC pickling)."""
+    _POOL_STATE[0] = worker
+
+
+def _run_pool_worker(item):
+    worker = _POOL_STATE[0]
+    assert worker is not None
+    return worker(item)
+
+
+def _make_bound_pool(bound_worker, max_workers: int):
+    """Create a ProcessPoolExecutor whose workers pre-bind *bound_worker* once via initializer."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    class _BoundProcessPool(ProcessPoolExecutor):
+        def __init__(self) -> None:
+            super().__init__(
+                max_workers=max_workers,
+                initializer=_init_pool_worker,
+                initargs=(bound_worker,),
+            )
+            self.bound_worker = bound_worker
+
+    return _BoundProcessPool()
 
 
 def _parallel_render(
@@ -1038,16 +1064,20 @@ def _parallel_render(
     failures and complete before the call-owned spool directory is removed.
     """
     import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor
 
+    start_method = multiprocessing.get_start_method()
     main_path = getattr(sys.modules["__main__"], "__file__", None)
-    inline = (
-        multiprocessing.get_start_method() in ("spawn", "forkserver") and main_path and not Path(main_path).is_file()
-    )
+    inline = start_method in ("spawn", "forkserver") and main_path and not Path(main_path).is_file()
+    if not inline and start_method == "forkserver":
+        # Preload heavy read-only modules once in the clean forkserver daemon so workers
+        # skip per-call re-imports without ever forcing unsafe fork() in the parent.
+        multiprocessing.set_forkserver_preload(["numpy", "xyzrender.gif", "xyzrender.renderer", "xyzrender.export"])
+    n_workers = min(total, multiprocessing.cpu_count()) or 1
     with TemporaryDirectory(prefix="xyzrender-frames-") as spool_dir:
-        pool = None if inline else ProcessPoolExecutor(max_workers=min(total, multiprocessing.cpu_count()) or 1)
+        bound_worker = partial(worker, spool_dir=spool_dir)
+        pool = None if inline else _make_bound_pool(bound_worker, n_workers)
         try:
-            bounds = _collect_jobs(pool, partial(worker, spool_dir=spool_dir), items, total)
+            bounds = _collect_jobs(pool, bound_worker, items, total)
             span, center_xy = animation_viewport(bounds, center, extra_bounds=extra_bounds)
             painter = partial(_paint_frame, spool_dir=spool_dir, span=span, center=center_xy, frame_label=frame_label)
             return _collect_jobs(pool, painter, range(total), total)
@@ -1111,23 +1141,22 @@ def _render_diffuse_frame(
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
     """Move fixed appearance, changing only declared diffuse bond opacity."""
     idx, frame, angle = idx_frame_angle
-    graph, config = scene.graph, scene.config
+    scene = copy.deepcopy(scene)
+    graph, frame_config = scene.graph, scene.config
     positions = np.asarray(frame["positions"], dtype=float)
     for node, position in zip(graph, positions, strict=True):
         graph.nodes[node]["position"] = tuple(position)
-    frame_config = copy.copy(config)
-    frame_config.cell_data = copy.deepcopy(config.cell_data)
     opacities = frame["bond_opacities"]
     for first, second, edge in graph.edges(data=True):
         opacity = opacities.get((first, second))
         if opacity is not None:
             bond = edge[BOND_APPEARANCE]
             edge[BOND_APPEARANCE] = replace(bond, opacity=min(bond.opacity, opacity))
-    if "hull_opacity_factor" in frame and config.show_convex_hull:
-        frame_config.hull_opacity = config.hull_opacity * frame["hull_opacity_factor"]
+    if "hull_opacity_factor" in frame and frame_config.show_convex_hull:
+        frame_config.hull_opacity = frame_config.hull_opacity * frame["hull_opacity_factor"]
     return _prepare_frame(
         idx,
-        DrawingScene(graph, frame_config, scene.legend),
+        scene,
         rotation_axis=rotation_axis,
         spool_dir=spool_dir,
         angle=angle,
@@ -1152,8 +1181,9 @@ def _render_traj_frame(
         from xyzgraph.nci import build_nci_graph
 
     idx, frame, angle = idx_frame_angle
-    # Use per-frame graph when available (trj_bonds mode), otherwise shared graph.
-    graph = frame.get("graph", graph)
+    # Use per-frame graph when available (trj_bonds mode), otherwise an owned copy of shared graph.
+    graph = copy.deepcopy(frame["graph"]) if "graph" in frame else copy.deepcopy(graph)
+    config = copy.deepcopy(config)
     positions = frame["positions"]
     for i, (x, y, z) in enumerate(positions):
         graph.nodes[i]["position"] = (float(x), float(y), float(z))
@@ -1253,14 +1283,105 @@ def _render_frames(
 
 
 def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
-    """Stitch PNG frames into an animated GIF."""
+    """Stitch PNG frames into an animated GIF.
+
+    Opaque GIFs use a shared 128-colour global palette with dithering disabled
+    and dirty-bbox cropping (``disposal=1, optimize=False``) to avoid
+    Floyd-Steinberg speckle, palette shimmer, and redundant full-canvas LZW
+    encoding.  Transparent GIFs retain RGBA quantization.
+    """
     try:
         from PIL import Image
     except ImportError:
         msg = "GIF generation requires Pillow"
         raise ImportError(msg) from None
 
-    images = (Image.open(BytesIO(png_data)).convert("RGBA") for png_data in pngs)
+    if not pngs:
+        return
+
     duration = int(1000 / fps)
     logger.debug("Stitching %d frames at %d fps (%d ms/frame)", len(pngs), fps, duration)
-    next(images).save(output, save_all=True, append_images=images, duration=duration, loop=0, disposal=2)
+
+    def _frame_is_opaque(im) -> bool:
+        if im.mode == "RGB":
+            return True
+        if im.mode == "RGBA":
+            return im.getchannel("A").getextrema()[0] == 255
+        return im.convert("RGBA").getchannel("A").getextrema()[0] == 255
+
+    class _TransparentFrameError(Exception):
+        """Internal sentinel to fall back to RGBA GIF when a non-sampled frame has alpha."""
+
+    # Sample up to 6 frames once to check opacity and build the shared global palette
+    n_frames = len(pngs)
+    n_sample = min(n_frames, 6)
+    sample_idxs = [0] if n_sample == 1 else [round(i * (n_frames - 1) / (n_sample - 1)) for i in range(n_sample)]
+    all_sampled_opaque = True
+    atlas = None
+    sw = sh = 0
+    for idx, fi in enumerate(sample_idxs):
+        with Image.open(BytesIO(pngs[fi])) as im:
+            if not _frame_is_opaque(im):
+                all_sampled_opaque = False
+                break
+            rgb = im if im.mode == "RGB" else im.convert("RGB")
+            if atlas is None:
+                sw, sh = rgb.size
+                atlas = Image.new("RGB", (sw, sh * len(sample_idxs)))
+            atlas.paste(rgb, (0, idx * sh))
+
+    if all_sampled_opaque and atlas is not None:
+        pal_img = atlas.quantize(colors=128, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+        del atlas
+        # Replace FASTOCTREE zero-padded unused slots within the actual palette size so
+        # unsampled frames never snap to black while keeping the 7-bit 128-colour GCT/LZW table.
+        pal = pal_img.getpalette()
+        if pal is not None:
+            n_pal = len(pal) // 3
+            hist = pal_img.histogram()[:n_pal]
+            active_idx = next((idx for idx, count in enumerate(hist) if count > 0), None)
+            if active_idx is not None:
+                ar, ag, ab = pal[active_idx * 3 : active_idx * 3 + 3]
+                if any(count == 0 for count in hist):
+                    for idx, count in enumerate(hist):
+                        if count == 0:
+                            pal[idx * 3 : idx * 3 + 3] = [ar, ag, ab]
+                    pal_img.putpalette(pal)
+
+        def _quantize_frame(png_data: bytes):
+            with Image.open(BytesIO(png_data)) as im:
+                if not _frame_is_opaque(im):
+                    raise _TransparentFrameError
+                rgb = im if im.mode == "RGB" else im.convert("RGB")
+                return rgb.quantize(palette=pal_img, dither=Image.Dither.NONE)
+
+        try:
+            first_q = _quantize_frame(pngs[0])
+            # disposal=1 + optimize=False crops every opaque frame to its exact dirty bounding box
+            # without Pillow's slow Python pixel-transparency pass that fragments LZW runs.
+            first_q.save(
+                output,
+                save_all=True,
+                append_images=(_quantize_frame(p) for p in pngs[1:]),
+                duration=duration,
+                loop=0,
+                disposal=1,
+                optimize=False,
+            )
+            return
+        except _TransparentFrameError:
+            pass
+
+    def _rgba_frame(png_data: bytes):
+        with Image.open(BytesIO(png_data)) as im:
+            return im.convert("RGBA")
+
+    first_rgba = _rgba_frame(pngs[0])
+    first_rgba.save(
+        output,
+        save_all=True,
+        append_images=(_rgba_frame(p) for p in pngs[1:]),
+        duration=duration,
+        loop=0,
+        disposal=2,
+    )

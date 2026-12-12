@@ -2,12 +2,65 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
 
 from xyzrender.cube import BOHR_TO_ANG, CubeData
+
+if TYPE_CHECKING:
+    import networkx as nx
+
+    from xyzrender.types import RenderConfig
+    from xyzrender.utils import RigidTransform
+
+# Shared key-light direction (top-left-front, matching atom sphere gradients)
+LIGHT_DIR: np.ndarray = np.array([-0.50, 0.55, 0.67], dtype=float)
+LIGHT_DIR = LIGHT_DIR / np.linalg.norm(LIGHT_DIR)
+
+SHADED_STYLES: frozenset[str] = frozenset({"banded", "smooth"})
+SCHEMATIC_STYLES: frozenset[str] = frozenset({"schematic", "solid"})
+WIREFRAME_STYLES: frozenset[str] = frozenset({"mesh", "contour", "dot"})
+DEFAULT_BANDED_COUNT: int = 9
+DEFAULT_SMOOTH_COUNT: int = 18
+_CLIP_SEQ = itertools.count(1)
+
+
+def resolve_surface_bands(
+    surface_style: str,
+    surface_bands: int | None = None,
+    *,
+    default_banded: int = DEFAULT_BANDED_COUNT,
+    default_smooth: int = DEFAULT_SMOOTH_COUNT,
+) -> int:
+    """Resolve the active band count for shaded surface styles."""
+    if surface_bands is not None:
+        return max(2, int(surface_bands))
+    if surface_style == "smooth":
+        return default_smooth
+    return default_banded
+
+
+def half_lambert_field(
+    normals: np.ndarray,
+    hit: np.ndarray,
+    *,
+    light_dir: np.ndarray = LIGHT_DIR,
+    extrap_sigma: float = 1.4,
+    blur_sigma: float = 0.9,
+) -> np.ndarray:
+    """Compute smooth directional matte half-Lambert ``[0, 1]`` shading from outward normals."""
+    ld = np.asarray(light_dir, dtype=np.float32)
+    ndotl = normals[:, :, 0] * ld[0] + normals[:, :, 1] * ld[1] + normals[:, :, 2] * ld[2]
+    lam = np.clip(np.float32(0.5) * ndotl + np.float32(0.5), np.float32(0.0), np.float32(1.0)).astype(
+        np.float32, copy=False
+    )
+    mean_lam = float(lam[hit].mean()) if hit.any() else 0.5
+    ext = extrapolate_outside_mask(lam, hit, extrap_sigma, outside_value=mean_lam) if extrap_sigma > 0 else lam
+    return gaussian_blur_2d(ext, blur_sigma) if blur_sigma > 0 else ext
+
 
 # --- Contour processing ---
 # 3D lobe filtering (physical units — scales with cube grid spacing)
@@ -47,6 +100,10 @@ class LobeContour2D:
     # Mesh geometry (populated only when surface_style == "mesh")
     mesh_iso_loops: list[np.ndarray] = field(default_factory=list)  # closed inner contour rings
     mesh_grid_lines: list[np.ndarray] = field(default_factory=list)  # open grid scan lines (H + V clipped to surface)
+    # 3D-normal shaded bands (populated when surface_style in ("banded", "smooth"))
+    # Each entry is (loops, shade_t) where shade_t in (0, 1] maps along surface_shading_ramp.
+    shade_bands: list[tuple[list[np.ndarray], float]] = field(default_factory=list)
+    crease_loops: list[np.ndarray] = field(default_factory=list)
 
 
 @runtime_checkable
@@ -106,14 +163,57 @@ def cube_corners_ang(cube: CubeData) -> np.ndarray:
     return corners * BOHR_TO_ANG
 
 
+def cube_frame_bounds(
+    cube: CubeData,
+    graph: nx.Graph,
+    cache: dict,
+    pose: RigidTransform | None = None,
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, tuple[float, float, float, float]]:
+    """Resolve cube-to-frame pose and rotation-invariant XY bounds for GIF recomputation."""
+    from xyzrender.utils import align_cube_to_atoms
+
+    if pose is None:
+        rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, graph)
+    else:
+        rot = pose.rotation
+        atom_centroid = pose.source_center
+        target_centroid = pose.target_center
+    if "_bounding_radius" not in cache:
+        corners = cube_corners_ang(cube)
+        r_max = float(np.linalg.norm(corners - atom_centroid, axis=1).max())
+        cache["_bounding_radius"] = r_max + r_max * 0.01 + 1e-9
+    r = cache["_bounding_radius"]
+    fixed_bounds = (
+        float(target_centroid[0] - r),
+        float(target_centroid[0] + r),
+        float(target_centroid[1] - r),
+        float(target_centroid[1] + r),
+    )
+    return rot, atom_centroid, target_centroid, fixed_bounds
+
+
 def compute_grid_positions(cube: CubeData) -> np.ndarray:
-    """Compute all grid positions in Angstrom (flattened). Cached for reuse."""
+    """Compute all grid positions in Angstrom (flattened float32). Cached for reuse."""
     n1, n2, n3 = cube.grid_shape
     ii, jj, kk = np.mgrid[0:n1, 0:n2, 0:n3]
     positions = (
         cube.origin + ii[..., None] * cube.steps[0] + jj[..., None] * cube.steps[1] + kk[..., None] * cube.steps[2]
     )
-    return positions.reshape(-1, 3) * BOHR_TO_ANG
+    return (positions.reshape(-1, 3) * BOHR_TO_ANG).astype(np.float32)
+
+
+def voxel_positions_ang(cube: CubeData, flat_indices: np.ndarray) -> np.ndarray:
+    """Compute 3D Angstrom coordinates only for *flat_indices* (avoids full-grid allocation)."""
+    if flat_indices.size == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    _, n2, n3 = cube.grid_shape
+    s1 = n2 * n3
+    ii = flat_indices // s1
+    rem = flat_indices - ii * s1
+    jj = rem // n3
+    kk = rem - jj * n3
+    ijk = np.column_stack((ii, jj, kk)).astype(np.float64, copy=False)
+    return ((cube.origin + ijk @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -170,12 +270,19 @@ def marching_squares(
         | ((v3 >= threshold).view(np.uint8) << 3)
     )
 
-    # Early exit: no contour crossings (all corners below or all above threshold)
-    if not np.any((case != 0) & (case != 15)):
+    # Early exit and restrict interpolation strictly to active crossing cells (~5% of grid)
+    active = (case != 0) & (case != 15)
+    if not active.any():
         return _empty
 
-    # Cell row/col index grids
-    ri, ci = np.indices((ny - 1, nx - 1), dtype=float)
+    ar, ac = np.nonzero(active)
+    ri = ar.astype(float)
+    ci = ac.astype(float)
+    a0 = v0[ar, ac].astype(float, copy=False)
+    a1 = v1[ar, ac].astype(float, copy=False)
+    a2 = v2[ar, ac].astype(float, copy=False)
+    a3 = v3[ar, ac].astype(float, copy=False)
+    acase = case[ar, ac]
 
     # Interpolation parameter t on each edge, clamped to [0, 1]
     def _t(va: np.ndarray, vb: np.ndarray) -> np.ndarray:
@@ -184,16 +291,22 @@ def marching_squares(
         t = np.where(np.abs(dv) > 1e-12, (threshold - va) / safe_dv, 0.5)
         return np.clip(t, 0.0, 1.0)
 
-    t01, t12, t23, t30 = _t(v0, v1), _t(v1, v2), _t(v2, v3), _t(v3, v0)
+    # Canonical edge orientation: left→right for horizontal edges, top→bottom for vertical edges.
+    # Both adjacent cells then evaluate the exact same IEEE-754 expression on every shared edge,
+    # eliminating 1-ULP rounding splits across half-integer bucket boundaries in chain_segments.
+    t_top = _t(a0, a1)
+    t_bot = _t(a3, a2)
+    t_right = _t(a1, a2)
+    t_left = _t(a0, a3)
 
     # Edge crossing positions (row, col) for each of the 4 edges:
-    er = [ri, ri + t12, ri + 1, ri + 1 - t30]
-    ec = [ci + t01, ci + 1, ci + 1 - t23, ci]
+    er = [ri, ri + t_right, ri + 1.0, ri + t_left]
+    ec = [ci + t_top, ci + 1.0, ci + t_bot, ci]
 
     # Saddle-point centre value (only used for cases 5 and 10)
-    center = (v0 + v1 + v2 + v3) * 0.25
+    center = (a0 + a1 + a2 + a3) * 0.25
 
-    # Gather segments per case (14 iterations, not ny*nx)
+    # Gather segments per case (14 iterations over compact 1D active arrays)
     seg_r1, seg_c1, seg_r2, seg_c2 = [], [], [], []
 
     def _gather(mask: np.ndarray, ea: int, eb: int) -> None:
@@ -203,7 +316,7 @@ def marching_squares(
         seg_c2.append(ec[eb][mask])
 
     for cv in range(1, 15):
-        mask = case == cv
+        mask = acase == cv
         if not mask.any():
             continue
 
@@ -269,31 +382,66 @@ def chain_segments(
     max_col = int(ikeys[:, 1].max()) + 1
     combined = ikeys[:, 0] * max_col + ikeys[:, 1]
 
-    # Sort and pair-match consecutive equal keys
-    order = np.argsort(combined, kind="mergesort")
-    sorted_keys = combined[order]
+    # Sort and pair-match consecutive equal keys using plain Python lists (zero numpy scalar overhead)
+    order = np.argsort(combined, kind="mergesort").tolist()
+    sorted_keys = combined[order].tolist()
 
-    match = np.full(2 * n_seg, -1, dtype=np.intp)
+    match = [-1] * (2 * n_seg)
     i = 0
-    while i < 2 * n_seg - 1:
+    lim = 2 * n_seg - 1
+    while i < lim:
         if sorted_keys[i] == sorted_keys[i + 1]:
-            a, b = int(order[i]), int(order[i + 1])
+            a = order[i]
+            b = order[i + 1]
             match[a] = b
             match[b] = a
             i += 2
         else:
             i += 1
 
-    # Walk chains using array indexing
-    used = np.zeros(n_seg, dtype=bool)
+    # Defensive fallback: if external segments had slight float jitter across a rounding bucket,
+    # pair any remaining unmatched endpoints within 1e-3 grid units.
+    unmatched = [idx for idx, partner in enumerate(match) if partner < 0]
+    if len(unmatched) >= 2:
+        um_pts = endpoints[unmatched]
+        used_um = bytearray(len(unmatched))
+        for ui in range(len(unmatched)):
+            if used_um[ui]:
+                continue
+            p = um_pts[ui]
+            best_uj = -1
+            best_d2 = 1e-6  # (1e-3)^2
+            for uj in range(ui + 1, len(unmatched)):
+                if used_um[uj]:
+                    continue
+                dx = float(um_pts[uj, 0] - p[0])
+                dy = float(um_pts[uj, 1] - p[1])
+                d2 = dx * dx + dy * dy
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_uj = uj
+            if best_uj >= 0:
+                a, b = unmatched[ui], unmatched[best_uj]
+                match[a] = b
+                match[b] = a
+                used_um[ui] = 1
+                used_um[best_uj] = 1
+
+    # Walk chains using plain Python floats (avoids per-vertex 2-element numpy array slicing)
+    ep_x = endpoints[:, 0].tolist()
+    ep_y = endpoints[:, 1].tolist()
+    used = bytearray(n_seg)
     loops: list[np.ndarray] = []
 
     for start_seg in range(n_seg):
         if used[start_seg]:
             continue
-        used[start_seg] = True
-        chain_pts = [endpoints[2 * start_seg], endpoints[2 * start_seg + 1]]
-        cur = 2 * start_seg + 1
+        used[start_seg] = 1
+        e0 = 2 * start_seg
+        e1 = e0 + 1
+        chain_x = [ep_x[e0], ep_x[e1]]
+        chain_y = [ep_y[e0], ep_y[e1]]
+        cur = e1
 
         while True:
             partner = match[cur]
@@ -302,13 +450,37 @@ def chain_segments(
             seg = partner >> 1
             if used[seg]:
                 break
-            used[seg] = True
+            used[seg] = 1
             exit_ep = partner ^ 1
-            chain_pts.append(endpoints[exit_ep])
+            chain_x.append(ep_x[exit_ep])
+            chain_y.append(ep_y[exit_ep])
             cur = exit_ep
 
-        if len(chain_pts) >= 3:
-            loops.append(np.array(chain_pts))
+        # Also walk backward from e0 if the chain did not close on itself
+        if match[cur] != e0:
+            back_x: list[float] = []
+            back_y: list[float] = []
+            cur_b = e0
+            while True:
+                partner = match[cur_b]
+                if partner < 0:
+                    break
+                seg = partner >> 1
+                if used[seg]:
+                    break
+                used[seg] = 1
+                exit_ep = partner ^ 1
+                back_x.append(ep_x[exit_ep])
+                back_y.append(ep_y[exit_ep])
+                cur_b = exit_ep
+            if back_x:
+                back_x.reverse()
+                back_y.reverse()
+                chain_x = back_x + chain_x
+                chain_y = back_y + chain_y
+
+        if len(chain_x) >= 3:
+            loops.append(np.column_stack((chain_x, chain_y)))
 
     return loops
 
@@ -316,6 +488,86 @@ def chain_segments(
 # ---------------------------------------------------------------------------
 # Resample
 # ---------------------------------------------------------------------------
+
+
+def simplify_loop(
+    loop: np.ndarray,
+    tol: float = 0.32,
+    *,
+    max_segment: float = 10.0,
+) -> np.ndarray:
+    """Curvature-adaptive Ramer-Douglas-Peucker simplification for a closed contour loop.
+
+    Drops near-collinear intermediate vertices whose perpendicular deviation from
+    the chord is below *tol* (in grid-cell units) while preserving full knot
+    density on tight bends and capping segment length at *max_segment* so
+    Catmull-Rom cubic Bezier handles stay smooth without overshooting.
+    """
+    n = len(loop)
+    if n <= 8:
+        return loop
+
+    # Split the closed loop at its two farthest vertices so vertex 0 creates no artificial seam
+    d_from_0 = np.sum((loop - loop[0]) ** 2, axis=1)
+    i_a = int(np.argmax(d_from_0))
+    d_from_a = np.sum((loop - loop[i_a]) ** 2, axis=1)
+    i_b = int(np.argmax(d_from_a))
+    if i_a == i_b:
+        return loop
+
+    def _rdp_open(pts: np.ndarray) -> np.ndarray:
+        m = len(pts)
+        if m <= 2:
+            return pts
+        xs = pts[:, 0].tolist()
+        ys = pts[:, 1].tolist()
+        keep = bytearray(m)
+        keep[0] = 1
+        keep[-1] = 1
+        stack = [(0, m - 1)]
+        max_seg_sq = max_segment * max_segment
+        tol_sq = tol * tol
+        while stack:
+            s, e = stack.pop()
+            if e - s <= 1:
+                continue
+            p0x, p0y = xs[s], ys[s]
+            segx = xs[e] - p0x
+            segy = ys[e] - p0y
+            seg_len_sq = segx * segx + segy * segy
+            best_d = -1.0
+            best_j = s + 1
+            if seg_len_sq < 1e-12:
+                for j in range(s + 1, e):
+                    dx = xs[j] - p0x
+                    dy = ys[j] - p0y
+                    d = dx * dx + dy * dy
+                    if d > best_d:
+                        best_d = d
+                        best_j = j
+            else:
+                inv_len = 1.0 / seg_len_sq
+                for j in range(s + 1, e):
+                    cross = (xs[j] - p0x) * segy - (ys[j] - p0y) * segx
+                    d = cross * cross * inv_len
+                    if d > best_d:
+                        best_d = d
+                        best_j = j
+            if best_d > tol_sq or seg_len_sq > max_seg_sq:
+                split_j = best_j if best_d > tol_sq else (s + e) // 2
+                keep[split_j] = 1
+                stack.append((s, split_j))
+                stack.append((split_j, e))
+        return pts[np.frombuffer(keep, dtype=bool)]
+
+    if i_a > i_b:
+        i_a, i_b = i_b, i_a
+    arc1 = loop[i_a : i_b + 1]
+    arc2 = np.vstack([loop[i_b:], loop[: i_a + 1]])
+    s1 = _rdp_open(arc1)
+    s2 = _rdp_open(arc2)
+    merged = np.vstack([s1[:-1], s2[:-1]])
+    return merged if len(merged) >= 6 else loop
 
 
 def resample_loop(
@@ -365,19 +617,21 @@ def loop_perimeter(loop: np.ndarray) -> float:
 
 
 def gaussian_blur_2d(grid: np.ndarray, sigma: float) -> np.ndarray:
-    """Apply separable Gaussian blur, returning an unchanged copy at zero sigma."""
-    if sigma == 0:
+    """Apply separable Gaussian blur, preserving float32 dtype for ~2x faster 2D ops."""
+    if sigma <= 0:
         return grid.copy()
+    dtype = grid.dtype if np.issubdtype(grid.dtype, np.floating) else np.dtype(np.float32)
+    g = grid if grid.dtype == dtype else grid.astype(dtype)
     size = int(4 * sigma + 0.5) * 2 + 1
     x = np.arange(size) - size // 2
     kernel = np.exp(-0.5 * (x / sigma) ** 2)
-    kernel /= kernel.sum()
+    kernel = (kernel / kernel.sum()).astype(dtype)
 
     pad = size // 2
-    ny, nx = grid.shape
+    ny, nx = g.shape
 
     # Horizontal pass: convolve each row via matrix multiply
-    padded = np.pad(grid, ((0, 0), (pad, pad)), mode="edge")
+    padded = np.pad(g, ((0, 0), (pad, pad)), mode="edge")
     idx = np.arange(nx)[:, None] + np.arange(size)[None, :]
     temp = padded[:, idx] @ kernel  # (ny, nx)
 
@@ -418,6 +672,116 @@ def upsample_2d(grid: np.ndarray, factor: int) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
+def fmt_coord(v: float) -> str:
+    """Format an SVG coordinate compactly (1 decimal, strip trailing ``.0`` and ``-0``)."""
+    s = f"{v:.1f}"
+    if s == "-0.0":
+        return "0"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _pack_svg_nums(vals: list[float]) -> str:
+    """Pack SVG path numbers compactly, omitting the space separator before ``-``."""
+    return " ".join(fmt_coord(v) for v in vals).replace(" -", "-")
+
+
+def _catmull_rom_svg_d(sx: np.ndarray, sy: np.ndarray, *, closed: bool) -> str:
+    """Encode Catmull-Rom cubic Bezier spline compactly using SVG 1.0 relative ``c``/``s``.
+
+    Every Catmull-Rom segment ``k >= 1`` satisfies ``cp1_k = 2*p_k - cp2_{k-1}``
+    identically, so the standard SVG 1.0 smooth cubic command ``s`` drops 1/3 of
+    all control coordinates with zero geometric approximation.  Anchors and
+    control points are rounded to 0.1 px before differencing so accumulated
+    relative drift is strictly zero.
+    """
+    _, _, cp1x, cp1y, cp2x, cp2y, p2x, p2y = catmull_rom_controls(sx, sy, closed=closed)
+    rcp2x = np.round(cp2x, 1)
+    rcp2y = np.round(cp2y, 1)
+    rp2x = np.round(p2x, 1)
+    rp2y = np.round(p2y, 1)
+    rx0 = float(rp2x[-1]) if closed else float(np.round(sx[0], 1))
+    ry0 = float(rp2y[-1]) if closed else float(np.round(sy[0], 1))
+    rcp1x0 = float(np.round(cp1x[0], 1))
+    rcp1y0 = float(np.round(cp1y[0], 1))
+
+    parts = [
+        "M",
+        _pack_svg_nums([rx0, ry0]),
+        "c",
+        _pack_svg_nums(
+            [
+                rcp1x0 - rx0,
+                rcp1y0 - ry0,
+                float(rcp2x[0]) - rx0,
+                float(rcp2y[0]) - ry0,
+                float(rp2x[0]) - rx0,
+                float(rp2y[0]) - ry0,
+            ]
+        ),
+    ]
+    if len(rp2x) > 1:
+        px = rp2x[:-1]
+        py = rp2y[:-1]
+        s_vals = np.column_stack([rcp2x[1:] - px, rcp2y[1:] - py, rp2x[1:] - px, rp2y[1:] - py]).ravel().tolist()
+        parts.append("s")
+        parts.append(_pack_svg_nums(s_vals))
+    if closed:
+        parts.append("z")
+    return "".join(parts)
+
+
+def grid_to_svg_coords(
+    points: np.ndarray,
+    grid: ContourGrid,
+    scale: float,
+    cx: float,
+    cy: float,
+    canvas_w: int,
+    canvas_h: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project grid ``(row, col)`` coordinates to SVG ``(sx, sy)`` pixel coordinates."""
+    res = max(grid.resolution - 1, 1)
+    x_ang = grid.x_min + (points[:, 1] / res) * (grid.x_max - grid.x_min)
+    y_ang = grid.y_min + (points[:, 0] / res) * (grid.y_max - grid.y_min)
+    return canvas_w / 2 + scale * (x_ang - cx), canvas_h / 2 - scale * (y_ang - cy)
+
+
+def catmull_rom_controls(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    *,
+    closed: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Catmull-Rom cubic Bezier ``(p1x, p1y, cp1x, cp1y, cp2x, cp2y, p2x, p2y)`` arrays."""
+    n = len(sx)
+    if closed:
+        ex = np.empty(n + 3)
+        ey = np.empty(n + 3)
+        ex[1 : n + 1], ey[1 : n + 1] = sx, sy
+        ex[0], ey[0] = sx[-1], sy[-1]
+        ex[n + 1], ey[n + 1] = sx[0], sy[0]
+        ex[n + 2], ey[n + 2] = sx[1 % n], sy[1 % n]
+        p0x, p0y = ex[:-3], ey[:-3]
+        p1x, p1y = ex[1:-2], ey[1:-2]
+        p2x, p2y = ex[2:-1], ey[2:-1]
+        p3x, p3y = ex[3:], ey[3:]
+    else:
+        ex = np.empty(n + 2)
+        ey = np.empty(n + 2)
+        ex[1:-1], ey[1:-1] = sx, sy
+        ex[0], ey[0] = 2.0 * sx[0] - sx[1], 2.0 * sy[0] - sy[1]
+        ex[-1], ey[-1] = 2.0 * sx[-1] - sx[-2], 2.0 * sy[-1] - sy[-2]
+        p0x, p0y = ex[:-3], ey[:-3]
+        p1x, p1y = ex[1:-2], ey[1:-2]
+        p2x, p2y = ex[2:-1], ey[2:-1]
+        p3x, p3y = ex[3:], ey[3:]
+    cp1x = p1x + (p2x - p0x) / 6.0
+    cp1y = p1y + (p2y - p0y) / 6.0
+    cp2x = p2x - (p3x - p1x) / 6.0
+    cp2y = p2y - (p3y - p1y) / 6.0
+    return p1x, p1y, cp1x, cp1y, cp2x, cp2y, p2x, p2y
+
+
 def loop_to_path_d(
     loop: np.ndarray,
     grid: ContourGrid,
@@ -430,28 +794,8 @@ def loop_to_path_d(
     """Convert a contour loop to a smooth SVG path (Catmull-Rom to cubic Bezier)."""
     if len(loop) < 3:
         return None
-    res = max(grid.resolution - 1, 1)
-
-    # Vectorized grid → SVG coordinate transform
-    x_ang = grid.x_min + (loop[:, 1] / res) * (grid.x_max - grid.x_min)
-    y_ang = grid.y_min + (loop[:, 0] / res) * (grid.y_max - grid.y_min)
-    sx = canvas_w / 2 + scale * (x_ang - cx)
-    sy = canvas_h / 2 - scale * (y_ang - cy)
-
-    # Catmull-Rom control points via rolled arrays
-    p0x, p0y = np.roll(sx, 1), np.roll(sy, 1)
-    p2x, p2y = np.roll(sx, -1), np.roll(sy, -1)
-    p3x, p3y = np.roll(sx, -2), np.roll(sy, -2)
-
-    cp1x = sx + (p2x - p0x) / 6
-    cp1y = sy + (p2y - p0y) / 6
-    cp2x = p2x - (p3x - sx) / 6
-    cp2y = p2y - (p3y - sy) / 6
-
-    # Build SVG path string
-    coords = np.column_stack([cp1x, cp1y, cp2x, cp2y, p2x, p2y])
-    cmds = [f"C {a:.1f} {b:.1f} {c:.1f} {d:.1f} {e:.1f} {f:.1f}" for a, b, c, d, e, f in coords.tolist()]
-    return f"M {sx[0]:.1f} {sy[0]:.1f} " + " ".join(cmds) + " Z"
+    sx, sy = grid_to_svg_coords(loop, grid, scale, cx, cy, canvas_w, canvas_h)
+    return _catmull_rom_svg_d(sx, sy, closed=True)
 
 
 def combined_path_d(
@@ -484,48 +828,16 @@ def open_path_to_d(
     canvas_w: int,
     canvas_h: int,
 ) -> str | None:
-    """Convert an open polyline to a smooth SVG path (Catmull-Rom, no Z closure).
-
-    Uses reflected phantom points at the two endpoints so the curve
-    starts and ends tangent to the first/last segment.
-    """
+    """Convert an open polyline to a smooth SVG path (Catmull-Rom, no Z closure)."""
     n = len(points)
     if n < 2:
         return None
-    res = max(grid.resolution - 1, 1)
-
-    # Grid → SVG coordinate transform (same as loop_to_path_d)
-    x_ang = grid.x_min + (points[:, 1] / res) * (grid.x_max - grid.x_min)
-    y_ang = grid.y_min + (points[:, 0] / res) * (grid.y_max - grid.y_min)
-    sx = canvas_w / 2 + scale * (x_ang - cx)
-    sy = canvas_h / 2 - scale * (y_ang - cy)
-
+    sx, sy = grid_to_svg_coords(points, grid, scale, cx, cy, canvas_w, canvas_h)
     if n == 2:
-        return f"M {sx[0]:.1f} {sy[0]:.1f} L {sx[1]:.1f} {sy[1]:.1f}"
-
-    # Build extended arrays with reflected phantom endpoints
-    ex = np.empty(n + 2)
-    ey = np.empty(n + 2)
-    ex[1:-1] = sx
-    ey[1:-1] = sy
-    ex[0] = 2 * sx[0] - sx[1]  # phantom start
-    ey[0] = 2 * sy[0] - sy[1]
-    ex[-1] = 2 * sx[-1] - sx[-2]  # phantom end
-    ey[-1] = 2 * sy[-1] - sy[-2]
-
-    # Catmull-Rom → cubic Bezier for segments 1..n-1 in the extended array
-    parts = [f"M {sx[0]:.1f} {sy[0]:.1f}"]
-    for i in range(1, n):
-        p0x, p0y = ex[i - 1], ey[i - 1]
-        p1x, p1y = ex[i], ey[i]
-        p2x, p2y = ex[i + 1], ey[i + 1]
-        p3x, p3y = ex[i + 2] if i + 2 < n + 2 else ex[i + 1], ey[i + 2] if i + 2 < n + 2 else ey[i + 1]
-        cp1x = p1x + (p2x - p0x) / 6
-        cp1y = p1y + (p2y - p0y) / 6
-        cp2x = p2x - (p3x - p1x) / 6
-        cp2y = p2y - (p3y - p1y) / 6
-        parts.append(f"C {cp1x:.1f} {cp1y:.1f} {cp2x:.1f} {cp2y:.1f} {p2x:.1f} {p2y:.1f}")
-    return " ".join(parts)
+        x0, y0 = fmt_coord(float(sx[0])), fmt_coord(float(sy[0]))
+        x1, y1 = fmt_coord(float(sx[1])), fmt_coord(float(sy[1]))
+        return f"M{x0} {y0}L{x1} {y1}"
+    return _catmull_rom_svg_d(sx, sy, closed=False)
 
 
 # ---------------------------------------------------------------------------
@@ -574,18 +886,22 @@ def _find_iso_crossing(field_1d: np.ndarray, isovalue: float, from_start: bool) 
     return float(range_args[0])
 
 
-def _bilinear_sample(field: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
-    """Sample *field* at fractional (row, col) positions with bilinear interpolation."""
+def bilinear_sample(field: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """Sample *field* at fractional (row, col) positions with boundary-safe bilinear interpolation."""
     nr, nc = field.shape
-    r0 = np.clip(np.floor(rows).astype(int), 0, nr - 2)
-    c0 = np.clip(np.floor(cols).astype(int), 0, nc - 2)
-    dr = rows - r0
-    dc = cols - c0
+    rr = np.clip(rows, 0.0, max(nr - 1.0001, 0.0))
+    cc = np.clip(cols, 0.0, max(nc - 1.0001, 0.0))
+    r0 = np.clip(np.floor(rr).astype(np.int32), 0, max(nr - 2, 0))
+    c0 = np.clip(np.floor(cc).astype(np.int32), 0, max(nc - 2, 0))
+    r1 = np.minimum(r0 + 1, nr - 1)
+    c1 = np.minimum(c0 + 1, nc - 1)
+    dr = rr - r0
+    dc = cc - c0
     return (
-        field[r0, c0] * (1 - dr) * (1 - dc)
-        + field[r0, c0 + 1] * (1 - dr) * dc
-        + field[r0 + 1, c0] * dr * (1 - dc)
-        + field[r0 + 1, c0 + 1] * dr * dc
+        field[r0, c0] * (1.0 - dr) * (1.0 - dc)
+        + field[r0, c1] * (1.0 - dr) * dc
+        + field[r1, c0] * dr * (1.0 - dc)
+        + field[r1, c1] * dr * dc
     )
 
 
@@ -667,7 +983,7 @@ def _warped_scan_lines(
                 rows_dense, cols_dense = dense_sweep, dense_fixed
 
             # Bilinear field sample + smooth for warp
-            f_vals = _bilinear_sample(work, rows_dense, cols_dense)
+            f_vals = bilinear_sample(work, rows_dense, cols_dense)
             f_norm = np.clip((f_vals - isovalue) / (peak - isovalue), 0.0, 1.0)
             f_smooth = _smooth_1d(f_norm)
             f_smooth[0] = 0.0
@@ -698,6 +1014,7 @@ def extract_mesh_geometry(
     n_iso_levels: int = _MESH_N_ISO_LEVELS,
     n_lines: int = _MESH_N_LINES,
     warp: float = _MESH_WARP_STRENGTH,
+    min_perimeter: float = MIN_LOOP_PERIMETER,
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
     """Extract contour rings and warped grid lines from a 2D projected scalar field.
 
@@ -735,23 +1052,27 @@ def extract_mesh_geometry(
     work = -field_2d if is_negative else field_2d
 
     # --- Iso-contour rings ---
-    above = work[work > isovalue]
     iso_loops: list[np.ndarray] = []
-    if above.size > 0:
-        peak = float(np.percentile(above, 95))
-        if peak > isovalue * 1.05:
-            thresholds = np.linspace(isovalue * 1.05, peak * 0.9, n_iso_levels)
-            for thr in thresholds:
-                raw = chain_segments(marching_squares(work, float(thr)))
-                for lp in raw:
-                    offset_lp = lp + crop_offset
-                    if loop_perimeter(offset_lp) >= MIN_LOOP_PERIMETER:
-                        iso_loops.append(resample_loop(offset_lp))
+    if n_iso_levels > 0:
+        above = work[work > isovalue]
+        if above.size > 0:
+            peak = float(np.percentile(above, 95))
+            if peak > isovalue * 1.05:
+                thresholds = np.linspace(isovalue * 1.05, peak * 0.9, n_iso_levels)
+                for thr in thresholds:
+                    raw = chain_segments(marching_squares(work, float(thr)))
+                    for lp in raw:
+                        offset_lp = lp + crop_offset
+                        if loop_perimeter(offset_lp) >= min_perimeter:
+                            iso_loops.append(resample_loop(offset_lp))
 
     # --- Warped grid lines clipped to surface ---
-    h_lines = _warped_scan_lines(work, isovalue, n_lines, axis=0, warp=warp)
-    v_lines = _warped_scan_lines(work, isovalue, n_lines, axis=1, warp=warp)
-    grid_lines = [pts + crop_offset for pts in h_lines + v_lines]
+    if n_lines > 0:
+        h_lines = _warped_scan_lines(work, isovalue, n_lines, axis=0, warp=warp)
+        v_lines = _warped_scan_lines(work, isovalue, n_lines, axis=1, warp=warp)
+        grid_lines = [pts + crop_offset for pts in h_lines + v_lines]
+    else:
+        grid_lines = []
 
     return iso_loops, grid_lines
 
@@ -857,7 +1178,7 @@ def project_region_to_contours(
     )
 
     # Mesh geometry
-    if surface_style in ("mesh", "contour", "dot"):
+    if surface_style in WIREFRAME_STYLES:
         if n_mesh_iso is None:
             n_mesh_iso = 10 if surface_style == "dot" else _MESH_N_ISO_LEVELS
         iso_loops, grid_lines = extract_mesh_geometry(
@@ -879,6 +1200,621 @@ def project_region_to_contours(
 # ---------------------------------------------------------------------------
 
 
+def _as_f32_flat(vol: np.ndarray) -> tuple[np.ndarray, tuple[int, int, int]]:
+    """Return contiguous float32 ravelled view and 3D shape of *vol*."""
+    vol32 = vol if (vol.dtype == np.float32 and vol.flags.c_contiguous) else np.ascontiguousarray(vol, dtype=np.float32)
+    return vol32.ravel(), (vol32.shape[0], vol32.shape[1], vol32.shape[2])
+
+
+def _trilinear_sample_flat(
+    vflat: np.ndarray,
+    shape: tuple[int, int, int],
+    u: np.ndarray,
+    v: np.ndarray,
+    w: np.ndarray,
+    oob_val: float | np.float32 = 0.0,
+) -> np.ndarray:
+    """Fast vectorized float32 trilinear interpolation via flat 1D stride indexing."""
+    oob32 = np.float32(oob_val)
+    n1, n2, n3 = shape
+    if n1 < 2 or n2 < 2 or n3 < 2:
+        return np.full_like(u, oob32, dtype=np.float32)
+    s0, s1 = n2 * n3, n3
+    in_b = (u >= 0.0) & (u < n1 - 1.0) & (v >= 0.0) & (v < n2 - 1.0) & (w >= 0.0) & (w < n3 - 1.0)
+    uc = np.where(in_b, u, np.float32(0.0))
+    vc = np.where(in_b, v, np.float32(0.0))
+    wc = np.where(in_b, w, np.float32(0.0))
+    f0, f1, f2 = np.floor(uc), np.floor(vc), np.floor(wc)
+    i0, j0, k0 = f0.astype(np.int32), f1.astype(np.int32), f2.astype(np.int32)
+    du = uc - f0
+    dv = vc - f1
+    dw = wc - f2
+    base = i0 * s0 + j0 * s1 + k0
+    c00 = vflat[base] + (vflat[base + 1] - vflat[base]) * dw
+    c01 = vflat[base + s1] + (vflat[base + s1 + 1] - vflat[base + s1]) * dw
+    c10 = vflat[base + s0] + (vflat[base + s0 + 1] - vflat[base + s0]) * dw
+    c11 = vflat[base + s0 + s1] + (vflat[base + s0 + s1 + 1] - vflat[base + s0 + s1]) * dw
+    c0 = c00 + (c01 - c00) * dv
+    c1 = c10 + (c11 - c10) * dv
+    return np.where(in_b, c0 + (c1 - c0) * du, oob32)
+
+
+def _trilinear_sample(vol: np.ndarray, u: np.ndarray, v: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Vectorized float32 trilinear interpolation into a 3D cube volume ``vol[n1, n2, n3]``."""
+    vflat, vshape = _as_f32_flat(vol)
+    return _trilinear_sample_flat(
+        vflat,
+        vshape,
+        u if u.dtype == np.float32 else np.asarray(u, dtype=np.float32),
+        v if v.dtype == np.float32 else np.asarray(v, dtype=np.float32),
+        w if w.dtype == np.float32 else np.asarray(w, dtype=np.float32),
+    )
+
+
+@dataclass
+class CubeRaycast2D:
+    """Exact front-to-back trilinear 3D ray-cast of a cube isosurface."""
+
+    resolution: int
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    hit: np.ndarray  # (res, res) bool
+    max_val: np.ndarray  # (res, res) float — smooth max along ray
+    z_front: np.ndarray  # (res, res) float — exact sub-voxel front crossing (Å)
+    thickness: np.ndarray  # (res, res) float — exact ray chord length through isosurface (Å)
+    normals: np.ndarray  # (res, res, 3) float — unit outward front-surface normals in camera space
+    esp_front: np.ndarray | None  # (res, res) float — exact ESP sampled at (x, y, z_front)
+    gx: np.ndarray  # (res, res) float — world x (Å)
+    gy: np.ndarray  # (res, res) float — world y (Å)
+
+
+def raycast_cube_isosurface(
+    dens_cube: CubeData,
+    isovalue: float,
+    rot: np.ndarray | None,
+    atom_centroid: np.ndarray | None,
+    target_centroid: np.ndarray | None,
+    *,
+    esp_cube: CubeData | None = None,
+    vol_override: np.ndarray | None = None,
+    grad_vol: np.ndarray | None = None,
+    active_pts_rot: np.ndarray | None = None,
+    negate_normal: bool = True,
+    compute_normals: bool = True,
+    res: int = 140,
+    nz: int = 64,
+    fixed_bounds: tuple[float, float, float, float] | None = None,
+) -> CubeRaycast2D | None:
+    """March orthographic rays front-to-back through a 3D cube for exact front-surface geometry.
+
+    Uses float32 flat-stride trilinear interpolation over only the active-voxel
+    XY footprint (~50-75 ms on an 80³ cube) while giving exact front-most
+    ``z_front``, exact outward front normals (zero back-face contamination),
+    exact chord ``thickness``, and exact quantitative ``esp_front``.
+    """
+    from xyzrender.utils import transform_points
+
+    vol = vol_override if vol_override is not None else dens_cube.grid_data
+    vflat, vshape = _as_f32_flat(vol)
+    vol32 = vflat.reshape(vshape)
+    iso32 = np.float32(isovalue)
+    v_min = float(vflat.min()) if vflat.size else 0.0
+    oob_val = np.float32(min(0.0, v_min) if isovalue > 0.0 else min(v_min, float(isovalue) - 1.0))
+
+    if rot is None:
+        # Match transform_points(): no rotation means no centroid translation either.
+        r_mat = np.eye(3, dtype=float)
+        ac = np.zeros(3, dtype=float)
+        tc = np.zeros(3, dtype=float)
+    else:
+        r_mat = np.asarray(rot, dtype=float)
+        ac = np.zeros(3, dtype=float) if atom_centroid is None else np.asarray(atom_centroid, dtype=float)
+        tc = np.zeros(3, dtype=float) if target_centroid is None else np.asarray(target_centroid, dtype=float)
+
+    if active_pts_rot is not None:
+        if len(active_pts_rot) == 0:
+            return None
+        pts_rot = active_pts_rot
+    else:
+        active = np.argwhere(vol32 >= iso32)
+        if active.size == 0:
+            return None
+        pts_rot = transform_points((dens_cube.origin + active @ dens_cube.steps) * BOHR_TO_ANG, r_mat, ac, tc)
+    vox_ang = float(np.linalg.norm(dens_cube.steps, axis=1).max()) * BOHR_TO_ANG
+    z_pad = max(0.35, min(0.8, 2.0 * vox_ang))
+    z_min = float(pts_rot[:, 2].min()) - z_pad
+    z_max = float(pts_rot[:, 2].max()) + z_pad
+
+    if fixed_bounds is not None:
+        x_min, x_max, y_min, y_max = fixed_bounds
+    else:
+        pad = 1.6
+        x_min, x_max = float(pts_rot[:, 0].min()) - pad, float(pts_rot[:, 0].max()) + pad
+        y_min, y_max = float(pts_rot[:, 1].min()) - pad, float(pts_rot[:, 1].max()) + pad
+
+    # Square isotropic XY grid for clean exact normals
+    cx, cy = 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)
+    span = max(x_max - x_min, y_max - y_min, 1e-6)
+    half = 0.5 * span
+    x_min, x_max = cx - half, cx + half
+    y_min, y_max = cy - half, cy + half
+
+    xs = np.linspace(x_min, x_max, res, dtype=np.float32)
+    ys = np.linspace(y_min, y_max, res, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    # Adaptive z-step count: >= 2.2 samples per voxel along z, capped at nz
+    n_steps = min(nz, max(16, int(np.ceil((z_max - z_min) / max(0.45 * vox_ang, 1e-3))) + 1))
+    zs = np.linspace(z_max, z_min, n_steps, dtype=np.float32)
+
+    # Dilated 2D active-pixel mask cropped strictly to the active voxel bounding box (~15x faster for small lobes)
+    ax_i = np.clip(((pts_rot[:, 0] - x_min) / span * (res - 1)).astype(int), 0, res - 1)
+    ay_i = np.clip(((pts_rot[:, 1] - y_min) / span * (res - 1)).astype(int), 0, res - 1)
+    # Dilate by at least one physical voxel width so coarse SDF cubes never develop pixel gaps;
+    # scale threshold inversely with sigma^2 so peak impulse 1/(2*pi*sigma^2) never drops below it.
+    roi_sigma = min(max(2.0, vox_ang / span * res * 0.95), 14.0)
+    roi_thresh = np.float32(0.125 / (2.0 * np.pi * roi_sigma * roi_sigma))
+    roi_pad = int(4 * roi_sigma + 0.5) + 1
+    r0 = max(0, int(ay_i.min()) - roi_pad)
+    r1 = min(res, int(ay_i.max()) + roi_pad + 1)
+    c0 = max(0, int(ax_i.min()) - roi_pad)
+    c1 = min(res, int(ax_i.max()) + roi_pad + 1)
+    roi_sub = np.zeros((r1 - r0, c1 - c0), dtype=np.float32)
+    roi_sub[ay_i - r0, ax_i - c0] = 1.0
+    ry_sub, rx_sub = np.nonzero(gaussian_blur_2d(roi_sub, roi_sigma) > roi_thresh)
+    if ry_sub.size == 0:
+        return None
+    ry = ry_sub + r0
+    rx = rx_sub + c0
+
+    inv_steps = np.linalg.inv(dens_cube.steps)
+    mat = ((r_mat @ inv_steps) / BOHR_TO_ANG).astype(np.float32)
+    offset = (((ac - tc @ r_mat) / BOHR_TO_ANG - dens_cube.origin) @ inv_steps).astype(np.float32)
+
+    px_r = gx[ry, rx].astype(np.float32)
+    py_r = gy[ry, rx].astype(np.float32)
+    u0 = px_r * mat[0, 0] + py_r * mat[1, 0] + offset[0]
+    v0 = px_r * mat[0, 1] + py_r * mat[1, 1] + offset[1]
+    w0 = px_r * mat[0, 2] + py_r * mat[1, 2] + offset[2]
+    du_dz, dv_dz, dw_dz = mat[2, 0], mat[2, 1], mat[2, 2]
+
+    n_pix = ry.size
+    hit_r = np.zeros(n_pix, dtype=bool)
+    zf_r = np.full(n_pix, np.nan, dtype=np.float32)
+    zb_r = np.full(n_pix, np.nan, dtype=np.float32)
+    mv_r = np.full(n_pix, oob_val, dtype=np.float32)
+    prev_val = np.full(n_pix, oob_val, dtype=np.float32)
+    prev_z = np.float32(zs[0])
+    dz_step = np.float32(zs[1] - zs[0]) if n_steps > 1 else np.float32(0.0)
+    step_u, step_v, step_w = dz_step * du_dz, dz_step * dv_dz, dz_step * dw_dz
+    u_cur = u0 + prev_z * du_dz
+    v_cur = v0 + prev_z * dv_dz
+    w_cur = w0 + prev_z * dw_dz
+
+    for idx_z, z_val in enumerate(zs):
+        val = _trilinear_sample_flat(vflat, vshape, u_cur, v_cur, w_cur, oob_val)
+        np.maximum(mv_r, val, out=mv_r)
+        above = val >= iso32
+        first = (~hit_r) & above
+        if first.any():
+            if idx_z == 0:
+                zf_r[first] = z_val
+            else:
+                dv_s = val[first] - prev_val[first]
+                t = np.clip(np.where(np.abs(dv_s) > 1e-12, (iso32 - prev_val[first]) / dv_s, 0.5), 0.0, 1.0)
+                zf_r[first] = prev_z + t * (z_val - prev_z)
+            hit_r |= first
+        if above.any():
+            zb_r[above] = z_val
+        prev_val = val
+        prev_z = z_val
+        u_cur += step_u
+        v_cur += step_v
+        w_cur += step_w
+
+    hit = np.zeros((res, res), dtype=bool)
+    z_front = np.full((res, res), np.nan, dtype=np.float32)
+    z_back = np.full((res, res), np.nan, dtype=np.float32)
+    max_val = np.full((res, res), oob_val, dtype=np.float32)
+    hit[ry, rx] = hit_r
+    z_front[ry, rx] = zf_r
+    z_back[ry, rx] = zb_r
+    max_val[ry, rx] = mv_r
+
+    normals = np.zeros((res, res, 3), dtype=np.float32)
+    normals[:, :, 2] = 1.0
+    esp_front = np.zeros((res, res), dtype=np.float32) if esp_cube is not None else None
+
+    if hit_r.any() and (compute_normals or esp_cube is not None):
+        h_mask = hit_r
+        zf_h = zf_r[h_mask]
+        if compute_normals:
+            uf = u0[h_mask] + zf_h * du_dz
+            vf = v0[h_mask] + zf_h * dv_dz
+            wf = w0[h_mask] + zf_h * dw_dz
+            # Local central-difference gradient ONLY at hit pixels (avoids 6 MB full-cube np.gradient!)
+            gflat, gshape = _as_f32_flat(grad_vol) if grad_vol is not None else (vflat, vshape)
+            h_step = np.float32(0.5)
+            gg = np.column_stack(
+                [
+                    _trilinear_sample_flat(gflat, gshape, uf + h_step, vf, wf, oob_val)
+                    - _trilinear_sample_flat(gflat, gshape, uf - h_step, vf, wf, oob_val),
+                    _trilinear_sample_flat(gflat, gshape, uf, vf + h_step, wf, oob_val)
+                    - _trilinear_sample_flat(gflat, gshape, uf, vf - h_step, wf, oob_val),
+                    _trilinear_sample_flat(gflat, gshape, uf, vf, wf + h_step, oob_val)
+                    - _trilinear_sample_flat(gflat, gshape, uf, vf, wf - h_step, oob_val),
+                ]
+            )
+            n_mat = (inv_steps.T @ r_mat.T).astype(np.float32)
+            n_cam = gg @ n_mat
+            if negate_normal:
+                n_cam = -n_cam
+            n_cam /= np.maximum(np.linalg.norm(n_cam, axis=1, keepdims=True), np.float32(1e-12))
+            n_cam[:, 2] = np.maximum(n_cam[:, 2], np.float32(0.02))
+            n_cam /= np.maximum(np.linalg.norm(n_cam, axis=1, keepdims=True), np.float32(1e-12))
+            normals[ry[h_mask], rx[h_mask]] = n_cam
+
+        if esp_cube is not None and esp_front is not None:
+            inv_e = np.linalg.inv(esp_cube.steps)
+            mat_e = ((r_mat @ inv_e) / BOHR_TO_ANG).astype(np.float32)
+            off_e = (((ac - tc @ r_mat) / BOHR_TO_ANG - esp_cube.origin) @ inv_e).astype(np.float32)
+            px_h, py_h = px_r[h_mask], py_r[h_mask]
+            ue = px_h * mat_e[0, 0] + py_h * mat_e[1, 0] + zf_h * mat_e[2, 0] + off_e[0]
+            ve = px_h * mat_e[0, 1] + py_h * mat_e[1, 1] + zf_h * mat_e[2, 1] + off_e[1]
+            we = px_h * mat_e[0, 2] + py_h * mat_e[1, 2] + zf_h * mat_e[2, 2] + off_e[2]
+            esp_front[ry[h_mask], rx[h_mask]] = _trilinear_sample(esp_cube.grid_data, ue, ve, we)
+
+    thickness = np.where(hit, np.maximum(z_front - z_back, np.float32(0.0)), np.float32(0.0))
+    return CubeRaycast2D(
+        resolution=res,
+        x_min=x_min,
+        x_max=x_max,
+        y_min=y_min,
+        y_max=y_max,
+        hit=hit,
+        max_val=max_val,
+        z_front=z_front,
+        thickness=thickness,
+        normals=normals,
+        esp_front=esp_front,
+        gx=gx,
+        gy=gy,
+    )
+
+
+def extrapolate_outside_mask(
+    field: np.ndarray,
+    mask: np.ndarray,
+    sigma: float = 1.4,
+    *,
+    outside_value: float = 0.0,
+) -> np.ndarray:
+    """Smoothly extrapolate *field* outside *mask* via normalized blur so edges stay clean.
+
+    Pixels beyond the Gaussian kernel reach (``wb <= 1e-6``) are filled with
+    *outside_value* so callers contouring signed or inverted fields do not emit
+    spurious loops around empty crop corners.
+    """
+    dtype = field.dtype if np.issubdtype(field.dtype, np.floating) else np.dtype(np.float32)
+    f = field if field.dtype == dtype else field.astype(dtype)
+    w = mask.astype(dtype)
+    wb = gaussian_blur_2d(w, sigma)
+    fb = gaussian_blur_2d(np.where(mask, f, dtype.type(0.0)), sigma)
+    filled = np.full_like(fb, dtype.type(outside_value))
+    np.divide(fb, wb, out=filled, where=wb > dtype.type(1e-6))
+    return np.where(mask, f, filled)
+
+
+def mask_far_outside(
+    field: np.ndarray, mask: np.ndarray, *, fill: float = -1.0, radius_sigma: float = 1.6
+) -> np.ndarray:
+    """Clamp pixels far outside *mask* to *fill* so clipped bands never emit spurious corner loops."""
+    near = mask | (gaussian_blur_2d(mask.astype(np.float32), radius_sigma) > np.float32(1e-3))
+    return np.where(near, field, field.dtype.type(fill))
+
+
+def extract_neutral_shade_bands(
+    shade_field: np.ndarray,
+    mask: np.ndarray,
+    crop: CropWindow,
+    *,
+    surface_style: str,
+    surface_gradient_strength: float,
+    min_perimeter: float = 8.0,
+    spacing: float = 4.0,
+) -> tuple[list[tuple[list[np.ndarray], float]], list[tuple[list[np.ndarray], float]]]:
+    """Extract hue-preserving neutral shadow and specular highlight bands over a coloured surface."""
+    if surface_style not in SHADED_STYLES or surface_gradient_strength <= 0 or not mask.any():
+        return [], []
+    scale_s = surface_gradient_strength / 1.25
+    dark_total = min(0.72, 0.40 * scale_s)
+    hi_total = min(0.40, 0.22 * scale_s)
+    # Clamp far-outside crop corners below threshold so inverted shadow contours never loop around corners.
+    inv_s = mask_far_outside(1.0 - shade_field, mask, fill=-1.0)
+    hi_s = mask_far_outside(shade_field, mask, fill=-1.0)
+    n_dark = 9 if surface_style == "smooth" else 6
+    shadow_bands: list[tuple[list[np.ndarray], float]] = []
+    for dt in np.linspace(0.24, 0.84, n_dark):
+        lps = pad_and_contour(inv_s, float(dt), crop, min_perimeter=min_perimeter, spacing=spacing)
+        if lps:
+            shadow_bands.append((lps, dark_total / n_dark))
+    n_hi = 5 if surface_style == "smooth" else 3
+    highlight_bands: list[tuple[list[np.ndarray], float]] = []
+    for ht in np.linspace(0.60, 0.92, n_hi):
+        lps = pad_and_contour(hi_s, float(ht), crop, min_perimeter=min_perimeter, spacing=spacing)
+        if lps:
+            highlight_bands.append((lps, hi_total / n_hi))
+    return shadow_bands, highlight_bands
+
+
+def neutral_shade_svg(
+    shadow_bands: list[tuple[list[np.ndarray], float]],
+    highlight_bands: list[tuple[list[np.ndarray], float]],
+    grid: ContourGrid,
+    scale: float,
+    cx: float,
+    cy: float,
+    canvas_w: int,
+    canvas_h: int,
+) -> list[str]:
+    """Emit pure-neutral black shadow and warm-white specular ``<path>`` bands."""
+    paths: list[str] = []
+    for loops, op in shadow_bands:
+        d = combined_path_d(loops, grid, scale, cx, cy, canvas_w, canvas_h)
+        if d:
+            paths.append(f'      <path d="{d}" fill="#000000" fill-opacity="{op:.3f}"/>')
+    for loops, op in highlight_bands:
+        d = combined_path_d(loops, grid, scale, cx, cy, canvas_w, canvas_h)
+        if d:
+            paths.append(f'      <path d="{d}" fill="#fffdf5" fill-opacity="{op:.3f}"/>')
+    return paths
+
+
+def outline_path_svg(
+    d_path: str,
+    outline_width: float,
+    outline_color: str,
+    *,
+    indent: str = "    ",
+    opacity: float | None = None,
+) -> str:
+    """Emit a consistent outer-silhouette outline ``<path>``."""
+    op_attr = f' opacity="{opacity:.3f}"' if opacity is not None else ""
+    return (
+        f'{indent}<path d="{d_path}" fill="none" stroke="{outline_color}" '
+        f'stroke-width="{outline_width:.2f}" stroke-linejoin="round"{op_attr}/>'
+    )
+
+
+def render_clipped_bands_svg(
+    d_outer: str,
+    clip_id: str,
+    opacity: float,
+    inner_paths: list[str],
+    *,
+    outline_width: float = 0.0,
+    outline_color: str = "#000000",
+) -> list[str]:
+    """Emit a clipped ``<g>`` of filled contour/shade ``<path>`` layers with optional outline."""
+    lines = [
+        "  <defs>",
+        f'    <clipPath id="{clip_id}"><path d="{d_outer}" fill-rule="evenodd"/></clipPath>',
+        "  </defs>",
+        f'  <g opacity="{opacity:.3f}">',
+        f'    <g clip-path="url(#{clip_id})" fill-rule="evenodd" stroke="none">',
+        *inner_paths,
+        "    </g>",
+    ]
+    if outline_width > 0:
+        lines.append(outline_path_svg(d_outer, outline_width, outline_color))
+    lines.append("  </g>")
+    return lines
+
+
+def raycast_to_shaded_lobe(
+    rc: CubeRaycast2D,
+    isovalue: float,
+    *,
+    phase: str = "pos",
+    surface_style: str = "banded",
+    surface_bands: int | None = None,
+    pad: int = 6,
+    outer_blur: float = 1.0,
+    min_perimeter: float = 8.0,
+    outer_spacing: float = 1.8,
+    outer_tol: float | None = 0.20,
+    band_min_perimeter: float = 6.0,
+    extrap_sigma: float = 1.5,
+    blur_sigma: float = 0.9,
+    fixed_range: tuple[float, float] | None = None,
+    z_depth: float | None = None,
+    centroid_3d: tuple[float, float, float] | None = None,
+    voxel_pos: np.ndarray | None = None,
+    shaded: bool = True,
+) -> LobeContour2D | None:
+    """Extract an outer silhouette and optional matte-satin shading bands from a :class:`CubeRaycast2D`."""
+    if not rc.hit.any():
+        return None
+    rc_crop = crop_nonzero_grid(rc.hit, pad=pad, up=1) or CropWindow(
+        0, rc.resolution, 0, rc.resolution, rc.resolution, 1
+    )
+    hit_c = rc_crop.slice_of(rc.hit)
+    mv_c = rc_crop.slice_of(rc.max_val)
+    nrm_c = rc_crop.slice_of(rc.normals)
+    outer_loops = pad_and_contour(
+        gaussian_blur_2d(mv_c, outer_blur),
+        isovalue,
+        rc_crop,
+        min_perimeter=min_perimeter,
+        spacing=outer_spacing,
+        adaptive_tol=outer_tol,
+    )
+    if not outer_loops:
+        return None
+    z_val = float(np.nanmean(rc.z_front[rc.hit])) if z_depth is None else z_depth
+    lobe = LobeContour2D(
+        loops=outer_loops,
+        phase=phase,
+        z_depth=z_val,
+        centroid_3d=centroid_3d if centroid_3d is not None else (0.0, 0.0, 0.0),
+        voxel_pos=voxel_pos,
+    )
+    if shaded and surface_style in SHADED_STYLES:
+        lf = half_lambert_field(nrm_c, hit_c, extrap_sigma=extrap_sigma, blur_sigma=blur_sigma)
+        n_bands = resolve_surface_bands(surface_style, surface_bands)
+        sp = 3.4 if n_bands >= 12 else 3.0
+        lobe.shade_bands = extract_shaded_bands(
+            lf,
+            hit_c,
+            rc_crop,
+            n_bands=n_bands,
+            min_perimeter=band_min_perimeter,
+            spacing=sp,
+            fixed_range=fixed_range,
+        )
+    return lobe
+
+
+def schematic_upper_density(dens_cube: CubeData, isovalue: float) -> float:
+    """Compute rotation-invariant 91st-percentile upper density threshold once per cube."""
+    d3_above = dens_cube.grid_data[dens_cube.grid_data >= isovalue]
+    if isovalue > 0.0:
+        return max(isovalue * 4.0, float(np.percentile(d3_above, 91))) if d3_above.size else isovalue * 10.0
+    return float(np.percentile(d3_above, 91)) if d3_above.size else isovalue + 1.0
+
+
+def extract_schematic_rings(
+    dens_cube: CubeData,
+    dens_max_sm: np.ndarray,
+    outer_loops: list[np.ndarray],
+    isovalue: float,
+    crop: CropWindow,
+    n_rings: int,
+    *,
+    z_depth: float = 0.0,
+    upper_dens: float | None = None,
+) -> list[LobeContour2D]:
+    """Extract rotation-invariant log-spaced schematic density rings on a raycast grid."""
+    upper = schematic_upper_density(dens_cube, isovalue) if upper_dens is None else upper_dens
+    n_r = max(2, n_rings)
+    if isovalue > 0.0 and upper > isovalue:
+        thresholds = np.geomspace(isovalue, upper, n_r)
+    elif upper > isovalue:
+        thresholds = np.linspace(isovalue, upper, n_r)
+    else:
+        return [LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_depth)]
+    layers = [LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_depth)]
+    for thr in thresholds[1:]:
+        lps = pad_and_contour(dens_max_sm, float(thr), crop, min_perimeter=8.0, spacing=3.0)
+        if lps:
+            layers.append(LobeContour2D(loops=lps, phase="pos", z_depth=z_depth))
+    return layers
+
+
+def pad_and_contour(
+    field: np.ndarray,
+    threshold: float,
+    crop: CropWindow,
+    *,
+    pre_upsampled: bool = False,
+    min_perimeter: float = 8.0,
+    spacing: float = 3.0,
+    adaptive_tol: float | None = 0.35,
+) -> list[np.ndarray]:
+    """Extract guaranteed-closed iso-contours by padding *field* below *threshold*.
+
+    Padding by 1 cell ensures no contour touches the array boundary, so
+    ``fill-rule="evenodd"`` reproduces arbitrary nested peaks, basins, and
+    holes without hairline seams between cumulative bands.  When *adaptive_tol*
+    is set (default ``0.35`` grid cells), smooth resampled loops are further
+    pruned by :func:`simplify_loop` to drop redundant knots on gentle arcs.
+    """
+    padded = np.pad(field, 1, mode="constant", constant_values=float(threshold) - 1.0)
+    raw = chain_segments(marching_squares(padded, float(threshold)))
+    if not raw:
+        return []
+    unpadded = [lp - 1.0 for lp in raw]
+    mapped = crop.map_loops(unpadded, pre_upsampled=pre_upsampled)
+    loops = [resample_loop(lp, target_spacing=spacing) for lp in mapped if loop_perimeter(lp) >= min_perimeter]
+    if adaptive_tol is not None and adaptive_tol > 0:
+        max_seg = max(spacing * 3.5, 12.0)
+        return [simplify_loop(lp, tol=adaptive_tol, max_segment=max_seg) for lp in loops]
+    return loops
+
+
+def extract_shaded_bands(
+    light_field: np.ndarray,
+    mask: np.ndarray,
+    crop: CropWindow,
+    *,
+    n_bands: int = 9,
+    pre_upsampled: bool = False,
+    min_perimeter: float = 6.0,
+    spacing: float = 3.0,
+    fixed_range: tuple[float, float] | None = None,
+) -> list[tuple[list[np.ndarray], float]]:
+    """Extract cumulative ``(loops, shade_t)`` bands for ``light_field >= threshold``."""
+    if n_bands < 2 or not mask.any():
+        return []
+    if fixed_range is not None:
+        lo, hi = fixed_range
+    else:
+        vals = light_field[mask]
+        lo = float(np.percentile(vals, 5))
+        hi = float(np.percentile(vals, 97))
+    if hi - lo < 1e-4:
+        return []
+    lf_work = mask_far_outside(light_field, mask, fill=lo - 1.0)
+    thresholds = lo + (np.arange(1, n_bands) / n_bands) * (hi - lo)
+    bands: list[tuple[list[np.ndarray], float]] = []
+    for idx, thr in enumerate(thresholds, start=1):
+        loops = pad_and_contour(
+            lf_work,
+            float(thr),
+            crop,
+            pre_upsampled=pre_upsampled,
+            min_perimeter=min_perimeter,
+            spacing=spacing,
+        )
+        if loops:
+            bands.append((loops, idx / (n_bands - 1)))
+    return bands
+
+
+def extract_depth_creases(
+    z_field: np.ndarray,
+    inner_mask: np.ndarray,
+    crop: CropWindow,
+    *,
+    percentile: float = 95.0,
+    factor: float = 0.68,
+    min_grad: float = 0.08,
+    pre_upsampled: bool = False,
+    min_perimeter: float = 10.0,
+    spacing: float = 3.0,
+) -> list[np.ndarray]:
+    """Extract internal depth-discontinuity crease contours where ``|∇z|`` spikes."""
+    if not inner_mask.any():
+        return []
+    dz_y, dz_x = np.gradient(z_field)
+    grad_z = np.where(inner_mask, np.hypot(dz_x, dz_y), 0.0)
+    pos = grad_z[grad_z > 0]
+    if pos.size == 0:
+        return []
+    g_ref = float(np.percentile(pos, percentile))
+    if g_ref < min_grad:
+        return []
+    return pad_and_contour(
+        grad_z,
+        g_ref * factor,
+        crop,
+        pre_upsampled=pre_upsampled,
+        min_perimeter=min_perimeter,
+        spacing=spacing,
+    )
+
+
 def render_lobe_svg(
     lobe: LobeContour2D,
     grid: ContourGrid,
@@ -889,22 +1825,55 @@ def render_lobe_svg(
     cy: float,
     canvas_w: int,
     canvas_h: int,
-    surface_style: str = "solid",
+    surface_style: str = "banded",
     stroke_width: float = 1.5,
     mesh_inner_width: float = 0.8,
     outline_width: float = 0.0,
     outline_color: str = "#000000",
+    *,
+    config: RenderConfig | None = None,
+    clip_id: str | None = None,
 ) -> list[str]:
-    """Render one lobe in solid/mesh/wire style. Returns SVG element strings.
+    """Render one lobe in banded/smooth/flat/schematic/mesh/contour/dot style.
 
-    ``outline_width`` and ``outline_color`` apply only in solid mode; mesh /
-    contour / dot styles already render strokes around the boundary.
+    ``outline_width`` and ``outline_color`` apply in filled modes; mesh /
+    contour / dot styles already stroke the boundary.
     """
     d_all = combined_path_d(lobe.loops, grid, scale, cx, cy, canvas_w, canvas_h)
     if not d_all:
         return []
 
-    if surface_style == "solid":
+    if surface_style in SHADED_STYLES and lobe.shade_bands and (config is None or config.surface_gradient_strength > 0):
+        from xyzrender.colors import surface_shading_ramp
+
+        n_ramp = max(
+            resolve_surface_bands(surface_style, config.surface_bands if config is not None else None),
+            len(lobe.shade_bands) + 1,
+            2,
+        )
+        ramp = surface_shading_ramp(fill_color, n_ramp, config, shadow_sat_floor=0.48)
+        cid = clip_id or f"sclip_{next(_CLIP_SEQ)}"
+        inner_paths = [f'      <path d="{d_all}" fill="{ramp[0]}"/>']
+        for loops, shade_t in lobe.shade_bands:
+            d_band = combined_path_d(loops, grid, scale, cx, cy, canvas_w, canvas_h)
+            if d_band:
+                bi = min(n_ramp - 1, max(1, round(shade_t * (n_ramp - 1))))
+                inner_paths.append(f'      <path d="{d_band}" fill="{ramp[bi]}"/>')
+        if lobe.crease_loops:
+            d_cr = combined_path_d(lobe.crease_loops, grid, scale, cx, cy, canvas_w, canvas_h)
+            if d_cr:
+                crease_col = outline_color if outline_width > 0 else ramp[0]
+                inner_paths.append(f'      <path d="{d_cr}" fill="{crease_col}" fill-opacity="0.18"/>')
+        return render_clipped_bands_svg(
+            d_all,
+            cid,
+            opacity,
+            inner_paths,
+            outline_width=outline_width,
+            outline_color=outline_color,
+        )
+
+    if surface_style in (*SCHEMATIC_STYLES, "flat", *SHADED_STYLES):
         if outline_width > 0:
             stroke_attr = f' stroke="{outline_color}" stroke-width="{outline_width:.2f}"'
         else:
@@ -1010,29 +1979,6 @@ class CropWindow:
             y_min + off_r / denom * (y_max - y_min),
             y_min + (off_r + max(h - 1, 0)) / denom * (y_max - y_min),
         )
-
-
-def voxel_projection_setup(
-    positions: np.ndarray,
-    proj_res: int,
-    *,
-    fixed_bounds: tuple[float, float, float, float] | None = None,
-) -> tuple[tuple[float, float, float, float], np.ndarray, np.ndarray]:
-    """Compute 2D projection bounds and clipped integer pixel indices ``(xi, yi)``."""
-    if fixed_bounds is not None:
-        x_min, x_max, y_min, y_max = fixed_bounds
-    else:
-        vx_xmin, vx_xmax = float(positions[:, 0].min()), float(positions[:, 0].max())
-        vx_ymin, vx_ymax = float(positions[:, 1].min()), float(positions[:, 1].max())
-        x_pad = (vx_xmax - vx_xmin) * 0.02 + 1e-9
-        y_pad = (vx_ymax - vx_ymin) * 0.02 + 1e-9
-        x_min, x_max = vx_xmin - x_pad, vx_xmax + x_pad
-        y_min, y_max = vx_ymin - y_pad, vx_ymax + y_pad
-    x_span = max(x_max - x_min, 1e-12)
-    y_span = max(y_max - y_min, 1e-12)
-    xi = np.clip(((positions[:, 0] - x_min) / x_span * (proj_res - 1)).astype(int), 0, proj_res - 1)
-    yi = np.clip(((positions[:, 1] - y_min) / y_span * (proj_res - 1)).astype(int), 0, proj_res - 1)
-    return (x_min, x_max, y_min, y_max), xi, yi
 
 
 def crop_nonzero_grid(grid: np.ndarray, *, pad: int, up: int) -> CropWindow | None:
