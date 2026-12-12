@@ -7,10 +7,14 @@ import json
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from xyzrender.types import RenderConfig
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 # ---------------------------------------------------------------------------
 # Color type
@@ -254,11 +258,11 @@ _BAND_MAX_BASE_LIGHTNESS = 0.88  # leave room for highlights on near-white atoms
 _BAND_MAX_HIGHLIGHT_LIGHTNESS = 0.98
 
 
-def get_band_colors(color: Color, cfg: RenderConfig, strength: float) -> list[Color]:
+def get_band_colors(color: Color, cfg: RenderConfig, strength: float, *, bands: int | None = None) -> list[Color]:
     """Sample a light-focused profile using the shared warm/cool colour shifts."""
-    bands = cfg.gradient_bands
+    n_bands = cfg.gradient_bands if bands is None else bands
     if strength == 0:
-        return [color] * bands
+        return [color] * n_bands
     hue, lightness, saturation = color.to_hls()
     # Reserve highlight headroom on pale bases, scaled by the requested contrast.
     contrast = max(0.0, cfg.light_shift_factor * strength)
@@ -274,8 +278,8 @@ def get_band_colors(color: Color, cfg: RenderConfig, strength: float) -> list[Co
     hi = Color.from_hls(hi_hue, min(ceiling, max(hi_lightness, lightness + 1.5 * contrast)), hi_saturation)
     lo = color.blend(lo, 0.30)
     shades = []
-    for index in range(bands):
-        t = (index + 0.5) / bands
+    for index in range(n_bands):
+        t = (index + 0.5) / n_bands
         shades.append(hi.blend(color, t / 0.4) if t <= 0.4 else color.blend(lo, (t - 0.4) / 0.6))
     return shades
 
@@ -403,11 +407,130 @@ def palette_color(name: str, t: float) -> Color:
     return stops[seg].blend(stops[seg + 1], t * n_segs - seg)
 
 
-def sample_palette(name: str, n: int) -> list[str]:
-    """Sample *n* evenly-spaced hex colours from a named palette."""
+def sample_palette(name: str, n: int, *, pad: float = 0.0) -> list[str]:
+    """Sample *n* evenly-spaced hex colours from a named palette.
+
+    Set *pad* (e.g. ``0.08``) to avoid near-black or pure-white endpoints when
+    sampling continuous colormaps for discrete categorical elements.
+    """
     if n <= 1:
         return [palette_color(name, 0.5).hex]
-    return [palette_color(name, i / (n - 1)).hex for i in range(n)]
+    lo = max(0.0, min(0.45, pad))
+    hi = 1.0 - lo
+    return [palette_color(name, lo + (hi - lo) * i / (n - 1)).hex for i in range(n)]
+
+
+# Curated default categorical palette for discrete structural groups (rings,
+# chains, secondary structures, MOF linkers, host/guest components).  Balanced
+# luminance and chroma so colour-theory shading (warm highlight / cool shadow)
+# stays legible across all entries.
+CATEGORICAL_PALETTE: tuple[str, ...] = (
+    "#3b6ea5",  # steel blue
+    "#c44e52",  # terracotta red
+    "#3a9a7e",  # sage teal
+    "#7a68a6",  # muted plum
+    "#cc9933",  # ochre gold
+    "#488fa3",  # slate cyan
+    "#d4745a",  # coral
+    "#6d8f4a",  # olive moss
+)
+
+
+def discrete_palette(
+    palette: str | Sequence[str] | None,
+    n: int,
+    *,
+    pad: float = 0.08,
+) -> list[str]:
+    """Resolve *n* discrete hex colours from a palette name, colour, or list.
+
+    - ``None`` or ``"default"``: cycles :data:`CATEGORICAL_PALETTE`.
+    - Name in :data:`PALETTES`: samples *n* evenly-spaced points with endpoint
+      padding *pad* so continuous colormaps work cleanly as discrete colours.
+    - Single colour string (hex or CSS4 name): repeats that colour *n* times.
+    - Sequence of colour strings: resolves and cycles them.
+    """
+    if n <= 0:
+        return []
+    if palette is None or (isinstance(palette, str) and palette.strip().lower() in ("", "default", "xyzrender")):
+        return [CATEGORICAL_PALETTE[i % len(CATEGORICAL_PALETTE)] for i in range(n)]
+    if isinstance(palette, str):
+        key = palette.strip()
+        if key in PALETTES:
+            return sample_palette(key, n, pad=pad)
+        resolved = resolve_color(key)
+        return [resolved] * n
+    resolved_list = [resolve_color(c) for c in palette]
+    if not resolved_list:
+        return [CATEGORICAL_PALETTE[i % len(CATEGORICAL_PALETTE)] for i in range(n)]
+    return [resolved_list[i % len(resolved_list)] for i in range(n)]
+
+
+def surface_shading_ramp(
+    base_color: str,
+    n_bands: int,
+    cfg: RenderConfig | None = None,
+    *,
+    strength: float | None = None,
+    shadow_sat_floor: float = 0.45,
+) -> list[str]:
+    """Generate *n_bands* shadow→base→highlight matte-satin hex shades.
+
+    Uses ``xyzrender``'s warm-to-cool colour-theory shifts (``Color.lighten``
+    warm-yellow highlight → base → ``Color.darken`` cool-blue shadow) scaled by
+    *cfg*'s shift factors and *strength* (defaults to
+    ``cfg.surface_gradient_strength`` or ``1.25``; ``0.0`` disables contrast),
+    with a saturation floor on chromatic shadows so blue and red surfaces stay
+    crisp and rich rather than turning muddy grey.
+    """
+    n = max(1, n_bands)
+    base = Color.from_str(base_color)
+    h_fac = cfg.hue_shift_factor if cfg is not None else 0.2
+    l_fac = cfg.light_shift_factor if cfg is not None else 0.2
+    s_fac = cfg.saturation_shift_factor if cfg is not None else 0.2
+    s = (cfg.surface_gradient_strength if cfg is not None else 1.25) if strength is None else strength
+    if n == 1 or s <= 0:
+        return [base.hex] * n
+
+    hue, lightness, saturation = base.to_hls()
+    sat_weight = min(1.0, max(0.0, (saturation - 0.05) / 0.15))
+    h_scale = min(1.0, h_fac * sat_weight * s)
+    s_scale = s_fac * sat_weight * s
+    l_step = (0.19 / 0.15) * l_fac * s  # scales cleanly with light_shift_factor (0 -> flat lightness)
+
+    # Smooth highlight/shadow bounds: capped so pale bands stay tinted over white backgrounds
+    hi_cap = min(0.86, 0.78 + 0.04 * max(0.0, s - 1.25))
+    lo_floor = max(0.08, 0.22 - 0.10 * max(0.0, s - 1.25))
+
+    # Compute highlight and shadow directly in HLS (avoids 8-bit RGB black/white hue collapse at high s)
+    if lightness >= hi_cap:
+        hi = base
+    else:
+        d_warm = ((60.0 - hue + 180.0) % 360.0) - 180.0
+        hi_h = (hue + d_warm * h_scale) % 360.0
+        hi_l = min(hi_cap, lightness + max(l_fac * s * (1.0 - lightness), l_step))
+        hi_s_raw = max(0.0, min(1.0, saturation * (1.0 - s_scale)))
+        hi_s = max(hi_s_raw * 0.92, min(saturation, 0.34))
+        hi = Color.from_hls(hi_h, hi_l, hi_s)
+
+    if lightness <= lo_floor:
+        lo = base
+    else:
+        d_cool = ((240.0 - hue + 180.0) % 360.0) - 180.0
+        lo_h = (hue + d_cool * h_scale) % 360.0
+        lo_l_raw = max(0.0, lightness * (1.0 - l_fac * s * 3.0))
+        lo_l = max(lo_floor, min(lo_l_raw, lightness - l_step))
+        lo_s_raw = max(0.0, min(1.0, saturation + (1.0 - saturation) * s_scale))
+        lo_s = min(0.95, max(lo_s_raw, shadow_sat_floor) if saturation > 0.12 else lo_s_raw)
+        lo = Color.from_hls(lo_h, lo_l, lo_s)
+
+    # Sample at band centers (i + 0.5) / n so coarse 3-band surfaces avoid extreme white/black slabs
+    shades: list[str] = []
+    for i in range(n):
+        t = (i + 0.5) / n
+        c = lo.blend(base, t / 0.48) if t <= 0.48 else base.blend(hi, (t - 0.48) / 0.52)
+        shades.append(c.hex)
+    return shades
 
 
 _BOND_DARKEN_T: float = 0.3  # blend toward black — shared by mol_color, highlight, overlay

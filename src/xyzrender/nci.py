@@ -29,6 +29,7 @@ from xyzrender.contours import (
     compute_grid_positions,
     cube_corners_ang,
     gaussian_blur_2d,
+    outline_path_svg,
     project_region_to_contours,
     render_lobe_svg,
     upsampled_resolution,
@@ -703,6 +704,8 @@ def nci_lobe_svg_items(
     surface_style: str = "solid",
     stroke_width: float = 1.5,
     mesh_inner_width: float = 0.8,
+    outline_width: float = 0.0,
+    outline_color: str = "#000000",
 ) -> list[tuple[float, list[str]]]:
     """Return per-lobe ``(z_depth, svg_lines)`` pairs for z-sorted rendering.
 
@@ -746,14 +749,23 @@ def nci_lobe_svg_items(
                 items.append((lobe.z_depth, svg_lines))
     elif nci.raster_png:
         for i, lobe in enumerate(nci.lobes):
-            use_str = f'  <use href="#nci_raster" clip-path="url(#nci_clip_{i})" opacity="{opacity:.3f}"/>'
-            items.append((lobe.z_depth, [use_str]))
+            lines_l = [f'  <use href="#nci_raster" clip-path="url(#nci_clip_{i})" opacity="{opacity:.3f}"/>']
+            if outline_width > 0:
+                d = combined_path_d(lobe.loops, nci, scale, cx, cy, canvas_w, canvas_h)
+                if d:
+                    lines_l.append(outline_path_svg(d, outline_width, outline_color, indent="  ", opacity=opacity))
+            items.append((lobe.z_depth, lines_l))
     else:
+        stroke_attr = (
+            f'stroke="{outline_color}" stroke-width="{outline_width:.2f}" stroke-linejoin="round"'
+            if outline_width > 0
+            else 'stroke="none"'
+        )
         for lobe in nci.lobes:
             color = lobe.lobe_color if lobe.lobe_color is not None else nci.color
             d = combined_path_d(lobe.loops, nci, scale, cx, cy, canvas_w, canvas_h)
             if d:
-                path_str = f'  <path d="{d}" fill="{color}" fill-rule="evenodd" stroke="none" opacity="{opacity:.3f}"/>'
+                path_str = f'  <path d="{d}" fill="{color}" fill-rule="evenodd" {stroke_attr} opacity="{opacity:.3f}"/>'
                 items.append((lobe.z_depth, [path_str]))
 
     # nci.lobes is already sorted ascending z_depth; items preserves that order

@@ -95,6 +95,7 @@ xyzrender "$DIR/caffeine_homo.cube" --mo --surface-style mesh -o "$IMG/caffeine_
 xyzrender "$DIR/caffeine_homo.cube" --mo --surface-style contour -o "$IMG/caffeine_homo_contour.svg"
 xyzrender "$DIR/caffeine_homo.cube" --mo --surface-style dot -o "$IMG/caffeine_homo_dot.svg"
 xyzrender "$DIR/caffeine_dens.cube" --dens --surface-style contour -o "$IMG/caffeine_dens_contour.svg"
+xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --surface-style mesh -o "$IMG/caffeine_esp_mesh.svg"
 xyzrender "$DIR/base-pair-dens.cube" --nci-surf "$DIR/base-pair-grad.cube" --surface-style mesh -o "$IMG/base-pair-nci_mesh.svg"
 
 echo "=== Density surface ==="
@@ -103,8 +104,12 @@ xyzrender "$DIR/caffeine_dens.cube" --dens --dens-color teal --opacity 0.75 -o "
 xyzrender "$DIR/caffeine_dens.cube" --dens -o "$IMG/caffeine_dens.svg" --gif-rot -go "$IMG/caffeine_dens.gif"
 
 echo "=== ESP surface ==="
-xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" -o "$IMG/caffeine_esp.svg"
+xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" -o "$IMG/caffeine_esp.svg" --gif-rot -go "$IMG/caffeine_esp.gif"
 xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --iso 0.005 --opacity 0.75 -o "$IMG/caffeine_esp_custom.svg"
+
+echo "=== Molecular surfaces & internal cavities ==="
+xyzrender "$DIR/caffeine.xyz" --surf -o "$IMG/caffeine_surf.svg"
+xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --void -o "$IMG/pd_cage_void.svg"
 
 echo "=== GIF animations ==="
 xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_gif.svg" --gif-rot -go "$IMG/caffeine.gif"

@@ -1195,7 +1195,6 @@ def _prepare_source_style(
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
-    surface_style: str | None = None,
     surface_modes: tuple[str, ...] = (),
     no_cell: bool = False,
     cell_color: str | None = None,
@@ -1267,7 +1266,6 @@ def _prepare_source_style(
         dof_strength=dof_strength,
         glow_strength=glow_strength,
         radius_scale=radius_scale,
-        surface_style=surface_style,
         **preset_style,
     )
     if vector is not None:
@@ -1628,6 +1626,8 @@ def _validate_and_compute_surfaces(
     esp: "str | os.PathLike | None",
     nci: "str | os.PathLike | None",
     overrides: SurfaceOverrides,
+    surf: "bool | str | list[int] | None" = None,
+    void: "bool | str | list[int] | None" = None,
 ) -> None:
     """Compute admitted surfaces after checking their physical volume inputs.
 
@@ -1651,45 +1651,55 @@ def _validate_and_compute_surfaces(
     has_dens = bool(dens)
     has_esp = esp is not None
     has_nci = nci is not None
+    has_surf = surf is not None and surf is not False
+    has_void = void is not None and void is not False
 
-    if not (has_mo or has_dens or has_esp or has_nci):
+    if not (has_mo or has_dens or has_esp or has_nci or has_surf or has_void):
         return
 
-    mo_params, dens_params, esp_params, nci_params = build_surface_params(
-        cfg,
-        overrides,
-        has_mo=has_mo,
-        has_dens=has_dens,
-        has_esp=has_esp,
-        has_nci=has_nci,
-    )
+    if has_mo or has_dens or has_esp or has_nci:
+        mo_params, dens_params, esp_params, nci_params = build_surface_params(
+            cfg,
+            overrides,
+            has_mo=has_mo,
+            has_dens=has_dens,
+            has_esp=has_esp,
+            has_nci=has_nci,
+        )
 
-    from xyzrender.cube import parse_cube
-    from xyzrender.surfaces import (
-        _compute_dens_surface,
-        _compute_esp_surface,
-        _compute_mo_surface,
-        _compute_nci_surface,
-    )
+        from xyzrender.cube import parse_cube
+        from xyzrender.surfaces import (
+            _compute_dens_surface,
+            _compute_esp_surface,
+            _compute_mo_surface,
+            _compute_nci_surface,
+        )
 
-    if mo_params is not None:
-        _compute_mo_surface(rmol, cube_data, cfg, mo_params)
+        if mo_params is not None:
+            _compute_mo_surface(rmol, cube_data, cfg, mo_params)
 
-    if dens_params is not None:
-        _compute_dens_surface(rmol, cube_data, cfg, dens_params)
+        if dens_params is not None:
+            _compute_dens_surface(rmol, cube_data, cfg, dens_params)
 
-    if esp_params is not None and esp is not None and cube_data is not None:
-        if cfg.cmap_range is not None and cfg.cmap_symm:
-            msg = "--cmap-range and --cmap-symm are mutually exclusive"
-            raise ValueError(msg)
-        if cfg.surface_style != "solid":
-            logger.info("ESP uses raster rendering; --surface-style %s is ignored", cfg.surface_style)
-        esp_cube = parse_cube(str(esp))
-        _compute_esp_surface(rmol, cube_data, esp_cube, cfg, esp_params)
+        if esp_params is not None and esp is not None and cube_data is not None:
+            if cfg.cmap_range is not None and cfg.cmap_symm:
+                msg = "--cmap-range and --cmap-symm are mutually exclusive"
+                raise ValueError(msg)
+            esp_cube = parse_cube(str(esp))
+            _compute_esp_surface(rmol, cube_data, esp_cube, cfg, esp_params)
 
-    if nci_params is not None and nci is not None and cube_data is not None:
-        nci_cube = parse_cube(str(nci))
-        _compute_nci_surface(rmol, cube_data, nci_cube, cfg, nci_params, iso_was_explicit=iso_was_explicit)
+        if nci_params is not None and nci is not None and cube_data is not None:
+            nci_cube = parse_cube(str(nci))
+            _compute_nci_surface(rmol, cube_data, nci_cube, cfg, nci_params, iso_was_explicit=iso_was_explicit)
+
+    if has_surf or has_void:
+        from xyzrender.surfaces import _compute_surf_surface, _compute_void_surface, build_mol_surface_params
+
+        s_params, v_params = build_mol_surface_params(cfg, rmol.graph, surf=surf, void=void)
+        if s_params is not None:
+            _compute_surf_surface(rmol.graph, cfg, s_params)
+        if v_params is not None:
+            _compute_void_surface(rmol.graph, cfg, v_params)
 
 
 def _apply_cell_config(

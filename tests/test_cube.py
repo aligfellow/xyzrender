@@ -257,8 +257,8 @@ def test_contours_mesh_contour_dot_and_open_path_svg():
     grid = _Grid()
     open_d = open_path_to_d(grid_lines[0], grid, 20.0, 0.0, 0.0, 200, 200)
     assert open_d is not None
-    assert open_d.startswith("M ")
-    assert not open_d.endswith("Z")
+    assert open_d.startswith("M")
+    assert not open_d.endswith(("Z", "z"))
 
     lobe = LobeContour2D(loops=loops, phase="pos", z_depth=0.0, mesh_iso_loops=iso_loops, mesh_grid_lines=grid_lines)
 
@@ -274,15 +274,105 @@ def test_contours_mesh_contour_dot_and_open_path_svg():
     contour = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="contour")
     contour_paths = [ln for ln in contour if "<path " in ln]
     assert len(contour_paths) == 1 + len(iso_loops)
-    assert all('fill="none"' in ln and ' Z"' in ln and "stroke-dasharray=" not in ln for ln in contour_paths)
+    assert all('fill="none"' in ln and 'z"' in ln and "stroke-dasharray=" not in ln for ln in contour_paths)
 
     mesh = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="mesh")
     mesh_paths = [ln for ln in mesh if "<path " in ln]
     assert len(mesh_paths) == 1 + len(grid_lines)
-    assert ' Z"' in mesh_paths[0]
-    assert all('fill="none"' in ln and ' Z"' not in ln for ln in mesh_paths[1:])
+    assert 'z"' in mesh_paths[0]
+    assert all('fill="none"' in ln and 'z"' not in ln for ln in mesh_paths[1:])
 
     dot = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="dot")
     dot_paths = [ln for ln in dot if "<path " in ln]
     assert len(dot_paths) == 1 + len(iso_loops)
     assert all('fill="none"' in ln and "stroke-dasharray=" in ln and 'stroke-linecap="round"' in ln for ln in dot_paths)
+
+
+def test_voxel_positions_ang_matches_full_grid():
+    """voxel_positions_ang matches compute_grid_positions on oblique cube grids."""
+    from xyzrender.contours import compute_grid_positions, voxel_positions_ang
+
+    cube = CubeData(
+        atoms=[("C", (0.0, 0.0, 0.0))],
+        origin=np.array([-1.5, -2.0, -1.0]),
+        steps=np.array([[0.3, 0.05, 0.0], [0.0, 0.25, 0.02], [0.01, 0.0, 0.4]]),
+        grid_shape=(7, 9, 11),
+        grid_data=np.zeros((7, 9, 11), dtype=np.float32),
+        mo_index=None,
+    )
+    full = compute_grid_positions(cube)
+    idx = np.array([0, 17, 123, 512, full.shape[0] - 1], dtype=np.intp)
+    np.testing.assert_allclose(voxel_positions_ang(cube, idx), full[idx], atol=1e-5)
+    assert voxel_positions_ang(cube, np.empty(0, dtype=np.intp)).shape == (0, 3)
+
+
+def test_stitch_gif_mixed_opaque_and_late_transparent_frame(tmp_path):
+    """_stitch_gif preserves all frames and colour/alpha fidelity on opaque and transparent inputs."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xyzrender.gif import _stitch_gif
+
+    def _png(pos: int, alpha: int = 255) -> bytes:
+        im = Image.new("RGBA", (32, 32), (255, 255, 255, alpha))
+        im.paste((200, 40, 40, 255), (pos * 2, pos * 2, pos * 2 + 4, pos * 2 + 4))
+        buf = BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    opaque_frames = [_png(i, alpha=255) for i in range(10)]
+    out_opaque = tmp_path / "opaque.gif"
+    _stitch_gif(opaque_frames, str(out_opaque), fps=10)
+    with Image.open(out_opaque) as gim:
+        assert getattr(gim, "n_frames", 1) == 10
+        gim.seek(3)
+        assert getattr(gim, "disposal_method", None) == 2
+
+    frames = list(opaque_frames)
+    frames[3] = _png(3, alpha=0)
+    out = tmp_path / "mixed.gif"
+    _stitch_gif(frames, str(out), fps=10)
+    with Image.open(out) as gim:
+        assert getattr(gim, "n_frames", 1) == 10
+        gim.seek(3)
+        assert getattr(gim, "disposal_method", None) == 2
+
+
+def test_render_rot_frame_reused_worker_does_not_mutate_scene(tmp_path):
+    """Calling _render_rot_frame repeatedly in the same worker must not accumulate rotations."""
+    import pickle
+
+    from xyzrender.api import load
+    from xyzrender.config import bind_appearance, build_render_config
+    from xyzrender.gif import _render_rot_frame
+    from xyzrender.renderer import drawing_scene
+
+    mol = load("examples/structures/caffeine_dens.cube")
+    cfg = build_render_config({}, {})
+    legend = bind_appearance(mol.graph, cfg)
+    scene = drawing_scene(mol.graph, cfg, legend)
+    orig_pos = np.array([d["position"] for _, d in scene.graph.nodes(data=True)], dtype=float)
+    pivot = orig_pos.mean(axis=0)
+    axis = np.array([0.0, 1.0, 0.0])
+
+    # Call the same worker with the same shared scene for 0°, 90°, then 0° again
+    for idx, angle in ((0, 0.0), (1, 90.0), (2, 0.0)):
+        _render_rot_frame(
+            (idx, angle),
+            scene=scene,
+            rotation_axis=axis,
+            rotation_center=pivot,
+            surfaces=(),
+            surface_caches=(),
+            spool_dir=str(tmp_path),
+        )
+
+    # Shared scene must remain unmutated, and frame 2 (0°) must match frame 0 (0°) exactly
+    after_pos = np.array([d["position"] for _, d in scene.graph.nodes(data=True)], dtype=float)
+    np.testing.assert_allclose(after_pos, orig_pos, atol=1e-12)
+    with (tmp_path / "0.pickle").open("rb") as f0, (tmp_path / "2.pickle").open("rb") as f2:
+        s0, s2 = pickle.load(f0), pickle.load(f2)
+    p0 = np.array([d["position"] for _, d in s0.graph.nodes(data=True)], dtype=float)
+    p2 = np.array([d["position"] for _, d in s2.graph.nodes(data=True)], dtype=float)
+    np.testing.assert_allclose(p2, p0, atol=1e-12)
