@@ -50,7 +50,9 @@ xyzrender caffeine_homo.cube --mo --surface-style dot
 
 | Style | Description |
 |-------|-------------|
-| `solid` (default) | Filled surfaces with depth cueing |
+| `banded` (default) | 9 matte-satin directional 3D shading bands |
+| `smooth` | 18 matte-satin bands for a softer satin gradient |
+| `flat` | Unshaded translucent fill (legacy MO appearance) |
 | `mesh` | Warped grid lines emulating a 3D wireframe |
 | `contour` | Iso-value contour rings showing surface depth |
 | `dot` | Stippled contour rings (dots denser toward centre) |
@@ -62,9 +64,12 @@ xyzrender caffeine_homo.cube --mo --surface-style dot
 | `--mo` | Enable MO lobe rendering (required for `.cube` or `.cub` input) |
 | `--iso` | Isosurface threshold (default: 0.05 — smaller value = larger lobes) |
 | `--opacity` | Surface opacity (default: 0.6 when `--mo` is active, otherwise 1.0) |
-| `--surface-style STYLE` | Surface rendering style: `solid`, `mesh`, `contour`, `dot` |
+| `--surface-style STYLE` | Surface rendering style: `banded` (default), `smooth`, `flat`, `mesh`, `contour`, `dot` |
+| `--surface-bands N` | Override band count for `banded`/`smooth` |
+| `--surface-gradient-strength FLOAT` | Surface shading contrast strength (default: `1.25`; `0` = flat) |
+| `--surface-outline-width [PX]` | Opt-in silhouette outline across all surface types (default: 0 = off) |
 | `--mo-colors POS NEG` | Lobe colors as hex or [named color](https://matplotlib.org/stable/gallery/color/named_colors.html) (default: `steelblue` `maroon`) |
-| `--mo-outline-width PX` | Outline stroke per lobe (solid style only; pair with `--opacity 1.0` for crisp edges) |
+| `--mo-outline-width PX` | Outline stroke per MO lobe (pair with `--opacity 1.0` for crisp edges) |
 | `--mo-outline-color COLOR` | Outline color (default: black) |
 | `--flat-mo` | Disable depth-fog colour blend on MO lobes |
 | `--mo-blur SIGMA` | Gaussian blur sigma for lobe smoothing (default: 0.8, ADVANCED) |

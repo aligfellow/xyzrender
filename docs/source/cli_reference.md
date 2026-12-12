@@ -117,19 +117,30 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 |------|-------------|
 | `--mo` | Render MO lobes from `.cube` or `.cub` input |
 | `--mo-colors POS NEG` | MO lobe colors (hex or named) |
-| `--mo-outline-width [PX]` | Outline stroke per lobe (solid style only; pair with `--opacity 1.0` for crisp edges). Bare flag = 5.0; 0 = off |
-| `--mo-outline-color COLOR` | Outline color (default: black) |
+| `--mo-outline-width [PX]` | Outline stroke per MO lobe (pair with `--opacity 1.0` for crisp edges). Bare flag = 5.0; 0 = off |
+| `--mo-outline-color COLOR` | MO outline color (default: black) |
 | `--mo-blur SIGMA` | MO Gaussian blur sigma (default: 0.8, advanced) |
 | `--mo-upsample N` | MO contour upsample factor (default: 3, advanced) |
 | `--flat-mo` | Disable depth-fog colour blend on MO lobes (textbook flat colours) |
 | `--dens` | Render density isosurface from `.cube` or `.cub` input |
 | `--dens-color` | Density surface color (default: `steelblue`) |
-| `--esp CUBE` | ESP cube file for potential coloring (implies `--dens`) |
+| `--esp CUBE` | ESP cube file for potential coloring (implies `--dens`; 100% pure-vector SVG) |
+| `--surf [ATOMS]` | Render fast 2.5D solvent/vdW molecular surface (optional atom selector; inherits `--cmap` if active) |
+| `--surf-color COLOR` | Molecular surface base color (default: `steelblue`) |
+| `--surf-probe ANG` | Solvent probe radius for `--surf` in Å (default: 1.4) |
+| `--surf-layer LAYER` | Depth placement for `--surf`: `front` (default) or `back` |
+| `--void [ATOMS]` | Render automatic rolling-ball percolation internal cavity SDF (supports multi-replica supercells) |
+| `--void-color COLOR` | Internal cavity surface color (default: `peru`) |
+| `--void-probe ANG` | Optional manual window-sealing probe radius for `--void` in Å (default: auto) |
 | `--nci-surf CUBE` | Interaction surface cube — auto-classified as `low_field` (NCIPLOT RDG) or `high_field` (Multiwfn IGMH δg) |
 | `--nci-mode MODE` | NCI surface coloring: `avg` (default), `pixel`, `uniform`, or a colour name/hex |
 | `--iso` | Isosurface threshold. Defaults: MO `0.05`, density/ESP `0.001`. Interaction surfaces are *starting points* — tune per cube: low-field RDG `0.3`; IGMH `dg_inter` `0.005`, `dg_intra` `0.05`–`0.3` |
 | `--opacity` | Surface opacity multiplier (default: 1.0; >1 boosts) |
-| `--surface-style STYLE` | Surface rendering style: `solid` (default), `mesh`, `contour`, `dot`. Density falls back to `contour` for `mesh`; ESP raster ignores style |
+| `--surface-style STYLE` | Surface rendering style: `banded` (default, 9 matte-satin bands), `smooth` (18 bands), `flat` (unshaded single fill; legacy MO), `schematic` (6 fading concentric rings; legacy density/ESP), `mesh`, `contour`, `dot` (`solid` is a deprecated alias for `schematic`) |
+| `--surface-bands N` | Override band/ring count for `banded`, `smooth`, `schematic`, `contour`, `dot`, or stepped pore spheres |
+| `--surface-gradient-strength FLOAT` | Surface shading contrast strength (default: `1.25`; `0` = flat, independent of atom/bond shading) |
+| `--surface-outline-width [PX]` | Opt-in outer contour outline across MO, density, ESP, `--surf`, `--void`, NCI, and pore spheres (default: 0 = off) |
+| `--surface-outline-color COLOR` | Surface outline color (default: `#000000`) |
 
 ## Convex hull / faces / pore
 

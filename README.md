@@ -29,7 +29,7 @@ Most molecular visualisation tools require manual setup: loading files into a GU
 - **Stereochemistry labels** — R/S, E/Z, axial, planar (metallocene and CIP), and helical chirality labels detected and annotated automatically via [`xyzgraph`](https://github.com/aligfellow/xyzgraph)
 - **Non-covalent interactions** — hydrogen bonds and other weak interactions shown as dotted lines, detected automatically via [`xyzgraph`](https://github.com/aligfellow/xyzgraph)
 - **Bond display rules** — selectively hide or add bonds using element categories (`M`, `sbm`, `L`, `het`), element pairs (`M-L`, `Fe-het`), pi-coordination (`M-pi`), or atom indices; haptic mode replaces pi-coordination fans with single centroid bonds
-- **Surfaces** — molecular orbitals, electron density, ESP colormapping, NCI surfaces, and vdW spheres; solid, mesh, contour, and dot styles; lobe outlines for opaque MOs; interlocked-silhouette vdW spheres based on [CineMol](https://github.com/moltools/CineMol)-style
+- **Surfaces** — pure-vector molecular orbitals, electron density, ESP colormapping, NCI surfaces, molecular envelopes (`--surf`), internal cavities (`--void`), and interlocked vdW spheres ([CineMol](https://github.com/moltools/CineMol)-style); `banded` (default), `smooth`, `flat`, `schematic`, `mesh`, `contour`, and `dot` styles with opt-in outlines
 - **Styling** — highlight & molecule color, radius scaling (by element, category, or index), per-atom fill opacity (bond-agnostic), style regions, atom property colormaps with colorbar, and depth-of-field / depth-fog effects
 - **Annotations** — distances, angles, dihedrals, custom labels, atom indices, and 3D vector arrows (dipoles, forces, fields)
 - **Structural overlay** — overlay two structures in contrasting colours; auto-aligned by best-fit (centres on the metals when present, falls back to fuzzy substructure matching that tolerates atom substitutions, then geometric best-fit). Override with `--align-atoms`. Per-overlay style knobs; `--no-align` keeps raw coords
@@ -198,7 +198,7 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 |----------------------------|----------------|---------------|
 | ![cmap gif](examples/images/caffeine_cmap.gif) | ![cmap](examples/images/caffeine_cmap.svg) | ![cbar](examples/images/caffeine_cmap_colorbar.svg) |
 
-### Surfaces (cube files)
+### Surfaces
 
 | MO (HOMO) | MO (LUMO) | Density |
 |-----------|-----------|---------|
@@ -208,9 +208,13 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 |-----|----------------|----------------|--------------------------|
 | ![esp](examples/images/caffeine_esp.svg) | ![esp cbar](examples/images/caffeine_esp_cbar.svg) | ![esp coolwarm](examples/images/caffeine_esp_coolwarm.svg) | ![esp fixed range](examples/images/caffeine_esp_cmap_range.svg) |
 
-| MO mesh | MO contour | MO dot | Density contour |
-|---------|------------|--------|-----------------|
-| ![mesh](examples/images/caffeine_homo_mesh.svg) | ![contour](examples/images/caffeine_homo_contour.svg) | ![dot](examples/images/caffeine_homo_dot.svg) | ![dens contour](examples/images/caffeine_dens_contour.svg) |
+| MO mesh | MO contour | MO dot | ESP mesh |
+|---------|------------|--------|----------|
+| ![mesh](examples/images/caffeine_homo_mesh.svg) | ![contour](examples/images/caffeine_homo_contour.svg) | ![dot](examples/images/caffeine_homo_dot.svg) | ![esp mesh](examples/images/caffeine_esp_mesh.svg) |
+
+| Molecular surface (`--surf`) | Internal cavity (`--void`) | Density contour |
+|------------------------------|----------------------------|-----------------|
+| ![caffeine surf](examples/images/caffeine_surf.svg) | ![pd cage void](examples/images/pd_cage_void.svg) | ![dens contour](examples/images/caffeine_dens_contour.svg) |
 
 | NCI surface (H-bond) | NCI surface (pi-stack) | NCI mesh | Vector arrows |
 |-----------------------|------------------------|----------|---------------|
@@ -242,9 +246,9 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 |---------------------------|------------|----|------------------------|
 | ![ts rot](examples/images/bimp_nci_ts.gif) | ![trj](examples/images/bimp_trj.gif) | ![ts](examples/images/mn-h2.gif) | ![Methanol vibrational transition](examples/images/methanol.gif) |
 
-| Overlay rotation | MO | Density | 
-|----------|---------------------------|------------|
-| ![overlay gif](examples/images/isothio_overlay.gif) | ![homo](examples/images/caffeine_homo.gif) | ![dens](examples/images/caffeine_dens.gif) | 
+| Overlay rotation | MO | Density | ESP |
+|----------|---------------------------|------------|-----|
+| ![overlay gif](examples/images/isothio_overlay.gif) | ![homo](examples/images/caffeine_homo.gif) | ![dens](examples/images/caffeine_dens.gif) | ![esp gif](examples/images/caffeine_esp.gif) |
 
 | Vectors | Diffuse / assembly |
 |-----|--------------------|
