@@ -104,13 +104,15 @@ def align(
     )
     from xyzrender.mcs import find_mcs_mapping
     from xyzrender.selectors import resolve_atom_indices
-    from xyzrender.utils import mcs_kabsch_align
+    from xyzrender.utils import RigidTransform, mcs_kabsch_align
 
     log = logging.getLogger(__name__)
 
     pos1, nodes1 = _positions(mol1_graph)
     pos2, nodes2 = _positions(mol2_graph)
-    n1, n2 = len(nodes1), len(nodes2)
+    real_idx1 = [i for i, n in enumerate(nodes1) if mol1_graph.nodes[n].get("symbol") != "*"]
+    real_idx2 = [i for i, n in enumerate(nodes2) if mol2_graph.nodes[n].get("symbol") != "*"]
+    n1, n2 = len(real_idx1), len(real_idx2)
 
     # --- 1. Explicit selector spec from caller ("M,L", "Fe,P", "het", "1-5", …) ---
     if isinstance(align_atoms, str):
@@ -148,8 +150,14 @@ def align(
         if n1 != n2:
             msg = f"overlay: align_atoms indices require same atom count (got {n1} vs {n2})"
             raise ValueError(msg)
-        log.info("overlay: index-paired Kabsch on %d explicit atoms", len(align_atoms))
-        return kabsch_align(pos1, pos2, align_atoms=align_atoms)
+        idx = list(align_atoms)
+        if not idx or any(i < 0 or i >= n1 for i in idx):
+            msg = f"overlay: align_atoms indices out of range for {n1} atoms: {idx}"
+            raise ValueError(msg)
+        log.info("overlay: index-paired Kabsch on %d explicit atoms", len(idx))
+        sub1 = pos1[real_idx1][idx]
+        sub2 = pos2[real_idx2][idx]
+        return RigidTransform.fit(sub2, sub1).points(pos2)
 
     # --- 3. Auto: both have metals → metal-fragment overlay ---
     if _has_metal(mol1_graph) and _has_metal(mol2_graph):
@@ -168,14 +176,16 @@ def align(
     # --- 4. Same shape + same elements: index-paired Kabsch ---
     if n1 == n2 and _elements_match(mol1_graph, mol2_graph):
         log.info("overlay: same-shape index-paired Kabsch on %d atoms", n1)
-        return kabsch_align(pos1, pos2)
+        return RigidTransform.fit(pos2[real_idx2], pos1[real_idx1]).points(pos2)
 
     # --- 5. Type-aware MCS on full graphs (metal-pivot when found) ---
+    idx_of1 = {n: i for i, n in enumerate(nodes1)}
+    idx_of2 = {n: i for i, n in enumerate(nodes2)}
     mapping = find_mcs_mapping(mol1_graph, mol2_graph, type_aware=True)
     if mapping is not None:
         g1_ids, g2_ids = mapping
-        g1_idx = [nodes1.index(n) for n in g1_ids]
-        g2_idx = [nodes2.index(n) for n in g2_ids]
+        g1_idx = [idx_of1[n] for n in g1_ids]
+        g2_idx = [idx_of2[n] for n in g2_ids]
         matched_frac = len(g1_ids) / min(n1, n2)
         if matched_frac < 0.25:
             log.warning(
@@ -185,8 +195,8 @@ def align(
                 matched_frac * 100,
             )
         metal_pairs = [(a, b) for a, b in zip(g1_ids, g2_ids, strict=True) if _metal_pair(mol1_graph, a, mol2_graph, b)]
-        m_pivot_ref = [nodes1.index(a) for a, _ in metal_pairs]
-        m_pivot_mob = [nodes2.index(b) for _, b in metal_pairs]
+        m_pivot_ref = [idx_of1[a] for a, _ in metal_pairs]
+        m_pivot_mob = [idx_of2[b] for _, b in metal_pairs]
         if m_pivot_ref:
             log.info("overlay: type-aware MCS (%d atoms) with metal pivot", len(g1_ids))
             return kabsch_with_pivot(pos1, pos2, g1_idx, g2_idx, m_pivot_ref, m_pivot_mob)

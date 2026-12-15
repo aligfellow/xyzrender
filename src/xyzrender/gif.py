@@ -105,9 +105,7 @@ def _rotation_axis(axis_str: str, *, lattice: np.ndarray | None) -> tuple[np.nda
     # Crystallographic hkl format: all-digit string of length 3
     if ax.isdigit() and len(ax) == 3:
         if lattice is None:
-            msg = (
-                f"Crystallographic axis {axis_str!r} requires crystal lattice data (--interface-mode or crystal input)"
-            )
+            msg = f"Crystallographic axis {axis_str!r} requires crystal lattice data (--cell or crystal input)"
             raise ValueError(msg)
         h, k, l_idx = int(ax[0]), int(ax[1]), int(ax[2])
         v = h * lattice[0] + k * lattice[1] + l_idx * lattice[2]

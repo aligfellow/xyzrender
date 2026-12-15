@@ -512,11 +512,13 @@ def resolve_hull_rings(graph: nx.Graph) -> list[list[int]]:
     if not rings and "aromatic_rings" not in graph.graph:
         from xyzgraph import build_graph
 
-        atoms = [(graph.nodes[i]["symbol"], tuple(graph.nodes[i]["position"])) for i in graph.nodes()]
-        charge = graph.graph.get("total_charge", 0)
-        mult = graph.graph.get("multiplicity")
-        tmp = build_graph(atoms, charge=charge, multiplicity=mult)
-        rings = tmp.graph.get("aromatic_rings", [])
+        real_nodes = [i for i in graph.nodes() if graph.nodes[i].get("symbol") != "*"]
+        if real_nodes:
+            atoms = [(graph.nodes[i]["symbol"], tuple(graph.nodes[i]["position"])) for i in real_nodes]
+            charge = graph.graph.get("total_charge", 0)
+            mult = graph.graph.get("multiplicity")
+            tmp = build_graph(atoms, charge=charge, multiplicity=mult)
+            rings = [[real_nodes[k] for k in r] for r in tmp.graph.get("aromatic_rings", [])]
     if not rings:
         logger.warning("hull='rings' requested but no aromatic rings detected in the molecular graph")
         return []
@@ -625,7 +627,8 @@ def resolve_hull_pores(
     from xyzrender.pore import find_pores
 
     _lat_arr = getattr(cell_data, "lattice", None) if cell_data else None
-    pore_data = find_pores(graph, max_size=max_size, min_size=min_size, lattice=_lat_arr)
+    _orig_arr = getattr(cell_data, "cell_origin", None) if cell_data else None
+    pore_data = find_pores(graph, max_size=max_size, min_size=min_size, lattice=_lat_arr, cell_origin=_orig_arr)
     if not pore_data:
         return []
 

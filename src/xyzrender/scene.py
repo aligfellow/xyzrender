@@ -472,8 +472,11 @@ def _resolve_ensemble_colors(
         return [resolve_color(c) for c in parts]
     try:  # single hex / named colour, broadcast to every conformer
         return [resolve_color(ensemble_color)] * n_conformers
-    except ValueError:  # unrecognised -> default palette
-        return sample_palette(DEFAULT_ENSEMBLE_PALETTE, n_conformers)
+    except ValueError:
+        valid = ", ".join(sorted(PALETTES))
+        raise ValueError(
+            f"Unknown ensemble_color {ensemble_color!r}: expected 'cpk', a colour, or a palette ({valid})"
+        ) from None
 
 
 def _detect_ensemble_ncis(
@@ -1004,16 +1007,6 @@ def _select_molecule_nodes(
     return result, node_map
 
 
-def _remap_original_atom_index(idx_1based: int, mapping: Mapping[int, int] | None, *, what: str) -> int:
-    if mapping is None:
-        return idx_1based - 1
-    original = idx_1based - 1
-    if original not in mapping:
-        msg = f"{what}: atom {idx_1based} was excluded from the render"
-        raise ValueError(msg)
-    return mapping[original]
-
-
 def _apply_highlight(
     cfg: "RenderConfig",
     *,
@@ -1248,7 +1241,7 @@ def _prepare_source_style(
     graph = mol.graph
     if any(data.get("NCI") for _, _, data in graph.edges(data=True)):
         graph = nx.subgraph_view(graph, filter_edge=lambda a, b: not mol.graph.edges[a, b].get("NCI", False))
-    if orient is None and mol.oriented:
+    if orient is None and (mol.oriented or mol.cell_data is not None):
         orient = False
     if not isinstance(config, RenderConfig):
         # Context defaults sit below explicit preset values. Typed configs
@@ -1303,16 +1296,19 @@ def _prepare_source_style(
         atom=cmap is not None or cfg.atom_cmap is not None,
         bond=bond_cmap is not None or cfg.bond_cmap is not None,
     )
+    from xyzrender.annotations import _check_atom
+
     mapping = original_index_map(graph, real_atoms=True)
     for name, pairs in (("ts_bonds", ts_bonds), ("nci_bonds", nci_bonds)):
         if pairs is not None:
+            what_lbl = name.removesuffix("s").replace("_", "-")
             setattr(
                 cfg,
                 name,
                 [
                     (
-                        _remap_original_atom_index(a, mapping, what=name),
-                        _remap_original_atom_index(b, mapping, what=name),
+                        _check_atom(a, graph, mapping, what=what_lbl),
+                        _check_atom(b, graph, mapping, what=what_lbl),
                     )
                     for a, b in pairs
                 ],
@@ -1372,7 +1368,9 @@ def _resolve_atom_opacity(
       Later specs overwrite earlier ones for overlapping atoms.
     """
     if isinstance(spec, dict):
-        return {_remap_original_atom_index(int(k), mapping, what="atom_opacity"): float(v) for k, v in spec.items()}
+        from xyzrender.annotations import _check_atom
+
+        return {_check_atom(int(k), graph, mapping, what="atom_opacity"): float(v) for k, v in spec.items()}
 
     out: dict[int, float] = {}
     for sel, val in spec:
@@ -1395,7 +1393,9 @@ def _resolve_source_indices(
         from xyzrender.selectors import resolve_atom_indices
 
         return sorted(resolve_atom_indices(spec, graph))
-    return [_remap_original_atom_index(i, mapping, what=what) for i in spec]
+    from xyzrender.annotations import _check_atom
+
+    return [_check_atom(i, graph, mapping, what=what) for i in spec]
 
 
 def _resolve_cmap(
@@ -1412,8 +1412,10 @@ def _resolve_cmap(
     if isinstance(cmap, dict):
         from typing import cast
 
+        from xyzrender.annotations import _check_atom
+
         d = cast("dict[int, float]", cmap)
-        return {_remap_original_atom_index(k, mapping, what="cmap"): v for k, v in d.items()}
+        return {_check_atom(k, graph, mapping, what="cmap"): v for k, v in d.items()}
     # File path
     from xyzrender.annotations import load_cmap
 
@@ -1430,19 +1432,17 @@ def _resolve_bond_cmap(
     if isinstance(bond_cmap, dict):
         from typing import cast
 
+        from xyzrender.annotations import _check_atom
+
         d = cast("dict[tuple[int, int], float]", bond_cmap)
         result: dict[tuple[int, int], float] = {}
         for (a, b), v in d.items():
-            i = _remap_original_atom_index(int(a), mapping, what="bond cmap")
-            j = _remap_original_atom_index(int(b), mapping, what="bond cmap")
+            i = _check_atom(int(a), graph, mapping, what="bond cmap")
+            j = _check_atom(int(b), graph, mapping, what="bond cmap")
+            if i == j:
+                raise ValueError(f"bond cmap: atom indices must differ (got {i + 1} {j + 1})")
             key = (min(i, j), max(i, j))
             result[key] = float(v)
-        if graph is not None:
-            for i, j in result:
-                if i not in graph or j not in graph:
-                    raise ValueError(f"bond cmap: atom pair ({i + 1}, {j + 1}) not in molecule")
-                if i == j:
-                    raise ValueError(f"bond cmap: atom indices must differ (got {i + 1} {j + 1})")
         return result
     from xyzrender.annotations import read_bond_cmap
 
@@ -1704,8 +1704,6 @@ def _apply_cell_config(
     mol._source()
     cell_data = cast("CellData", mol.cell_data)
     cfg.cell_data = cell_data
-    # PCA auto-orient makes no sense for full periodic crystals (unless user overrides)
-    cfg.auto_orient = False
 
     if axes:
         from xyzrender.types import VectorArrow
@@ -1727,7 +1725,7 @@ def _apply_cell_config(
                     draw_on_top=True,
                     is_axis=True,
                     font_size=cfg.label_font_size * 1.8,
-                    width=cfg.bond_width * 1.1,
+                    width=cfg.cell_line_width * cfg.axis_width_scale,
                 )
             )
 

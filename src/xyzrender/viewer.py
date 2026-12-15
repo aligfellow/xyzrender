@@ -98,13 +98,13 @@ def rotate_with_viewer(
         logger.warning("Could not parse viewer output.")
         return None, None, None
 
-    new_pos = np.array([pos for _sym, pos in rotated_atoms], dtype=float)
-    for idx, node in enumerate(real_nodes):
-        graph.nodes[node]["position"] = tuple(new_pos[idx])
-
     if rot is None:
         logger.warning("No rotation matrix from viewer.")
         return None, None, None
+
+    new_pos = np.array([pos for _sym, pos in rotated_atoms], dtype=float)
+    for idx, node in enumerate(real_nodes):
+        graph.nodes[node]["position"] = tuple(new_pos[idx])
 
     c1 = orig_pos.mean(axis=0)
     c2 = new_pos.mean(axis=0)

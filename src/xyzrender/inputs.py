@@ -569,11 +569,12 @@ def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
 # ---------------------------------------------------------------------------
 
 
-def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray, int]:
+def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray | None, int]:
     """Parse a Quantum ESPRESSO pw.in file.
 
     Returns ``(atoms, lattice, charge)`` where lattice is a ``(3, 3)``
-    ndarray in Angstrom and charge is the total charge.
+    ndarray in Angstrom (or ``None`` when ``CELL_PARAMETERS`` is absent) and
+    charge is the total charge.
     """
     with open(path) as f:
         text = f.read()
@@ -618,8 +619,9 @@ def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray, int]:
             has_cell = True
             break
 
-    if cell_unit == "bohr":
+    if has_cell and cell_unit == "bohr":
         lattice *= BOHR_TO_ANG
+    eff_lattice: np.ndarray | None = lattice if has_cell else None
 
     # --- Parse ATOMIC_SPECIES (label → element mapping) ---
     species_map: dict[str, str] = {}
@@ -687,7 +689,9 @@ def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray, int]:
                     sym = species_map.get(label) or _is_element(label) or label
                     pos = np.array([float(parts[1]), float(parts[2]), float(parts[3])])
                     if pos_unit == "crystal":
-                        pos = pos @ lattice  # fractional → Cartesian Å
+                        if eff_lattice is None:
+                            raise ValueError(f"ATOMIC_POSITIONS (crystal) requires CELL_PARAMETERS in {path}")
+                        pos = pos @ eff_lattice  # fractional → Cartesian Å
                     elif pos_unit == "bohr":
                         pos *= BOHR_TO_ANG
                     atoms.append((sym, (float(pos[0]), float(pos[1]), float(pos[2]))))
@@ -696,8 +700,9 @@ def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray, int]:
     if not atoms:
         raise ValueError(f"No ATOMIC_POSITIONS found in {path}")
 
-    logger.info("QE: %d atoms, charge=%d, lattice diag=%s", len(atoms), tot_charge, np.diag(lattice).round(3))
-    return atoms, lattice, tot_charge
+    diag = np.diag(eff_lattice).round(3) if eff_lattice is not None else None
+    logger.info("QE: %d atoms, charge=%d, lattice diag=%s", len(atoms), tot_charge, diag)
+    return atoms, eff_lattice, tot_charge
 
 
 # ---------------------------------------------------------------------------
@@ -877,6 +882,8 @@ def parse_abinit_input(path: str) -> tuple[_Atoms, np.ndarray]:
 
     # Unit cell: acell (default 1 1 1 Bohr) * rprim (default identity)
     acell = _abinit_read_values(lines, "acell", 3) or [1.0, 1.0, 1.0]
+    if len(acell) != 3:
+        raise ValueError(f"ABINIT acell requires 3 values, got {len(acell)} in {path}")
     rprim_vals = _abinit_read_values(lines, "rprim", 9)
     if len(rprim_vals) == 9:
         rprim = np.array(rprim_vals).reshape(3, 3)

@@ -143,15 +143,20 @@ def _build_metal_net(
     linker_set = set(cg.nodes()) - cluster_nodes
     net = nx.Graph()
     net.add_nodes_from(cluster_nodes)
-    nodes = list(cluster_nodes)
-    for i, r1 in enumerate(nodes):
-        for r2 in nodes[i + 1 :]:
-            try:
-                path = nx.shortest_path(cg, r1, r2)
-                if set(path[1:-1]) <= linker_set:
-                    net.add_edge(r1, r2)
-            except nx.NetworkXNoPath:
-                pass
+    # Single linker-only BFS per metal cluster: finds every cluster reachable purely
+    # through linker_set in O(M*(V+E)) without being shadowed by shorter metal-metal paths.
+    for r1 in cluster_nodes:
+        visited = {r1}
+        queue = [r1]
+        for cur in queue:
+            for nb in cg.neighbors(cur):
+                if nb in visited:
+                    continue
+                if nb in cluster_nodes:
+                    net.add_edge(r1, nb)
+                elif nb in linker_set:
+                    visited.add(nb)
+                    queue.append(nb)
     logger.info("Metal cluster net: %d nodes, %d edges", net.number_of_nodes(), net.number_of_edges())
     return net
 
@@ -256,9 +261,12 @@ def _cycles_to_pore_data(
     min_size: int,
     max_size: int,
     min_radius: float,
+    *,
+    cell_origin: np.ndarray | None = None,
 ) -> list[PoreData]:
     """Convert raw cycles → filtered, deduplicated PoreData list."""
     frac_inv = np.linalg.inv(np.array(lattice, dtype=float)) if lattice is not None else None
+    origin = np.zeros(3, dtype=float) if cell_origin is None else np.asarray(cell_origin, dtype=float)
 
     # Convert cycles to unwrapped 3D position lists, preserving distinct periodic images.
     # Collect ALL cycles first (no radius filter yet — small faces merge into cages).
@@ -272,7 +280,7 @@ def _cycles_to_pore_data(
             continue
         ring = [(float(p[0]), float(p[1]), float(p[2])) for p in pts]
         if frac_inv is not None:
-            frac = np.mean(ring, axis=0) @ frac_inv
+            frac = (np.mean(ring, axis=0) - origin) @ frac_inv
             if not all(-0.1 <= f < 1.1 for f in frac):
                 continue
         pos_rings.append(ring)
@@ -335,6 +343,7 @@ def find_pores(
     max_size: int = 100,
     min_size: int = 0,
     lattice: np.ndarray | None = None,
+    cell_origin: np.ndarray | None = None,
     min_pore_radius: float = 3.0,
 ) -> list[PoreData]:
     """Detect 3D pores via coarse-grained net topology.
@@ -407,6 +416,7 @@ def find_pores(
         min_size,
         max_size,
         min_pore_radius,
+        cell_origin=cell_origin,
     )
 
     if not pore_data:

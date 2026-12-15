@@ -249,6 +249,8 @@ def _apply_haptic_centroids_from_groups(
     element of the ring.  Mirrors xyzgraph's ``nci_centroid_sites`` storage
     convention; could live as a per-node attribute on the centroid.
     """
+    if not pi_groups:
+        return
     next_id = max(graph.nodes()) + 1
     haptic_sites: dict[int, tuple[int, ...]] = graph.graph.setdefault("haptic_centroid_sites", {})
 

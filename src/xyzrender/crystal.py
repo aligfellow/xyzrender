@@ -182,6 +182,8 @@ def load_crystal(
         from xyzrender.inputs import parse_qe_input
 
         atoms, lattice, _charge = parse_qe_input(str(path))
+        if lattice is None:
+            raise ValueError(f"No unit cell found in {path}")
     elif interface_mode == "siesta":
         from xyzrender.inputs import parse_siesta_fdf
 

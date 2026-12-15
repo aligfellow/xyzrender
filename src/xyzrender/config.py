@@ -131,10 +131,16 @@ def _load_default() -> dict:
 def _merge_onto_default(overrides: dict) -> dict:
     """Merge *overrides* on top of default.json, deep-merging nested dicts."""
     base = _load_default()
+    # Normalize "colors" → "color_overrides" on both sides before deep-merging so
+    # {"color_overrides": {"N": ...}} inherits default.json's "C" override.
+    if "colors" in base:
+        base["color_overrides"] = {**base.pop("colors"), **base.get("color_overrides", {})}
+    if "colors" in overrides:
+        overrides = dict(overrides)
+        overrides["color_overrides"] = {**overrides.pop("colors"), **overrides.get("color_overrides", {})}
     # A supplied field must replace its default regardless of alias spelling.
     for old, new in (
         *_FIELD_ALIASES,
-        ("colors", "color_overrides"),
         ("regions", "region_specs"),
         ("highlight_color", "highlight_colors"),
     ):
@@ -241,10 +247,12 @@ def _render_config_fields(config_data: dict) -> dict:
     if region_specs is not None:
         merged["region_specs"] = region_specs
 
-    # "colors" key in JSON maps to color_overrides on RenderConfig
+    # "colors" key in JSON maps to color_overrides on RenderConfig; resolve named colors for both
     colors = merged.pop("colors", None)
-    if colors:
-        merged["color_overrides"] = {sym: resolve_color(c) for sym, c in colors.items()}
+    overrides = merged.get("color_overrides")
+    if colors or overrides:
+        combined_colors = {**(colors or {}), **(overrides or {})}
+        merged["color_overrides"] = {sym: resolve_color(c) for sym, c in combined_colors.items()}
 
     # Rename JSON keys → RenderConfig field names
     for old, new in _FIELD_ALIASES:
@@ -395,7 +403,7 @@ def apply_hydrogen_flags(cfg: RenderConfig, *, hy: bool | list[int] | None, no_h
     hy=None → hide C-H (default), hy=True → show all, hy=[1,3] → show specific (1-indexed).
     Hydrogens attached to R/S stereocenters remain visible in every mode.
     """
-    if no_hy:
+    if no_hy or hy is False:
         cfg.hide_h = True
         cfg.show_h_indices = []
     elif hy is None:
@@ -896,7 +904,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
             color = (
                 scalar_color(cfg.atom_cmap[source], legend.palette, legend.vmin, legend.vmax)
                 if source in cfg.atom_cmap
-                else Color.from_hex(cfg.cmap_unlabeled)
+                else Color.from_str(cfg.cmap_unlabeled)
             )
         else:
             color = get_color(DATA.s2n.get(symbol, 0), style.color_overrides)

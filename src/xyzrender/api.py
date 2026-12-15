@@ -230,9 +230,17 @@ def _resolve_gif_motion(
     vib_scale: float,
     diffuse_rot: int | None,
     has_filter: bool,
+    gif_fps: int = 15,
+    rot_frames: int = 120,
+    diffuse_frames: int = 60,
 ) -> tuple[str | None, float | None, str | None, bool]:
     """Admit raw motion requests consistently for Python and CLI entry points."""
     from xyzrender.gif import ROTATION_AXES
+
+    for _pname, _pval in (("gif_fps", gif_fps), ("rot_frames", rot_frames), ("diffuse_frames", diffuse_frames)):
+        if isinstance(_pval, bool) or not isinstance(_pval, int) or _pval < 1:
+            msg = f"render_gif: {_pname} must be an integer >= 1 (got {_pval!r})"
+            raise ValueError(msg)
 
     if isinstance(gif_rot, bool):
         gif_rot = "y" if gif_rot else None
@@ -1729,6 +1737,9 @@ def render_gif(
         vib_scale=vib_scale,
         diffuse_rot=diffuse_rot,
         has_filter=only is not None or exclude is not None,
+        gif_fps=gif_fps,
+        rot_frames=rot_frames,
+        diffuse_frames=diffuse_frames,
     )
 
     has_cube = (cube is not None and cube is not False) or cube_map is not None
@@ -1795,8 +1806,8 @@ def render_gif(
         msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)"
         raise ValueError(msg)
 
-    if rot_frames != 120 and not gif_rot and bounce_deg is None:
-        logger.warning("rot_frames has no effect without gif_rot")
+    if rot_frames != 120 and (gif_trj or (not gif_rot and bounce_deg is None)):
+        logger.warning("rot_frames has no effect without gif_rot (or when combined with gif_trj)")
     if (has_vibration or gif_trj) and (axis is not None or supercell != (1, 1, 1) or ghosts or axes or hide_metals):
         raise ValueError("dynamic GIFs do not support periodic expansion, cell axes or metal filtering")
     if unwrap and has_vibration:
@@ -2147,8 +2158,21 @@ def render_gif(
     )
 
     if gif_diffuse:
-        from xyzrender.diffuse import parse_anchor
+        from xyzrender.scene import _resolve_source_indices
+        from xyzrender.selectors import original_index_map
 
+        anchor_set = (
+            set(
+                _resolve_source_indices(
+                    anchor,
+                    scene.model.graph,
+                    what="anchor",
+                    mapping=original_index_map(scene.model.graph, real_atoms=True),
+                )
+            )
+            if anchor is not None
+            else None
+        )
         _render_diffuse_gif(
             scene,
             output=str(gif_path),
@@ -2159,7 +2183,7 @@ def render_gif(
             reverse=diffuse_reverse,
             rotation_axis=gif_rot,
             rotation_degrees=float(diffuse_rot) if diffuse_rot is not None else 360.0,
-            anchor=parse_anchor(anchor),
+            anchor=anchor_set,
         )
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)

@@ -226,7 +226,7 @@ def get_color(atomic_number: int, overrides: dict[str, str] | None = None) -> Co
 
         sym = DATA.n2s.get(atomic_number, 0)
         if sym in overrides:
-            return Color.from_hex(overrides[sym])
+            return Color.from_str(overrides[sym])
     if atomic_number == 0:
         return Color.from_int(_CENTROID_COLOR)
     if 0 < atomic_number < len(_CPK):

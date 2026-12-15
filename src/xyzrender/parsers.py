@@ -652,7 +652,7 @@ def parse_pdb(path: str | Path) -> MolData:
                 continue
             for partner in partners:
                 j = serial_to_idx.get(partner)
-                if j is None:
+                if j is None or i == j:
                     continue
                 key = (min(i, j), max(i, j))
                 if key not in seen:
@@ -1094,11 +1094,12 @@ def parse_cif(path: str | Path) -> MolData:
     symbols: list[str] = list(structure.get_chemical_symbols())
     positions = structure.get_positions()
     cell = np.array(structure.get_cell())
+    pbc_cell = cell if abs(float(np.linalg.det(cell))) > 1e-8 else None
 
     atoms: list[tuple[str, tuple[float, float, float]]] = [
         (sym, (float(x), float(y), float(z))) for sym, (x, y, z) in zip(symbols, positions, strict=True)
     ]
-    return MolData(atoms=atoms, bonds=None, pbc_cell=cell, name=str(path))
+    return MolData(atoms=atoms, bonds=None, pbc_cell=pbc_cell, name=str(path))
 
 
 # ---------------------------------------------------------------------------

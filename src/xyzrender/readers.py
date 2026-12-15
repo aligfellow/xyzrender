@@ -1061,7 +1061,7 @@ def _parse_auto(text: str) -> list[tuple[str, tuple[float, float, float]]]:
     return next(_iter_xyz_sources(lines)).data.atoms
 
 
-def _parse_atom_fields(parts: list[str]) -> tuple[str, tuple[float, float, float]] | None:
+def _parse_atom_fields(parts: list[str], *, strict: bool = False) -> tuple[str, tuple[float, float, float]] | None:
     """Read the shared symbol/atomic-number and three coordinate fields."""
     if len(parts) < 4:
         return None
@@ -1074,13 +1074,14 @@ def _parse_atom_fields(parts: list[str]) -> tuple[str, tuple[float, float, float
         try:
             symbol = DATA.n2s[int(symbol)]
         except (ValueError, KeyError):
-            pass
+            if strict:
+                return None
     return symbol, position
 
 
 def _parse_lines(lines: list[str]) -> list[tuple[str, tuple[float, float, float]]]:
     """Parse line-by-line atom format: 'symbol x y z' or 'Z x y z'."""
-    return [atom for line in lines if (atom := _parse_atom_fields(line.split())) is not None]
+    return [atom for line in lines if (atom := _parse_atom_fields(line.split(), strict=True)) is not None]
 
 
 def _read_qm_sources(

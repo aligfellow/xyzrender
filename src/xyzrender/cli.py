@@ -72,8 +72,8 @@ Input/Output:
   --smi SMILES            Render from SMILES string (requires rdkit)
 
 Styling:
-  --config NAME           Preset: default flat paton skeletal bubble tube
-                          mtube wire graph pmol (or path to custom .json)
+  --config NAME           Preset: default flat paton skeletal bubble btube tube
+                          mtube wire graph pmol cartoon vdw overlay (or .json)
   -a F / -b F             Atom scale / Bond width
   -B COLOR / -t           Background colour / transparent
   --grad / --no-grad      Atom gradients on/off
@@ -167,18 +167,17 @@ Run 'xyzrender --help' for full details on every option.
 """
 
 
-def main() -> None:
-    """Entry point for the CLI."""
-    from xyzrender import __version__
+def _preset_names() -> str:
+    """Return a sorted comma-separated list of built-in preset names."""
+    from xyzrender.config import _PRESET_DIR
 
-    # Intercept -h before argparse to print compact help
-    if "-h" in sys.argv[1:] and "--help" not in sys.argv[1:]:
-        print(f"xyzrender v{__version__} — publication-quality molecular graphics\n")
-        print(_COMPACT_HELP)
-        raise SystemExit(0)
+    return ", ".join(sorted(p.stem for p in _PRESET_DIR.glob("*.json") if p.stem != "named_colors"))
 
+
+def _build_parser(version: str) -> argparse.ArgumentParser:
+    """Construct the ``xyzrender`` CLI argument parser."""
     p = argparse.ArgumentParser(prog="xyzrender", description="Publication-quality molecular graphics.")
-    p.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("-v", "--version", action="version", version=f"%(prog)s {version}")
 
     # --- Input / Output ---
     io_g = p.add_argument_group("input/output")
@@ -188,7 +187,7 @@ def main() -> None:
         help="Input file (.xyz, .mol, .sdf, .mol2, .pdb, .smi, .cif, .cube/.cub, "
         ".com, .gjf, .inp, .nw, .vasp, POSCAR, .in, …)",
     )
-    io_g.add_argument("-o", "--output", help="Output file (.svg, .png, .pdf)")
+    io_g.add_argument("-o", "--output", help="Output file (.svg, .png, .pdf, .tif, .tiff)")
     io_g.add_argument("-c", "--charge", type=int, default=0)
     io_g.add_argument("-m", "--multiplicity", type=int, default=None)
     io_g.add_argument("--bohr", action="store_true", default=False, help="Input coordinates are in Bohr")
@@ -218,7 +217,7 @@ def main() -> None:
     style_g.add_argument(
         "--config",
         default=None,
-        help=("Config preset or JSON path (default, flat, paton, skeletal, bubble, tube, mtube, wire, graph, custom)"),
+        help=f"Config preset or JSON path ({_preset_names()})",
     )
     style_g.add_argument("-S", "--canvas-size", type=int, default=None)
     style_g.add_argument("-a", "--atom-scale", type=float, default=None)
@@ -549,7 +548,7 @@ def main() -> None:
         "--hull-edge-width-ratio",
         type=float,
         default=None,
-        help="Hull edge stroke width as fraction of bond width (default: 0.4)",
+        help="Hull edge stroke width as fraction of bond width (default: 0.5)",
     )
     surf_g.add_argument(
         "--ring-max-size",
@@ -1057,8 +1056,8 @@ def main() -> None:
         action="store_true",
         default=False,
         help=(
-            "Draw the unit cell box from an extXYZ Lattice= header. "
-            "No crystallographic axes or image atoms — just the box."
+            "Draw the unit cell box from an extXYZ Lattice= header (shows cell box, "
+            "axes, and periodic image atoms unless turned off with --no-axes / --no-ghosts)."
         ),
     )
     crystal_g.add_argument("--no-cell", action="store_true", default=False, help="Hide the unit cell box")
@@ -1074,8 +1073,8 @@ def main() -> None:
         default=None,
         help="Show/hide crystallographic axis arrows a/b/c (default: on unless --no-cell)",
     )
-    crystal_g.add_argument("--cell-color", default=None, help="Unit cell box color (hex or named, default: #333333)")
-    crystal_g.add_argument("--cell-width", type=float, default=None, help="Unit cell box line width (default: 1.5)")
+    crystal_g.add_argument("--cell-color", default=None, help="Unit cell box color (hex or named, default: gray)")
+    crystal_g.add_argument("--cell-width", type=float, default=None, help="Unit cell box line width (default: 10.0)")
     crystal_g.add_argument(
         "--ghost-opacity",
         type=float,
@@ -1109,6 +1108,20 @@ def main() -> None:
         ),
     )
 
+    return p
+
+
+def main() -> None:
+    """Entry point for the CLI."""
+    from xyzrender import __version__
+
+    # Intercept -h before argparse to print compact help
+    if "-h" in sys.argv[1:] and "--help" not in sys.argv[1:]:
+        print(f"xyzrender v{__version__} — publication-quality molecular graphics\n")
+        print(_COMPACT_HELP)
+        raise SystemExit(0)
+
+    p = _build_parser(__version__)
     args = p.parse_args()
 
     # ``--nci`` and ``--cube-color`` take optional/variable args, so argparse may
@@ -1144,43 +1157,48 @@ def main() -> None:
 
     from xyzrender.utils import parse_atom_indices
 
-    # Normalise --hy: None | "" | "1-5,8" → None | True | [1,2,3,4,5,8] (1-indexed for API)
-    hy_spec: bool | list[int] | None = None
-    if args.hy is not None:
-        hy_spec = True if args.hy == "" else parse_atom_indices(args.hy, one_indexed=True)
+    try:
+        # Normalise --hy: None | "" | "1-5,8" → None | True | [1,2,3,4,5,8] (1-indexed for API)
+        hy_spec: bool | list[int] | None = None
+        if args.hy is not None:
+            hy_spec = True if args.hy == "" else parse_atom_indices(args.hy, one_indexed=True)
 
-    # Preset data remains unresolved until the API knows the source context.
-    definition = load_config(args.config or "default", merge_defaults=False)
-    definition.update(
-        {
-            key: value
-            for key, value in {
-                "skeletal_label_color": args.skeletal_label_color,
-                "vdw_interlocking": args.vdw_interlocking,
-                "atom_interlocking": args.atom_interlocking,
-                "vdw_outline_width": args.vdw_outline_width,
-                "vdw_outline_color": args.vdw_outline_color,
-                "h_scale": args.h_scale,
-                "vdw_h_scale": args.vdw_h_scale,
-                "cbar_unit": args.cbar_unit,
-            }.items()
-            if value is not None
-        }
-    )
-    _ts_bonds = None if args.ts_bond is None else _parse_pairs(args.ts_bond, one_indexed=True)
-    _nci_bonds = None if args.nci_bond is None else _parse_pairs(args.nci_bond, one_indexed=True)
+        # Preset data remains unresolved until the API knows the source context.
+        definition = load_config(args.config or "default", merge_defaults=False)
+        definition.update(
+            {
+                key: value
+                for key, value in {
+                    "skeletal_label_color": args.skeletal_label_color,
+                    "vdw_interlocking": args.vdw_interlocking,
+                    "atom_interlocking": args.atom_interlocking,
+                    "vdw_outline_width": args.vdw_outline_width,
+                    "vdw_outline_color": args.vdw_outline_color,
+                    "h_scale": args.h_scale,
+                    "vdw_h_scale": args.vdw_h_scale,
+                    "cbar_unit": args.cbar_unit,
+                }.items()
+                if value is not None
+            }
+        )
+        _ts_bonds = None if args.ts_bond is None else _parse_pairs(args.ts_bond, one_indexed=True)
+        _nci_bonds = None if args.nci_bond is None else _parse_pairs(args.nci_bond, one_indexed=True)
 
-    # Highlight atoms (multi-group) — convert argparse lists to tuples for render()
-    _highlight: list[tuple[str, ...]] | None = None
-    if args.hl is not None:
-        for entry in args.hl:
-            if len(entry) > 2:
-                p.error(f"--hl takes 1-2 arguments (ATOMS [COLOR]), got {len(entry)}")
-        _highlight = [tuple(e) for e in args.hl]
+        # Highlight atoms (multi-group) — convert argparse lists to tuples for render()
+        _highlight: list[tuple[str, ...]] | None = None
+        if args.hl is not None:
+            for entry in args.hl:
+                if len(entry) > 2:
+                    p.error(f"--hl takes 1-2 arguments (ATOMS [COLOR]), got {len(entry)}")
+            _highlight = [tuple(e) for e in args.hl]
 
-    _radius_scale = (
-        [(selector, float(factor)) for selector, factor in args.radius_scale] if args.radius_scale is not None else None
-    )
+        _radius_scale = (
+            [(selector, float(factor)) for selector, factor in args.radius_scale]
+            if args.radius_scale is not None
+            else None
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        p.error(str(exc))
 
     # Output path defaults and validation
     base = _basename(args.input, from_stdin)
@@ -1202,6 +1220,9 @@ def main() -> None:
         "vib_frames": args.vib_frames,
         "vib_scale": args.vib_scale,
         "diffuse_rot": args.diffuse_rot,
+        "gif_fps": args.gif_fps,
+        "rot_frames": args.rot_frames,
+        "diffuse_frames": args.diffuse_frames,
     }
     try:
         _, _, _, has_vibration = _resolve_gif_motion(**motion, has_filter=bool(args.only or args.exclude))
@@ -1218,9 +1239,8 @@ def main() -> None:
 
     if wants_gif:
         gif_path = args.gif_output or f"{base}.gif"
-        gif_ext = gif_path.rsplit(".", 1)[-1].lower()
-        if gif_ext != "gif":
-            p.error(f"GIF output must have .gif extension, got: .{gif_ext}")
+        if Path(gif_path).suffix.lower() != ".gif":
+            p.error(f"GIF output must have .gif extension, got: {gif_path!r}")
 
     # --- Load molecule ---
     needs_ts = _needs_ts_detection(
@@ -1305,7 +1325,10 @@ def main() -> None:
                     p.error(
                         f"--hull {g!r}: expected 'faces', 'rings', 'metals', 'pores', or atom indices (e.g. '1-6 7-12')"
                     )
-            _hull_arg = [parse_atom_indices(g, one_indexed=True) for g in args.hull]
+            try:
+                _hull_arg = [parse_atom_indices(g, one_indexed=True) for g in args.hull]
+            except ValueError as exc:
+                p.error(str(exc))
 
     # Pre-load overlay once so render() + render_gif() don't each load it from disk.
     if args.overlay and isinstance(args.overlay, str):
@@ -1316,7 +1339,10 @@ def main() -> None:
 
     overlay_overrides: dict = {}
     if args.overlay_ts_bond is not None:
-        overlay_overrides["ts_bonds"] = _parse_pairs(args.overlay_ts_bond)
+        try:
+            overlay_overrides["ts_bonds"] = _parse_pairs(args.overlay_ts_bond)
+        except ValueError as exc:
+            p.error(str(exc))
     if args.overlay_unbond:
         overlay_overrides["unbond"] = _flatten_specs(args.overlay_unbond)
     if args.overlay_bond:
@@ -1335,11 +1361,11 @@ def main() -> None:
         from xyzrender.measure import _measurement_modes, _print_measurement_results
 
         modes = args.measure if args.measure else ["all"]
-        valid_modes = {"all", "d", "a", "t", "tor", "dih"}
-        for m in modes:
-            if m.lower() not in valid_modes:
-                p.error(f"--measure: unknown type {m!r} (valid: d, a, t, or omit for all)")
-        _print_measurement_results(mol.graph, measure(mol, modes=_measurement_modes(modes)))
+        try:
+            canonical = _measurement_modes(modes)
+        except ValueError as exc:
+            p.error(f"--measure: {exc}")
+        _print_measurement_results(mol.graph, measure(mol, modes=canonical))
 
     _stereo: bool | list[str] = False
     if args.stereo is not None:
@@ -1520,14 +1546,11 @@ def main() -> None:
                 animation_mol,
                 **common,
                 **motion,
-                diffuse_frames=args.diffuse_frames,
                 diffuse_noise=args.diffuse_noise,
                 diffuse_bonds=args.diffuse_bonds,
                 diffuse_reverse=not args.diffuse_forward,
                 anchor=args.anchor,
                 output=gif_path,
-                gif_fps=args.gif_fps,
-                rot_frames=args.rot_frames,
                 vib_label=args.vib_label,
                 ts_frame=args.ts_frame,
                 trj_bonds=args.trj_bonds,

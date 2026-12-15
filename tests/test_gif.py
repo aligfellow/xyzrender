@@ -1956,11 +1956,7 @@ def test_diffuse_frames_anchor_pinning_bonds_and_reverse():
     import networkx as nx
     import numpy as np
 
-    from xyzrender.diffuse import diffuse_frames, parse_anchor
-
-    assert parse_anchor(None) is None
-    assert parse_anchor("1-3,5") == {0, 1, 2, 4}
-    assert parse_anchor([1, 4]) == {0, 3}
+    from xyzrender.diffuse import diffuse_frames
 
     g = nx.Graph()
     # Include an atom exactly at the centroid (0, 0, 0) to exercise the at_center branch

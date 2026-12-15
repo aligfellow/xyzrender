@@ -193,18 +193,28 @@ def remap_annotations(annotations: Sequence[Annotation], node_map: Mapping[int, 
 # ---------------------------------------------------------------------------
 
 
-def _check_atom(idx_1based: int, graph, mapping: Mapping[int, int] | None) -> int:
+def _check_atom(
+    idx_1based: int,
+    graph,
+    mapping: Mapping[int, int] | None,
+    *,
+    what: str | None = None,
+) -> int:
     """Resolve a 1-indexed user atom index to the current graph node ID."""
+    prefix = f"{what}: " if what else ""
     if mapping is not None:
         original = idx_1based - 1
         if original not in mapping:
-            raise ValueError(f"Atom index {idx_1based} not found in filtered render; it may have been excluded")
+            raise ValueError(f"{prefix}Atom index {idx_1based} not found in filtered render; it may have been excluded")
         return mapping[original]
 
     i = idx_1based - 1
-    if i not in graph.nodes():
-        n = graph.number_of_nodes()
-        raise ValueError(f"Atom index {idx_1based} not found in molecule ({n} atoms, valid range 1-{n})")
+    if graph is not None:
+        if i not in graph.nodes():
+            n = graph.number_of_nodes()
+            raise ValueError(f"{prefix}Atom index {idx_1based} not found in molecule ({n} atoms, valid range 1-{n})")
+    elif i < 0:
+        raise ValueError(f"{prefix}Atom index must be >= 1, got {idx_1based}")
     return i
 
 

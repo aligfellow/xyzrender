@@ -221,7 +221,7 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
             if nid not in graph or (graph.nodes[nid].get("symbol") != "*" and not graph.nodes[nid].get("image"))
         }
     # Category / element
-    norm = normalize_token(spec)
+    norm = normalize_token(spec.strip())
     symbols = resolve_element_set(norm)
     matched = {nid for nid, data in graph.nodes(data=True) if data.get("symbol") in symbols}
     # Chemistry-aware narrowing: L and het mean "ligand" and "ligand-heteroatom"

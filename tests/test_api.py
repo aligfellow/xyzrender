@@ -1033,7 +1033,10 @@ def test_measure_modes_subset(caffeine):
     assert "angles" in data
     assert "dihedrals" not in data
     assert measure(caffeine, modes=[]) == {}
-    assert measure(caffeine, modes=["all", "D", "tor", "unknown"]) == {}
+    assert set(measure(caffeine, modes="all").keys()) == {"distances", "angles", "dihedrals"}
+    assert list(measure(caffeine, modes=["D", "tor"])) == ["distances", "dihedrals"]
+    with pytest.raises(ValueError, match="Unknown measurement mode"):
+        measure(caffeine, modes=["unknown"])
     assert list(measure(caffeine, modes=["t", "d"])) == ["distances", "dihedrals"]
 
 
@@ -1340,3 +1343,105 @@ def test_render_rejects_nonfinite_colormap_values(ethanol, target):
     kwargs: dict[str, Any] = {"cmap": {1: float("nan")}} if target == "atom" else {"bond_cmap": {(1, 2): float("nan")}}
     with pytest.raises(ValueError, match="Colormap scalar values must be finite"):
         render(ethanol, **kwargs)
+
+
+def test_audit_core_correctness_regressions(ethanol, tmp_path):
+    """Regressions for hy=False, named color_overrides/cmap_unlabeled, atom bounds, NCI dummies, crystal/pore, GIF."""
+    from xml.etree import ElementTree as ET
+
+    import networkx as nx
+
+    from xyzrender import build_config, render_gif
+    from xyzrender.bond_rules import apply_bond_rules
+    from xyzrender.config import load_config
+    from xyzrender.diffuse import diffuse_frames
+    from xyzrender.hull import resolve_hull_rings
+    from xyzrender.inputs import parse_qe_input
+    from xyzrender.measure import all_bond_angles
+    from xyzrender.overlay import align as overlay_align
+    from xyzrender.pore import _build_metal_net, _CoarseResult
+    from xyzrender.scene import _resolve_ensemble_colors
+    from xyzrender.selectors import resolve_atom_indices
+    from xyzrender.types import RenderConfig
+
+    # 1. hy=False hides C-H hydrogens (even on auto_hide_h=False presets like vdw)
+    svg_hy_false = str(render(ethanol, hy=False, orient=False))
+    svg_hy_true = str(render(ethanol, hy=True, orient=False))
+    n_circles_false = len(ET.fromstring(svg_hy_false).findall(".//{*}circle"))
+    n_circles_true = len(ET.fromstring(svg_hy_true).findall(".//{*}circle"))
+    assert n_circles_false < n_circles_true
+
+    # 2. Named colors in color_overrides and cmap_unlabeled do not crash; load_config preserves default C
+    assert "C" in load_config({"color_overrides": {"N": "blue"}})["color_overrides"]
+    assert "<svg" in str(render(ethanol, config=RenderConfig(color_overrides={"C": "red"}), orient=False))
+    assert "<svg" in str(render(ethanol, config=RenderConfig(cmap_unlabeled="white"), cmap={1: 0.5}, orient=False))
+
+    # 3. Unfiltered out-of-range / 0-indexed atom inputs raise ValueError
+    with pytest.raises(ValueError, match="valid range"):
+        render(ethanol, cmap={0: 1.0}, orient=False)
+    with pytest.raises(ValueError, match="valid range"):
+        render(ethanol, highlight=[999], orient=False)
+
+    # 4. orient=True works on periodic crystals & axis arrows respect axis_width_scale
+    cryst = load(STRUCTURES / "caffeine_cell.xyz")
+    svg_no_orient = str(render(cryst, orient=False))
+    svg_orient = str(render(cryst, orient=True))
+    assert svg_orient != svg_no_orient
+    cfg_ax = build_config("default", cell_width=8.0)
+    cfg_ax.axis_width_scale = 2.5
+    from xyzrender.scene import _apply_cell_config
+
+    c_copy = cryst.copy()
+    _apply_cell_config(c_copy, cfg_ax, axes=True, axis=None, supercell=(1, 1, 1), ghosts=False)
+    assert any(v.is_axis and v.width == pytest.approx(20.0) for v in cfg_ax.vectors)
+
+    # 5. NCI '*' dummy nodes do not crash hull='rings' or break overlay align_atoms
+    g_ring = load(STRUCTURES / "benzene.xyz").graph.copy()
+    g_ring.graph.pop("aromatic_rings", None)
+    g_ring.add_node(99, symbol="*", position=(0.0, 0.0, 1.5))
+    rings = resolve_hull_rings(g_ring)
+    assert len(rings) == 1
+    assert 99 not in rings[0]
+    g_ref = ethanol.graph.copy()
+    g_mob = ethanol.graph.copy()
+    g_ref.add_node(99, symbol="*", position=(5.0, 5.0, 5.0))
+    aligned = overlay_align(g_ref, g_mob, align_atoms=[0, 1, 2])
+    assert aligned.shape == (g_mob.number_of_nodes(), 3)
+
+    # 6. Empty graph with haptic=True does not crash
+    apply_bond_rules(nx.Graph(), RenderConfig(haptic=True))
+
+    # 7. _build_metal_net finds linker paths even when a shorter metal-metal path exists
+    cg = nx.Graph()
+    cg.add_edges_from([(0, 2), (2, 1), (0, 3), (3, 4), (4, 1)])
+    g_m = nx.Graph()
+    for n, s in ((0, "Fe"), (1, "Fe"), (2, "Fe"), (3, "C"), (4, "C")):
+        g_m.add_node(n, symbol=s, position=(float(n), 0.0, 0.0))
+    cr = _CoarseResult(graph=cg, cluster_atoms={n: [n] for n in range(5)}, edge_atoms={}, coarse_pos={})
+    net = _build_metal_net(cg, cr, g_m)
+    assert net is not None
+    assert net.has_edge(0, 1)
+
+    # 8. Cell-less QE input returns lattice=None; padded single selector works; all_bond_angles enforces i < k
+    qe = tmp_path / "mol.in"
+    qe.write_text("&SYSTEM\n ibrav=0\n/\nATOMIC_SPECIES\n H 1.0 H.UPF\nATOMIC_POSITIONS (angstrom)\n H 0 0 0\n")
+    atoms_qe, lat_qe, _ = parse_qe_input(str(qe))
+    assert len(atoms_qe) == 1
+    assert lat_qe is None
+    assert resolve_atom_indices(" C ", ethanol.graph) == resolve_atom_indices("C", ethanol.graph)
+    g_ang = nx.Graph()
+    g_ang.add_node(0, symbol="H", position=(1.0, 0.0, 0.0))
+    g_ang.add_node(1, symbol="O", position=(0.0, 0.0, 0.0))
+    g_ang.add_node(2, symbol="H", position=(0.0, 1.0, 0.0))
+    g_ang.add_edges_from([(1, 2), (1, 0)])
+    assert all(i < k for i, _, k, _ in all_bond_angles(g_ang))
+
+    # 9. GIF & ensemble validation rejects invalid params loudly
+    with pytest.raises(ValueError, match="gif_fps"):
+        render_gif(ethanol, gif_rot="y", gif_fps=0, output=tmp_path / "x.gif")
+    with pytest.raises(ValueError, match="rot_frames"):
+        render_gif(ethanol, gif_rot="y", rot_frames=0, output=tmp_path / "x.gif")
+    with pytest.raises(ValueError, match="diffuse_bonds"):
+        diffuse_frames(ethanol.graph, bonds="none")
+    with pytest.raises(ValueError, match="Unknown ensemble_color"):
+        _resolve_ensemble_colors("not_a_palette", 3)
