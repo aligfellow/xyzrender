@@ -105,13 +105,16 @@ The most commonly overridden keys are below. The full set of fields lives on `Re
   "vdw_outline_width": 0,
   "h_scale": 0.6,
   "vdw_h_scale": 0.7,
-  "surface_opacity": 1.0,
-  "surface_style": "solid",
+  "surface_opacity": null,
+  "surface_style": "banded",
+  "surface_bands": null,
+  "surface_gradient_strength": 1.25,
+  "surface_outline_width": 0.0,
+  "surface_outline_color": "#000000",
   "mo_pos_color": "steelblue",
   "mo_neg_color": "maroon",
-  "mo_outline_width": 0,
-  "mo_outline_color": "#000000",
-  "nci_mode": "avg",
+  "nci_mode": "mapped",
+  "nci_opacity": 0.9,
   "dens_iso": 0.001,
   "dens_color": "steelblue",
   "label_font_size": 30,
@@ -160,7 +163,7 @@ The `regions` key defines per-atom-group style overrides. Keys are atom selector
 }
 ```
 
-Surface-related keys (`mo_pos_color`, `mo_neg_color`, `dens_iso`, `dens_color`) are only used when `--mo`, `--dens`, or `--esp` is active.
+Surface-related keys (`mo_pos_color`, `mo_neg_color`, `dens_iso`, `dens_color`, `nci_mode`, `nci_opacity`, `surf_*`, `void_*`) set wrapper defaults when the corresponding surface mode (`--mo`, `--dens`, `--esp`, `--nci-surf`, `--surf`, `--void`) is active.
 
 ## Building a custom preset
 

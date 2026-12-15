@@ -146,8 +146,8 @@ def test_omission_preserves_base_and_false_disables(typed):
 
 def test_factory_normalizes_only_incoming_overrides_and_owns_working_state():
     # A raw alias must not outrank an explicitly supplied canonical field.
-    assert build_render_config({"mo_blur": 0.8}, {"mo_blur_sigma": 0.2}).mo_blur_sigma == 0.2
-    assert build_config({"mo_blur_sigma": 0.2}).mo_blur_sigma == 0.2
+    assert build_render_config({"mo_iso": 0.05}, {"mo_isovalue": 0.02}).mo_isovalue == 0.02
+    assert build_config({"mo_isovalue": 0.02}).mo_isovalue == 0.02
     assert build_config({"overlay": None}).overlay == OverlayConfig()
     base = build_config("default")
     overlay = OverlayConfig(color="teal")

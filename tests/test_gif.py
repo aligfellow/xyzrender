@@ -1249,9 +1249,9 @@ def test_render_gif_rotation_binds_style_requests(tmp_path):
     assert cfg.glow_indices == [0, 1]
 
 
-@pytest.mark.parametrize("flat", [None, False, True])
-def test_render_gif_rot_applies_surface_overrides(tmp_path, flat):
-    """Resolve actual MO parameters and commit flat shading before frame dispatch."""
+@pytest.mark.parametrize("cube_color", [("cyan", "magenta"), "cyan,magenta"])
+def test_render_gif_rot_applies_surface_overrides(tmp_path, cube_color):
+    """Resolve actual MO parameters and commit unified cube_color / opacity before frame dispatch."""
     from unittest.mock import patch
 
     from xyzrender.api import render_gif
@@ -1270,22 +1270,17 @@ def test_render_gif_rot_applies_surface_overrides(tmp_path, flat):
         render_gif(
             mol,
             gif_rot="y",
-            config={"flat_mo": True, "surface_opacity": 0.37},
+            config={"surface_opacity": 0.37},
             mo=True,
-            mo_pos_color="cyan",
-            mo_neg_color="magenta",
-            mo_upsample=2,
-            flat_mo=flat,
-            dens_color="grey",
+            cube_color=cube_color,
+            iso=0.03,
             output=str(tmp_path / "x.gif"),
         )
     (binding,) = worker.call_args.kwargs["surfaces"]
     assert binding.cube is mol.cube_data
     assert binding.params.pos_color == "cyan"
     assert binding.params.neg_color == "magenta"
-    assert binding.params.upsample_factor == 2
-    assert binding.params.flat is (flat is not False)
-    assert worker.call_args.args[0].config.flat_mo is (flat is not False)
+    assert binding.params.isovalue == 0.03
     assert worker.call_args.args[0].config.surface_opacity == 0.37
 
 

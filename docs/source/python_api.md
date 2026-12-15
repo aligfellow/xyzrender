@@ -318,18 +318,27 @@ render(mol, cmap="charges.txt", cmap_symm=True)   # symmetric range about 0
 
 See [Atom Property Colormap](examples/cmap.md) for details on file format, palettes, and the colorbar.
 
-### Surfaces (cube files)
+### Surfaces (cubes, molecular envelopes & voids)
 
 ```python
+from xyzrender import compute_void, load, render
+
 mol_cube = load("caffeine_homo.cube")
 render(mol_cube, mo=True)                                          # MO lobes
-render(mol_cube, mo=True, iso=0.03, mo_pos_color="maroon", mo_neg_color="teal")
+render(mol_cube, mo=True, iso=0.03, cube_color=("maroon", "teal"), rot="x:-35,y:20")
 
 dens_cube = load("caffeine_dens.cube")
 render(dens_cube, dens=True)                       # density isosurface
 render(dens_cube, esp="caffeine_esp.cube")         # ESP mapped onto density
 render(dens_cube, nci="caffeine_grad.cube")        # NCI surface
 render(load("phenol_di-sl2r.cub"), nci="phenol_di-dg_inter.cub", iso=0.005)  # high_field surface
+
+# Generic cube / cube-map, molecular envelope, and internal cavity
+render("caffeine.xyz", surf=True, surf_color="steelblue", surf_opacity=0.7)
+cage = load("pd_cage.xyz", quick=True)
+render(cage, only="1-138", surf=True, surf_layer="back", surf_opacity=0.25, void=True, void_opacity=0.7)
+cavity = compute_void(cage, atoms="1-138")
+render(cage, only="1-138", cube=cavity.cube, iso=0.0, cube_map=prop_cube, cmap_palette="vik", cbar=True)
 ```
 
 See [Molecular Orbitals](examples/mo.md), [Electron Density and ESP](examples/dens_esp.md), and [NCI Surface](examples/nci_surf.md).
@@ -493,12 +502,13 @@ Displayed atoms, including periodic images and derived centroids, move
 independently. This is illustrative motion; contacts and periodic equivalence
 are not recomputed during the scatter.
 
-Static rendering and rotation/bounce GIFs require an attached cube for `mo=True`
-or `dens=True`; a request without one raises `ValueError` in either API.
-They share parameter defaults, explicit overrides (including `flat_mo=True`)
-and the retained source-to-volume pose. Rotation keeps its own fixed viewport
-and contour bounds, so its frames need not match a separately fitted static
-image pixel for pixel. ESP and NCI surfaces remain static modes.
+Static rendering and rotation/bounce GIFs support `cube=`, `cube_map=`, `mo=True`,
+`dens=True`, `esp=`, `nci=`, `surf=`, and `void=`. Cube-backed wrappers require an
+attached cube (or an external `cube=` path) and raise `ValueError` without one. They
+share parameter defaults, explicit overrides (e.g. `surface_style="flat"`, `rot=`),
+and the retained source-to-volume pose. Rotation
+keeps its own fixed viewport and contour bounds, so its frames need not match a
+separately fitted static image pixel for pixel.
 
 Normal-mode GIFs use one equilibrium center for orientation and rotation, so camera transforms preserve the vibrational displacements. Use `ref="reference.xyz"` to save or reload a reference orientation for vibration, trajectory, or rotation GIFs. An explicit reference takes precedence over automatic PCA orientation.
 

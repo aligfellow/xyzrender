@@ -183,7 +183,7 @@ render_gif(mol, hull="faces", pore=True, no_cell=True, gif_rot="y", output="mof5
 | Option | Description |
 |--------|-------------|
 | `pore` | Enable pore sphere detection and rendering |
-| `pore_color` | Pore sphere colour (default: `"#f0d060"` warm yellow) |
+| `pore_color` | Pore sphere colour (default: `"darkgoldenrod"`) |
 | `pore_opacity` | Pore sphere opacity (default: 0.5) |
 | `face_planarity` | SVD planarity tolerance for 3D face filtering (default: 0.25) |
 | `ring_min_size` / `ring_max_size` | Ring size range for face/pore detection |

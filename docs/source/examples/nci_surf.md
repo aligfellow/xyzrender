@@ -17,25 +17,25 @@ For standard NCIPlot output, use `sign(λ₂)·ρ` density as the main input and
 
 As an alternative analysis technique, Multiwfn-style `δg` surfaces use `sl2r.cub` as the main input and `dg.cub`, `dg_inter.cub`, or `dg_intra.cub` as `--nci-surf`. These cubes are typically classified as `high_field`.
 
-> **Python.** Most `xyzrender` flags below map 1:1 to keyword arguments on `render()`. The Python kwarg matching `--nci-surf` is **`nci=`** (path to the gradient/δg cube): `render(load("dens.cube"), nci="grad.cube", iso=0.3, nci_mode="pixel")`. See the [Python API guide](../python_api.md).
+> **Python.** Most `xyzrender` flags below map 1:1 to keyword arguments on `render()` and `render_gif()`. The Python kwarg matching `--nci-surf` is **`nci=`** (path to the gradient/δg cube): `render(load("dens.cube"), nci="grad.cube", iso=0.3)`. See the [Python API guide](../python_api.md).
 
 ```{note}
 The default `--iso` values are *starting points*, not universal thresholds. They reflect the original NCIPLOT (RDG = 0.3) and Multiwfn IGMH (δg = 0.005) literature conventions. In practice you will need to tune `--iso` per cube — especially for IGMH, where `dg_intra` cubes have a much larger value range than `dg_inter` and typically need `--iso` between 0.05 and 0.3 for clean surfaces.
 ```
 
-The surface is rendered as individual flat-filled patches per interaction region. Coloring is based on the sign of `λ₂` weighted by density: **blue** = strong attractive (H-bond), **green** = weak/vdW, **red** = repulsive (steric).
+The surface is rendered as pure-vector depth-interleaved patches per interaction region (PDF-safe and 360° GIF-rotatable in every colour mode). Coloring is based on the sign of `λ₂` weighted by density: **blue** = strong attractive (H-bond), **green** = weak/vdW, **red** = repulsive (steric).
 
 | H-bond (base pair) | π-stacking (phenol dimer) |
 |-------------------|--------------------------|
 | ![H-bond (base pair)](../../../examples/images/base-pair-nci_surf.svg) | ![π-stacking (phenol dimer)](../../../examples/images/phenol_di-nci_surf.svg) |
 
 ```bash
-# avg coloring (default): blue=H-bond, green=vdW, red=steric
+# per-point pure-SVG sign(λ₂)·ρ coloring (default): blue=H-bond, green=vdW, red=steric
 xyzrender base-pair-dens.cube --nci-surf base-pair-grad.cube -o base-pair-nci_surf.svg
 xyzrender phenol_di-dens.cube --nci-surf phenol_di-grad.cube -o phenol_di-nci_surf.svg
 
-# per-pixel (more detail)
-xyzrender base-pair-dens.cube --nci-surf base-pair-grad.cube --nci-mode pixel
+# visual simplification: one average color per patch
+xyzrender base-pair-dens.cube --nci-surf base-pair-grad.cube --nci-mode avg
 
 # flat color (default: forestgreen)
 xyzrender base-pair-dens.cube --nci-surf base-pair-grad.cube --nci-mode uniform
@@ -60,19 +60,11 @@ xyzrender phenol_di-sl2r.cub --nci-surf phenol_di-dg_intra.cub --iso 0.2 -o phen
 
 Coloring modes (`--nci-mode`):
 
-| Pixel (base pair) |
-|-------------------|
-| ![NCI pixel (base pair)](../../../examples/images/base-pair-nci_pixel.svg) |
-
-```bash
-xyzrender base-pair-dens.cube --nci-surf base-pair-grad.cube --nci-mode pixel -o base-pair-nci_pixel.svg
-```
-
 | Mode | Description |
 |------|-------------|
-| `avg` (default) | Each NCI lobe filled with its mean `sign(λ₂)·ρ`: **blue** = H-bond, **green** = vdW, **red** = steric |
-| `pixel` | Per-pixel `sign(λ₂)·ρ` raster — shows intra-lobe variation |
-| `uniform` | Flat single color for all NCI regions (default: `forestgreen`) |
+| `mapped` (default) | Per-point `sign(λ₂)·ρ` pure-SVG vector bands — reveals intra-patch variation (e.g. blue H-bonds inside green π-stacking sheets) |
+| `avg` | Visual simplification: each NCI patch filled with its mean `sign(λ₂)·ρ` colour |
+| `uniform` | Single colour for all NCI regions (default: `forestgreen`) |
 | *colour* | Any colour name or hex — shorthand for uniform mode with that colour |
 
 Surface styles also work on NCI patches:
@@ -90,10 +82,13 @@ All interaction surface flags:
 | Flag | Description |
 |------|-------------|
 | `--nci-surf SURFACE_CUBE` | Interaction surface cube file. Auto-classified as `low_field` or `high_field` from the cube values |
-| `--nci-mode MODE` | Coloring: `avg` (default), `pixel`, `uniform`, or a colour name/hex |
+| `--nci-mode MODE` | Coloring: `mapped` (default), `avg`, `uniform`, or a colour name/hex |
 | `--iso` | Surface isovalue threshold (starting point — tune per cube). Low-field (NCIPLOT RDG) renders regions *below* the cutoff (default `0.3`). High-field (Multiwfn IGMH δg) renders regions *above* the cutoff: default `0.005` for `dg_inter`; `dg_intra` typically needs `0.05`–`0.3` |
-| `--opacity` | Surface opacity multiplier (default: 1.0) |
-| `--surface-style STYLE` | `solid` or `mesh` recommended; `contour`, `dot` also available. These use avg lobe colour |
+| `--opacity` | Surface opacity (0–1; default: `0.9`) |
+| `--surface-style STYLE` | `banded` (default), `smooth`, `flat`, `mesh`, `contour`, `dot` |
+| `--surface-bands N` | Override shading or colour band count |
+| `--surface-gradient-strength FLOAT` | Surface shading contrast (default: `1.25`; `0` = flat) |
+| `--surface-outline-width [PX]` | Opt-in silhouette outline (default: `0` = off) |
 | `--nci-cutoff CUTOFF` | Density magnitude cutoff (advanced — not needed for standard NCIPLOT output) |
 
 Sample structures from [NCIPlot](https://github.com/juliacontrerasgarcia/NCIPLOT-4.2/tree/master/tests).
