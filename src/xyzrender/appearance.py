@@ -206,7 +206,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         structure_color = data.get("structure_color")
         if structure_color:
             color = Color.from_str(structure_color)
-        if flat is not None and structure_color is None:
+        if flat is not None and data.get("molecule_index", 0) == 0:
             color = flat
         group = source_highlights.get(source)
         if group is not None:
@@ -279,12 +279,13 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         color = edge.get("bond_color_override")
         explicit_color = color is not None
         if not explicit_color:
-            if flat is not None and style == BondStyle.SOLID:
-                color = bond_color_from_atom(flat)
+            if flat is not None and style == BondStyle.SOLID and edge.get("molecule_index", 0) == 0:
+                color = flat.hex if config.atom_scale <= 0 else bond_color_from_atom(flat)
             if source_pair in scalar_bonds:
                 color = scalar_bonds[source_pair]
             if style == BondStyle.SOLID and first in highlights and highlights.get(second) is highlights[first]:
-                color = bond_color_from_atom(highlight_colors[id(highlights[first])])
+                hl_col = highlight_colors[id(highlights[first])]
+                color = hl_col.hex if config.atom_scale <= 0 else bond_color_from_atom(hl_col)
         by_element = (
             color is None
             and config.bond_color_by_element

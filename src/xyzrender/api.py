@@ -131,14 +131,48 @@ def _resolve_render_molecule(
     return mol
 
 
-def _load_overlay(primary: Molecule, path: str | os.PathLike, *, ts_detect: bool = False) -> Molecule:
+def _load_overlay(
+    primary: Molecule,
+    path: str | os.PathLike,
+    *,
+    ts_detect: bool = False,
+    protein: bool | None = None,
+) -> Molecule:
     """Admit a raw overlay using only the primary's charge/spin defaults."""
     return load(
         path,
         charge=primary.graph.graph.get("total_charge", 0),
         multiplicity=primary.graph.graph.get("multiplicity"),
         ts_detect=ts_detect,
+        protein=protein,
     )
+
+
+def _load_overlay_mols(
+    primary: Molecule,
+    path: str | os.PathLike,
+    *,
+    ts_detect: bool = False,
+    protein: bool | None = None,
+) -> list[Molecule]:
+    """Load one overlay path (expanding multi-record SDF / multi-frame XYZ poses on proteins)."""
+    p = Path(path)
+    if primary.protein is not None and not ts_detect and p.is_file():
+        from xyzrender.readers import load_multi_pose_sources
+
+        sources = load_multi_pose_sources(
+            p,
+            charge=primary.graph.graph.get("total_charge", 0),
+            multiplicity=primary.graph.graph.get("multiplicity"),
+        )
+        if sources:
+            mols = [
+                _molecule_from_source(src, None, camera=False, unwrap=False, volume_compatible=True) for src in sources
+            ]
+            if len(mols) > 1:
+                logger.info("Loaded %d overlay poses from %s", len(mols), p.name)
+            return mols
+    return [_load_overlay(primary, path, ts_detect=ts_detect, protein=protein)]
 
 
 def _admit_reference_mol(mol: Molecule, ref: str | os.PathLike | None) -> Molecule | None:
@@ -149,13 +183,13 @@ def _admit_reference_mol(mol: Molecule, ref: str | os.PathLike | None) -> Molecu
     return load(ref_path, quick=True) if ref_path.is_file() else None
 
 
-def _admit_overlay_mol(
+def _admit_overlay_mols(
     mol: Molecule,
-    overlay: str | os.PathLike | Molecule | None,
+    overlay: str | os.PathLike | Molecule | Sequence[str | os.PathLike | Molecule] | None,
     *,
     has_surfaces: bool,
-) -> Molecule | None:
-    """Admit a path-based overlay before pure scene assembly, preserving exclusivity errors."""
+) -> list[Molecule] | None:
+    """Admit one or more path/Molecule overlays before pure scene assembly."""
     if overlay is None:
         return None
     if mol.ensemble is not None:
@@ -164,7 +198,18 @@ def _admit_overlay_mol(
         raise ValueError("overlay= is mutually exclusive with crystal/cell display")
     if has_surfaces:
         raise ValueError("overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)")
-    return overlay if isinstance(overlay, Molecule) else _load_overlay(mol, overlay)
+    items: list[str | os.PathLike | Molecule] = (
+        [overlay] if isinstance(overlay, (str, os.PathLike, Molecule)) else list(overlay)
+    )
+    if not items:
+        return None
+    out: list[Molecule] = []
+    for item in items:
+        if isinstance(item, Molecule):
+            out.append(item)
+        else:
+            out.extend(_load_overlay_mols(mol, item))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -188,15 +233,16 @@ def _admit_and_finish_scene(
     rot: str | Sequence[str] | None,
     hide_metals: bool,
     cell: CellOptions,
-    overlay_input: str | os.PathLike | Molecule | None,
-    overlay_color: str | None,
+    overlay_mols: list[Molecule] | None,
+    overlay_color: str | list[str] | None,
     opacity: float | None,
     align_atoms: list[int] | str | None,
+    explicit_align: bool,
     hull: HullOptions,
+    protein: Any,
 ) -> PreparedScene:
-    """Admit reference/overlay inputs and run :func:`_finish_scene` for static and fixed-scene GIF renders."""
+    """Admit reference input and run :func:`_finish_scene` for static and fixed-scene GIF renders."""
     ref_mol = _admit_reference_mol(mol, ref)
-    overlay_mol = _admit_overlay_mol(mol, overlay_input, has_surfaces=has_surface)
     return _finish_scene(
         mol,
         cfg,
@@ -214,12 +260,14 @@ def _admit_and_finish_scene(
         hide_metals=hide_metals,
         cell=cell,
         overlay=OverlayOptions(
-            overlay=overlay_mol,
+            overlay=overlay_mols,
             color=overlay_color,
             opacity=opacity,
             align_atoms=align_atoms,
+            explicit_align=explicit_align,
         ),
         hull=hull,
+        protein=protein,
     )
 
 
@@ -389,6 +437,7 @@ def load(
     ensemble_opacity: float | None = None,
     auto_align: bool = True,
     reference_mol: Molecule | None = None,
+    protein: bool | None = None,
 ) -> Molecule:
     """Load a file, text stream, SMILES string or RDKit Mol as a :class:`Molecule`.
 
@@ -400,8 +449,8 @@ def load(
         ``io.StringIO`` accepts one XYZ frame or bare atom lines, in Angstrom.
         The caller owns the stream; loading does not close or rewind it.
         Supported extensions: ``.xyz``, ``.cube``, ``.cub``, ``.mol``, ``.sdf``,
-        ``.mol2``, ``.pdb``, ``.smi``, ``.cif``, ``.cjson``, and any QM output
-        supported by cclib.
+        ``.mol2``, ``.pdb``, ``.ent``, ``.smi``, ``.cif``, ``.mmcif``, ``.cjson``,
+        and any QM output supported by cclib.
     smiles:
         Treat *molecule* as a SMILES string and generate 3-D geometry.
     charge:
@@ -501,6 +550,10 @@ def load(
         reference frame.  When given, its graph and positions are used directly
         instead of loading the reference frame from *molecule*.  This lets
         interactive orientation be applied before ensemble alignment.
+    protein:
+        ``None`` (default) auto-detects macromolecular PDB/mmCIF files with
+        ≥12 amino-acid residues as proteins; ``True`` forces protein parsing
+        (requires a PDB/mmCIF file); ``False`` forces atomistic parsing.
 
     Returns
     -------
@@ -695,6 +748,8 @@ def load(
     mol_path = Path(str(molecule))
     is_rdkit = _looks_like_rdkit_mol(molecule)
     if is_rdkit or smiles:
+        if protein is True:
+            raise ValueError("load(protein=True) requires a PDB or mmCIF file path, not a SMILES string or RDKit Mol")
         if is_rdkit:
             get_num_conformers = getattr(molecule, "GetNumConformers", None)
             if not callable(get_num_conformers):
@@ -713,8 +768,35 @@ def load(
             rebuild=rebuild,
             quick=quick,
         )
+    elif is_stream and protein is True:
+        raise ValueError("load(protein=True) requires a PDB or mmCIF file path, not an in-memory stream")
     elif not is_stream and not mol_path.is_file():
         raise FileNotFoundError(f"[Errno 2] No such file or directory: '{mol_path}'")
+    elif not is_stream and (protein is True or (protein is None and _is_protein_input(mol_path))):
+        if protein is True and mol_path.suffix.lower() not in {".pdb", ".ent", ".cif", ".mmcif"}:
+            msg = f"load(protein=True) requires a PDB or mmCIF file (.pdb, .ent, .cif, .mmcif), got {mol_path.name!r}"
+            raise ValueError(msg)
+        import networkx as nx
+
+        from xyzrender.protein_io import load_protein
+
+        pdata = load_protein(mol_path)
+        if pdata.n_residues == 0 and not pdata.ligands and not pdata.ions:
+            msg = f"No protein residues, ligands, or ions found in {mol_path}"
+            raise ValueError(msg)
+        logger.info(
+            "Loaded protein %s: %d chains, %d residues, %d ligands, %d ions, %d waters",
+            pdata.name,
+            len(pdata.chains),
+            pdata.n_residues,
+            len(pdata.ligands),
+            len(pdata.ions),
+            len(pdata.waters),
+        )
+        mol_prot = Molecule(graph=nx.Graph(), protein=pdata)
+        mol_prot._nci_detect = bool(nci_detect)
+        mol_prot._nci_types = selected_nci_types if nci_detect else None
+        return mol_prot
     elif ts_detect and mol_path.suffix.lower() not in {".cube", ".cub"}:
         mol = _load_ts_reference(
             mol_path,
@@ -754,6 +836,13 @@ def load(
     if cell and source.cell_data is None:
         logger.warning("load(..., cell=True): no Lattice= found in input file")
     return _molecule_from_source(source, cube_data, camera=camera, unwrap=unwrap, volume_compatible=True)
+
+
+def _is_protein_input(path: Path) -> bool:
+    """Return True when *path* is a macromolecular PDB/mmCIF protein."""
+    from xyzrender.protein_io import is_protein_file
+
+    return is_protein_file(path)
 
 
 def _load_ts_reference(
@@ -812,6 +901,33 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
     """
     from xyzrender.viewer import rotate_with_viewer
 
+    if mol.protein is not None:
+        # Build lightweight C-alpha trace graph so interactive vmol/ASE orientation works on proteins
+        import networkx as nx
+
+        from xyzrender.protein_io import transform_protein_points
+
+        ca = transform_protein_points(mol.protein.all_ca_positions(), mol._protein_pose)
+        if len(ca) == 0:
+            raise ValueError("orient(): protein structure has no C-alpha atoms to orient interactively")
+        graph = nx.Graph()
+        for idx, pt in enumerate(ca):
+            graph.add_node(idx, symbol="C", atomic_number=6, position=tuple(float(v) for v in pt))
+        rot, c1, c2 = rotate_with_viewer(graph, backend=viewer)
+        if rot is None:
+            logger.warning("orient(): no orientation received from viewer; mol.oriented not set")
+            return
+        assert c1 is not None
+        assert c2 is not None
+        pose = RigidTransform(rot, c1, c2)
+        mol._apply_pose(pose)
+        mol.oriented = True
+        if also:
+            for other in also:
+                other._apply_pose(pose)
+                other.oriented = True
+        return
+
     # The viewer transports geometry, not a replacement chemical declaration.
     # Its adapter may rebuild bonds after wrapping; keep that work isolated.
     graph = copy.deepcopy(mol.graph)
@@ -861,7 +977,7 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
     # re-aligns them anyway and this step is a harmless no-op).
     for other in also or ():
         nodes = list(other.graph.nodes())
-        if not nodes:
+        if not nodes and other.protein is None:
             continue
         other._apply_pose(RigidTransform(rot, c1, c2))
         other.oriented = True
@@ -942,9 +1058,14 @@ def compute_void(
     from xyzrender.mol_surface import compute_cavity_volume
     from xyzrender.surfaces import resolve_surface_nodes, surface_atom_arrays
 
-    graph = molecule.graph if isinstance(molecule, Molecule) else load(molecule, quick=True).graph
-    indices = resolve_surface_nodes(atoms, graph, what="void") if atoms is not None else None
-    _, pos, rad = surface_atom_arrays(graph, indices)
+    mol = molecule if isinstance(molecule, Molecule) else load(molecule, quick=True)
+    if mol.protein is not None:
+        from xyzrender.protein_scene import protein_void_arrays
+
+        pos, rad = protein_void_arrays(mol, atoms=atoms)
+    else:
+        indices = resolve_surface_nodes(atoms, mol.graph, what="void") if atoms is not None else None
+        _, pos, rad = surface_atom_arrays(mol.graph, indices)
     return compute_cavity_volume(
         pos,
         rad,
@@ -1054,7 +1175,7 @@ def render(
     mo: bool = False,
     dens: bool = False,
     esp: str | os.PathLike | CubeData | None = None,
-    nci: str | os.PathLike | CubeData | None = None,
+    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None,
     iso: float | None = None,
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
@@ -1101,12 +1222,26 @@ def render(
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
     # --- Overlay ---
-    overlay: str | os.PathLike | Molecule | None = None,
+    overlay: str | os.PathLike | Molecule | Sequence[str | os.PathLike | Molecule] | None = None,
     overlay_color: str | None = None,
     overlay_config: "OverlayConfig | None" = None,
     # --- Alignment (overlay subset alignment) ---
     align_atoms: str | list[int] | None = None,
     auto_align: bool | None = None,
+    # --- Protein rendering ---
+    protein_style: str | None = None,
+    protein_color: str | None = None,
+    protein_opacity: float | None = None,
+    protein_outline_width: float | None = None,
+    protein_outline_color: str | None = None,
+    focus: bool | str | None = None,
+    pocket: bool | float = False,
+    sidechains: str | None = None,
+    ligand_color: str | None = None,
+    pocket_waters: bool = False,
+    show_ligands: bool = True,
+    pocket_labels: bool | None = None,
+    sidechain_blend: bool | None = None,
     # --- Output ---
     output: str | os.PathLike | None = None,
 ) -> SVGResult:
@@ -1241,9 +1376,41 @@ def render(
     hull_edge, hull_edge_width_ratio:
         Draw hull edges that are not bonds as thin lines.
     overlay:
-        Second structure to overlay (path, ``Molecule``, or ``None``).  The
-        overlay is Kabsch-aligned onto the primary (MCS fallback for different
-        atom counts).  Mutually exclusive with crystal display and surfaces.
+        One or more structures to overlay (path, ``Molecule``, sequence thereof,
+        or ``None``; multi-record ``.sdf`` / multi-frame ``.xyz`` pose files
+        auto-expand on proteins).  Kabsch/MCS-aligned for molecules, C-alpha
+        aligned for protein+protein, and kept in the receptor frame by default
+        for docked ligands on proteins.  Mutually exclusive with crystal display
+        and volumetric surfaces.
+    protein_style:
+        Protein backbone representation: ``"cartoon"`` (default), ``"cylinders"``,
+        or ``"tube"``.
+    protein_color:
+        Protein ribbon color mode: ``"auto"`` (SS for monomers, chain for
+        multimers), ``"ss"``, ``"chain"``, ``"rainbow"``, ``"plddt"``, a palette
+        name, or one/more comma-separated CSS/hex colors.
+    protein_opacity:
+        Ribbon opacity 0-1 (``None`` = 1.0 full, auto 0.65 under ``focus``).
+    protein_outline_width, protein_outline_color:
+        Ribbon outline width in px (default 1.5; 0 disables) and color
+        (default ``"darkslategray"``).
+    focus:
+        Orient and zoom on the active site (``True`` / ``"ligand"`` for all
+        ligands, or a ligand resname such as ``"6IC"`` / ``"A:6IC"``; ``False``
+        overrides a preset focus).
+    pocket:
+        Show interacting pocket side chains within cutoff Å (``True`` = 4.0 Å,
+        or a float cutoff).
+    sidechains:
+        Explicit residue selector (e.g. ``"A:12,ASP128,10-15"``).
+    sidechain_blend:
+        Softly mute pocket side-chain heteroatoms 50% toward ribbon color
+        (default ``True``; set ``False`` for full CPK heteroatoms).
+    ligand_color:
+        Tint ligand carbon atoms while keeping heteroatoms in CPK colors.
+    pocket_waters, show_ligands, pocket_labels:
+        Show active-site bridging waters, toggle atomistic ligands, and toggle
+        haloed residue labels on pocket side chains.
     overlay_color:
         Shortcut for ``overlay_config.color``; wins when both are set.
     overlay_config:
@@ -1288,13 +1455,15 @@ def render(
     SVGResult
         Wrapper around the SVG string.  Displays inline in Jupyter.
     """
+    from xyzrender.protein_scene import prepare_protein_inputs
     from xyzrender.renderer import _paint_svg, drawing_scene
+    from xyzrender.surfaces import cube_supplies_density
 
     output_path = Path(output) if output is not None else None
     converter = _output_converter(output_path) if output_path is not None else None
-    mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
-
-    has_cube = (cube is not None and cube is not False) or cube_map is not None
+    mol = _resolve_render_molecule(molecule, unwrap=unwrap, camera=orient is None)
+    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
+    has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
     active_surfaces = tuple(
         name
         for name, active in (
@@ -1306,6 +1475,26 @@ def render(
         )
         if active
     )
+    has_surface = bool(active_surfaces)
+    explicit_align = auto_align is True or align_atoms is not None
+    overlay_mols = _admit_overlay_mols(mol, overlay, has_surfaces=has_surface)
+    mol, eff_focus, prot_opts = prepare_protein_inputs(
+        mol,
+        config=config,
+        focus=focus,
+        protein_style=protein_style,
+        pocket=pocket,
+        sidechains=sidechains,
+        ligand_color=ligand_color,
+        pocket_waters=pocket_waters,
+        show_ligands=show_ligands,
+        detect_nci=detect_nci,
+        pocket_labels=pocket_labels,
+        overlay_mols=overlay_mols,
+        explicit_align=explicit_align,
+    )
+    if only is not None or exclude is not None:
+        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
     cfg = _prepare_source_style(
         config,
         mol,
@@ -1384,6 +1573,13 @@ def render(
         void_color=void_color,
         void_probe=void_probe,
         void_opacity=void_opacity,
+        protein_style=protein_style,
+        protein_color=protein_color,
+        protein_opacity=protein_opacity,
+        protein_outline_width=protein_outline_width,
+        protein_outline_color=protein_outline_color,
+        sidechain_blend=sidechain_blend,
+        protein_focus=eff_focus,
         haptic=haptic,
         hy=hy,
         no_hy=no_hy,
@@ -1391,9 +1587,10 @@ def render(
         orient=orient,
         overlay_config=overlay_config,
         auto_align=auto_align,
-        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
+        opacity=None if (overlay_mols is not None or mol.ensemble is not None) else opacity,
     )
-    has_surface = bool(active_surfaces)
+    if focus is False:
+        cfg.protein_focus = None
     scene = _admit_and_finish_scene(
         mol,
         cfg,
@@ -1416,10 +1613,11 @@ def render(
             ghosts=ghosts,
             unwrap=unwrap,
         ),
-        overlay_input=overlay,
+        overlay_mols=overlay_mols,
         overlay_color=overlay_color,
         opacity=opacity,
         align_atoms=align_atoms,
+        explicit_align=explicit_align,
         hull=HullOptions(
             hull=hull,
             color=hull_color,
@@ -1434,6 +1632,7 @@ def render(
             ring_min_size=ring_min_size,
             face_planarity=face_planarity,
         ),
+        protein=prot_opts,
     )
 
     # --- Warn about ignored surface-specific params ---
@@ -1577,7 +1776,7 @@ def render_gif(
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
     # --- Structural overlay (gif_rot only) ---
-    overlay: str | os.PathLike | Molecule | None = None,
+    overlay: str | os.PathLike | Molecule | Sequence[str | os.PathLike | Molecule] | None = None,
     overlay_color: str | None = None,
     overlay_config: "OverlayConfig | None" = None,
     auto_align: bool | None = None,
@@ -1623,7 +1822,7 @@ def render_gif(
     mo: bool = False,
     dens: bool = False,
     esp: str | os.PathLike | CubeData | None = None,
-    nci: str | os.PathLike | CubeData | None = None,
+    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None,
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
     iso: float | None = None,
@@ -1664,6 +1863,20 @@ def render_gif(
     cell_width: float | None = None,
     ghost_opacity: float | None = None,
     unwrap: bool = False,
+    # --- Protein rendering ---
+    protein_style: str | None = None,
+    protein_color: str | None = None,
+    protein_opacity: float | None = None,
+    protein_outline_width: float | None = None,
+    protein_outline_color: str | None = None,
+    focus: bool | str | None = None,
+    pocket: bool | float = False,
+    sidechains: str | None = None,
+    ligand_color: str | None = None,
+    pocket_waters: bool = False,
+    show_ligands: bool = True,
+    pocket_labels: bool | None = None,
+    sidechain_blend: bool | None = None,
 ) -> GIFResult:
     """Render a molecule to an animated GIF and return a :class:`GIFResult`.
 
@@ -1758,6 +1971,10 @@ def render_gif(
     config:
         Preset name, JSON path, preset-definition mapping, or pre-built
         :class:`~xyzrender.types.RenderConfig`, with the same precedence as :func:`render`.
+    protein_style, protein_color, protein_opacity, protein_outline_width, protein_outline_color:
+        Macromolecular protein ribbon appearance options (same as :func:`render`).
+    focus, pocket, sidechains, sidechain_blend, ligand_color, pocket_waters, show_ligands, pocket_labels:
+        Active-site focus, pocket side-chain, ligand, and label options (same as :func:`render`).
 
     Returns
     -------
@@ -1790,9 +2007,13 @@ def render_gif(
         diffuse_frames=diffuse_frames,
     )
 
-    has_cube = (cube is not None and cube is not False) or cube_map is not None
+    from xyzrender.protein_scene import prepare_protein_inputs
+    from xyzrender.surfaces import cube_supplies_density
+
     has_esp = esp is not None
     has_nci = nci is not None
+    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
+    has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
     has_surf = surf is not None and surf is not False
     has_void = void is not None and void is not False
 
@@ -1952,7 +2173,32 @@ def render_gif(
         if annotation_graph is None and reference_graph is None:
             annotation_graph = mol.graph
     else:
-        mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
+        mol = _resolve_render_molecule(molecule, unwrap=unwrap, camera=orient is None)
+
+    if gif_diffuse and mol.protein is not None:
+        raise ValueError("render_gif: gif_diffuse is not supported for protein structures")
+    gif_has_surface = bool(has_cube or mo or dens or has_esp or has_nci)
+    gif_explicit_align = auto_align is True or align_atoms is not None
+    overlay_mols = (
+        None if (has_vibration or gif_trj) else _admit_overlay_mols(mol, overlay, has_surfaces=gif_has_surface)
+    )
+    mol, eff_focus, prot_opts = prepare_protein_inputs(
+        mol,
+        config=config,
+        focus=focus,
+        protein_style=protein_style,
+        pocket=pocket,
+        sidechains=sidechains,
+        ligand_color=ligand_color,
+        pocket_waters=pocket_waters,
+        show_ligands=show_ligands,
+        detect_nci=detect_nci,
+        pocket_labels=pocket_labels,
+        overlay_mols=overlay_mols,
+        explicit_align=gif_explicit_align,
+    )
+    if not (has_vibration or gif_trj) and (only is not None or exclude is not None):
+        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
 
     active_surfaces = tuple(
         name
@@ -2037,6 +2283,13 @@ def render_gif(
         void_color=void_color,
         void_probe=void_probe,
         void_opacity=void_opacity,
+        protein_style=protein_style,
+        protein_color=protein_color,
+        protein_opacity=protein_opacity,
+        protein_outline_width=protein_outline_width,
+        protein_outline_color=protein_outline_color,
+        sidechain_blend=sidechain_blend,
+        protein_focus=eff_focus,
         haptic=haptic,
         hy=hy,
         no_hy=no_hy,
@@ -2044,9 +2297,11 @@ def render_gif(
         orient=orient,
         overlay_config=overlay_config,
         auto_align=auto_align,
-        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
+        opacity=None if (overlay_mols is not None or mol.ensemble is not None) else opacity,
         normal_mode=gif_vib is not None,
     )
+    if focus is False:
+        cfg.protein_focus = None
 
     if cfg.skeletal_style:
         raise ValueError("render_gif: skeletal_style is not supported with GIF rendering")
@@ -2158,7 +2413,6 @@ def render_gif(
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
-    gif_has_surface = bool(active_surfaces)
     scene = _admit_and_finish_scene(
         mol,
         cfg,
@@ -2181,10 +2435,11 @@ def render_gif(
             ghosts=ghosts,
             unwrap=unwrap,
         ),
-        overlay_input=overlay,
+        overlay_mols=overlay_mols,
         overlay_color=overlay_color,
         opacity=opacity,
         align_atoms=align_atoms,
+        explicit_align=gif_explicit_align,
         hull=HullOptions(
             hull=hull,
             color=hull_color,
@@ -2199,6 +2454,7 @@ def render_gif(
             ring_min_size=ring_min_size,
             face_planarity=face_planarity,
         ),
+        protein=prot_opts,
     )
 
     if gif_diffuse:

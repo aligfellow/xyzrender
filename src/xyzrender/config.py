@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from xyzrender.colors import resolve_color
 from xyzrender.types import (
+    _DEFAULT_PROTEIN_OUTLINE_COLOR,
     DEFAULT_SURFACE_OPACITY,
     DensParams,
     ESPParams,
@@ -267,6 +268,7 @@ def _render_config_fields(config_data: dict) -> dict:
         "bond_outline_color",
         "vdw_outline_color",
         "surface_outline_color",
+        "protein_outline_color",
         "ts_color",
         "nci_color",
         "atom_stroke_color",
@@ -277,7 +279,6 @@ def _render_config_fields(config_data: dict) -> dict:
         "mo_pos_color",
         "mo_neg_color",
         "dens_color",
-        "surf_color",
         "void_color",
         "pore_sphere_color",
         "mol_color",
@@ -294,7 +295,9 @@ def _render_config_fields(config_data: dict) -> dict:
         merged.pop("overlay", None)
     elif isinstance(overlay_raw, dict):
         overlay_kw: dict = dict(overlay_raw)
-        _resolve_color_fields(overlay_kw, ("color", "atom_stroke_color", "bond_color", "bond_outline_color"))
+        _resolve_color_fields(overlay_kw, ("atom_stroke_color", "bond_color", "bond_outline_color"))
+        if overlay_kw.get("color") is not None:
+            overlay_kw["color"] = resolve_overlay_color_spec(str(overlay_kw["color"]))
         ov_inner = overlay_kw.get("config")
         if isinstance(ov_inner, (str, Mapping)):
             overlay_kw["config"] = build_config(ov_inner)
@@ -304,10 +307,21 @@ def _render_config_fields(config_data: dict) -> dict:
     if "nci_mode" in merged and merged["nci_mode"] not in (*VALID_NCI_MODES, None):
         merged["nci_mode"] = _resolve_nci_mode_color(merged["nci_mode"])
 
+    # surf_color can be None (auto), a protein surface property mode ("hydrophobicity"), or a CSS colour
+    if "surf_color" in merged and merged["surf_color"] is not None:
+        merged["surf_color"] = _resolve_surf_color(merged["surf_color"])
+
     # axis_colors comes from JSON as a list of 3 strings; convert to tuple and resolve
     if "axis_colors" in merged:
         raw = merged["axis_colors"]
         merged["axis_colors"] = tuple(resolve_color(c) for c in raw)
+
+    # protein_colors: optional list of colors (used for ss [H, E, C] or chain cycling)
+    if "protein_colors" in merged and merged["protein_colors"] is not None:
+        raw_pc = merged["protein_colors"]
+        if isinstance(raw_pc, str):
+            raw_pc = [c.strip() for c in raw_pc.split(",") if c.strip()]
+        merged["protein_colors"] = [resolve_color(c) for c in raw_pc]
 
     # hull_colors: list of color strings (one per subset) → resolve to hex
     if "hull_colors" in merged and merged["hull_colors"] is not None:
@@ -330,6 +344,14 @@ def _render_config_fields(config_data: dict) -> dict:
         merged["show_vdw"] = bool(merged["vdw_indices"])
 
     return merged
+
+
+def _resolve_surf_color(raw: object) -> str:
+    """Resolve a ``surf_color`` token as a protein surface mode or CSS hex."""
+    from xyzrender.protein import VALID_PROTEIN_SURF_MODES
+
+    sc_raw = str(raw).strip()
+    return sc_raw.lower() if sc_raw.lower() in VALID_PROTEIN_SURF_MODES else resolve_color(sc_raw)
 
 
 _VALID_SURFACE_STYLES = ("banded", "smooth", "flat", "creased", "schematic", "mesh", "contour", "dot")
@@ -356,10 +378,90 @@ def validate_surface_config(cfg: RenderConfig) -> None:
     ):
         if value is not None and (not isfinite(value) or value < 0):
             raise ValueError(f"{name} must be finite and >= 0")
+    if cfg.surf_color is not None:
+        cfg.surf_color = _resolve_surf_color(cfg.surf_color)
     if cfg.surf_layer is not None and cfg.surf_layer not in ("front", "back"):
         raise ValueError("surf_layer must be one of front, back")
     if cfg.void_probe is not None and (not isfinite(cfg.void_probe) or cfg.void_probe <= 0):
         raise ValueError("void_probe must be finite and > 0")
+
+
+def _resolve_single_protein_color_token(token: str) -> str:
+    """Resolve one color token as a protein color mode, continuous palette, or CSS hex."""
+    from xyzrender.protein import VALID_PROTEIN_COLOR_MODES, resolve_protein_palette
+
+    s = token.strip()
+    if s.lower() in VALID_PROTEIN_COLOR_MODES:
+        return s.lower()
+    if (pal_name := resolve_protein_palette(s)) is not None:
+        return pal_name
+    return resolve_color(s)
+
+
+def resolve_overlay_color_spec(raw: str, *, field_name: str = "overlay.color") -> str:
+    """Resolve an overlay colour spec (single or comma-separated CSS colours / protein modes / palettes)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Invalid {field_name}: {raw!r}")
+    s = raw.strip()
+    if "," in s:
+        parts = [c.strip() for c in s.split(",") if c.strip()]
+        if not parts:
+            raise ValueError(f"Invalid {field_name}: {raw!r}")
+        return ",".join(_resolve_single_protein_color_token(c) for c in parts)
+    return _resolve_single_protein_color_token(s)
+
+
+def resolve_protein_color_spec(raw: str, *, field_name: str = "protein_color") -> str:
+    """Resolve a protein colour spec: mode name, continuous palette, comma list of CSS colours, or CSS colour."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Invalid {field_name}: {raw!r}")
+    s = raw.strip()
+    if "," in s:
+        parts = [c.strip() for c in s.split(",") if c.strip()]
+        if not parts:
+            raise ValueError(f"Invalid {field_name}: {raw!r}")
+        return ",".join(resolve_color(c) for c in parts)
+    return _resolve_single_protein_color_token(s)
+
+
+def validate_protein_config(cfg: RenderConfig) -> None:
+    """Validate protein configuration fields on any :class:`RenderConfig` instance."""
+    from xyzrender.protein import VALID_PROTEIN_STYLES
+
+    if cfg.protein_style not in VALID_PROTEIN_STYLES:
+        msg = f"Invalid protein_style: {cfg.protein_style!r} (must be one of {', '.join(VALID_PROTEIN_STYLES)})"
+        raise ValueError(msg)
+    if cfg.protein_color is not None:
+        cfg.protein_color = resolve_protein_color_spec(cfg.protein_color, field_name="protein_color")
+    if cfg.protein_colors is not None:
+        if not cfg.protein_colors:
+            raise ValueError("protein_colors must be non-empty when set")
+        cfg.protein_colors = [resolve_color(c) for c in cfg.protein_colors]
+        if (cfg.protein_color or "").strip().lower() == "ss" and len(cfg.protein_colors) < 3:
+            raise ValueError(
+                f"protein_colors requires at least 3 colors [helix, strand, coil] for 'ss' mode, "
+                f"got {len(cfg.protein_colors)}"
+            )
+    if cfg.protein_focus is not None and (not isinstance(cfg.protein_focus, str) or not cfg.protein_focus.strip()):
+        raise ValueError(f"Invalid protein_focus: {cfg.protein_focus!r} (expected 'ligand' or resname e.g. '6IC')")
+    if cfg.protein_opacity is not None and (
+        isinstance(cfg.protein_opacity, bool)
+        or not isinstance(cfg.protein_opacity, (int, float))
+        or not isfinite(cfg.protein_opacity)
+        or not (0.0 <= cfg.protein_opacity <= 1.0)
+    ):
+        raise ValueError("protein_opacity must be in [0, 1]")
+    if cfg.protein_outline_width is not None and (
+        isinstance(cfg.protein_outline_width, bool)
+        or not isinstance(cfg.protein_outline_width, (int, float))
+        or not isfinite(cfg.protein_outline_width)
+        or cfg.protein_outline_width < 0.0
+    ):
+        raise ValueError("protein_outline_width must be finite and >= 0")
+    if cfg.protein_outline_color is None:
+        cfg.protein_outline_color = _DEFAULT_PROTEIN_OUTLINE_COLOR
+    else:
+        resolve_color(cfg.protein_outline_color)
 
 
 def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -> RenderConfig:
@@ -379,11 +481,13 @@ def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -
     cfg = replace(config_data, **fields_map) if isinstance(config_data, RenderConfig) else RenderConfig(**fields_map)
     validate_gradient(cfg)
     validate_surface_config(cfg)
+    validate_protein_config(cfg)
     cfg.vectors = deepcopy(cfg.vectors)
     cfg.cell_data = deepcopy(cfg.cell_data)
     cfg.annotations = list(cfg.annotations)
     cfg.style_regions = list(cfg.style_regions)
     cfg.mol_surfaces = list(cfg.mol_surfaces)
+    cfg.overlay_proteins = list(cfg.overlay_proteins)
     cfg.overlay = copy(cfg.overlay)
     return cfg
 
@@ -488,6 +592,15 @@ def build_config(
     void_color: str | None = None,
     void_probe: float | None = None,
     void_opacity: float | None = None,
+    protein_style: str | None = None,
+    protein_color: str | None = None,
+    protein_colors: list[str] | None = None,
+    protein_opacity: float | None = None,
+    protein_outline_width: float | None = None,
+    protein_outline_color: str | None = None,
+    protein_focus: str | None = None,
+    protein_pocket_labels: bool | None = None,
+    sidechain_blend: bool | None = None,
 ) -> RenderConfig:
     """Build a :class:`~xyzrender.types.RenderConfig` from a preset and style kwargs.
 

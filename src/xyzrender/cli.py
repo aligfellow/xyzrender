@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -66,7 +67,7 @@ _COMPACT_HELP = """\
 Usage: xyzrender [input] [options]
 
 Input/Output:
-  input                   .xyz .mol .sdf .mol2 .pdb .cif .cube/.cub .com .nw ...
+  input                   .xyz .mol .sdf .mol2 .pdb .cif .mmcif .cube/.cub .com .nw ...
   -o FILE                 Output file (.svg, .png, .pdf, .tif, .tiff)
   -c N / -m N             Charge / multiplicity (for bond order detection)
   --smi SMILES            Render from SMILES string (requires rdkit)
@@ -122,11 +123,11 @@ Surfaces:
   --cube-color C [NEG]    Discrete cube colour(s) for --cube/--dens/--mo/--nci-surf
   --mo / --dens           MO lobes / density isosurface shortcuts (.cube/.cub input)
   --esp CUBE              ESP colour mapping shortcut (density + ESP cubes)
-  --nci-surf CUBE         Interaction surface cube (auto low_field / high_field)
+  --nci-surf CUBE         Interaction gradient/dg cube (uses input .cube or --cube DENS)
   --iso F                 Isovalue — MO: 0.05, dens: 0.001; tune per cube for interaction surfaces:
                           NCIPLOT RDG: 0.3, IGMH δg_inter: 0.005, IGMH δg_intra: 0.05-0.3
-  --surf [ATOMS]          Smooth external molecular surface (all or selected atoms)
-  --void [ATOMS]          3D enclosed internal void volume (all or host atoms)
+  --surf [ATOMS]          Smooth external molecular surface (all / protein / ligand / resname / indices)
+  --void [ATOMS]          3D enclosed internal void volume (all / protein / host atoms)
   --hull [INDICES]        Convex hull (all / "rings" / "metals" / atom subsets)
   --opacity F             Surface / overlay / ensemble opacity 0..1 (also --surf-opacity, --void-opacity)
   --surface-style STYLE   banded (default), smooth, flat, creased, schematic, mesh, contour, dot
@@ -137,8 +138,8 @@ Surfaces:
                           Optional outline width across MO/dens/ESP/surf/void/pores/NCI
 
 Overlay / Ensemble:
-  --overlay FILE          Overlay molecule (Kabsch/MCS aligned)
-  --overlay-color COLOR   Overlay colour (see --help for more style flags)
+  --overlay FILE          Overlay molecule, protein, or docked poses (repeatable; multi-pose SDF/XYZ on proteins)
+  --overlay-color COLOR   Overlay colour(s), palette, or protein mode (comma-separated for multiple overlays)
   --opacity F             Overlay / ensemble transparency 0..1
   --align / --no-align    Force / skip Kabsch/MCS alignment (default: on)
   --ensemble              Multi-frame overlay from trajectory
@@ -155,6 +156,23 @@ Highlight / Regions:
   --region ATOMS CONFIG   Per-atom style region
   --radius-scale ATOMS FACTOR
                           Per-atom radius scale (multiplies on top of -a)
+
+Protein (PDB / mmCIF):
+  --protein-style STYLE   Backbone style: cartoon (default), cylinders, tube
+  --protein-color MODE    auto (ss/chain), ss, chain, rainbow, plddt, palette, or color(s)
+  --protein-opacity F     Ribbon opacity 0..1 (auto 0.65 under --focus)
+  --protein-outline-width [PX]
+                          Ribbon outline px (default: 1.5; 0 = off)
+  --protein-outline-color COLOR
+                          Ribbon outline color (default: darkslategray)
+  --focus [LIGAND]        Orient & zoom on ligand/active site (e.g. --focus 6IC)
+  --pocket [Å]            Show pocket side chains within cutoff (default: 4.0 Å)
+  --pocket-labels         Haloed residue callout labels on pocket side chains
+  --sidechains SPEC       Explicit side chains (e.g. A:12,ASP128,10-15)
+  --sidechain-blend / --no-sidechain-blend
+                          Softly mute side-chain heteroatoms 50% toward ribbon colour (default: on)
+  --ligand-color COLOR    Tint ligand carbons (keeps O/N/S/hal CPK; --hl ligand for all atoms)
+  --no-protein            Parse PDB/mmCIF as atomistic small molecule
 
 Crystal:
   --cell                  Draw unit cell box
@@ -180,7 +198,7 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
     io_g.add_argument(
         "input",
         nargs="?",
-        help="Input file (.xyz, .mol, .sdf, .mol2, .pdb, .smi, .cif, .cube/.cub, "
+        help="Input file (.xyz, .mol, .sdf, .mol2, .pdb, .smi, .cif, .mmcif, .cube/.cub, "
         ".com, .gjf, .inp, .nw, .vasp, POSCAR, .in, …)",
     )
     io_g.add_argument("-o", "--output", help="Output file (.svg, .png, .pdf, .tif, .tiff)")
@@ -401,7 +419,7 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         default=None,
         metavar="CUBE",
         dest="nci_surf",
-        help="Interaction surface cube file — auto-classified as low_field or high_field",
+        help="Interaction gradient/dg cube (uses input density .cube, or pair with --cube DENS for PDB/CIF/XYZ)",
     )
     surf_g.add_argument(
         "--nci-mode",
@@ -474,9 +492,19 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         const="",
         default=None,
         metavar="ATOMS",
-        help="Smooth external molecular surface (bare = all atoms, or selector e.g. '1-138', '84-165')",
+        help=(
+            "Smooth external molecular surface (bare = all atoms on molecules, polymer on proteins; "
+            "or selector e.g. '1-138', 'protein', 'ligand', '6IC', 'all', 'protein,ligand')"
+        ),
     )
-    surf_g.add_argument("--surf-color", default=None, help="External surface color (hex or named; default: steelblue)")
+    surf_g.add_argument(
+        "--surf-color",
+        default=None,
+        help=(
+            "External surface color: hex/named (default: steelblue for molecules, lightgray for proteins), "
+            "or 'hydrophobicity' on proteins"
+        ),
+    )
     surf_g.add_argument(
         "--surf-probe", type=float, default=None, help="External surface probe radius in Å (default: 1.4)"
     )
@@ -484,13 +512,16 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         "--surf-layer",
         choices=["front", "back"],
         default=None,
-        help="External surface depth layer: front (default) or back",
+        help="External surface depth layer: front (default for molecules) or back (default for proteins)",
     )
     surf_g.add_argument(
         "--surf-opacity",
         type=float,
         default=None,
-        help="External molecular surface opacity (0-1; decouples --surf from cube/void opacity)",
+        help=(
+            "External molecular surface opacity 0-1 "
+            "(default: 0.70 for molecules, 0.35 for proteins; decouples --surf from cube/void opacity)"
+        ),
     )
     surf_g.add_argument(
         "--void",
@@ -498,7 +529,7 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         const="",
         default=None,
         metavar="ATOMS",
-        help="3D rolling-ball enclosed internal void surface (bare = all atoms, or host selector e.g. '1-138')",
+        help="3D rolling-ball enclosed internal void surface (bare = all/protein, or selector e.g. '1-138', 'protein')",
     )
     surf_g.add_argument("--void-color", default=None, help="Internal void surface color (hex or named; default: peru)")
     surf_g.add_argument(
@@ -575,19 +606,113 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
     surf_g.add_argument("--pore-color", default=None, help="Pore sphere color (default: darkgoldenrod)")
     surf_g.add_argument("--pore-opacity", type=float, default=None, help="Pore sphere opacity (default: 0.5)")
 
+    # --- Protein rendering (PDB / mmCIF) ---
+    prot_g = p.add_argument_group("Protein rendering (PDB / mmCIF)")
+    prot_g.add_argument(
+        "--protein",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force or disable protein ribbon parsing for PDB/mmCIF inputs (default: auto-detect >=12 AA residues)",
+    )
+    prot_g.add_argument(
+        "--protein-style",
+        choices=["cartoon", "cylinders", "tube"],
+        default=None,
+        help="Protein backbone style: cartoon (default), cylinders, or tube",
+    )
+    prot_g.add_argument(
+        "--protein-color",
+        default=None,
+        help=(
+            "Protein colouring: auto (default: ss for 1 chain, chain for >=2), "
+            "ss, chain, rainbow, plddt, a continuous palette (viridis, batlow, roma, vik, …), "
+            "a color name/hex, or comma-separated chain colors"
+        ),
+    )
+    prot_g.add_argument(
+        "--protein-opacity",
+        type=float,
+        default=None,
+        help="Protein ribbon opacity 0-1 (default: 1.0 full, auto 0.65 under --focus)",
+    )
+    prot_g.add_argument(
+        "--protein-outline-width",
+        type=float,
+        nargs="?",
+        const=1.5,
+        default=None,
+        dest="protein_outline_width",
+        help="Protein ribbon outline width in px (default: 1.5; bare = 1.5, 0 = off)",
+    )
+    prot_g.add_argument(
+        "--protein-outline-color",
+        default=None,
+        dest="protein_outline_color",
+        help="Protein ribbon outline color (hex or named; default: darkslategray)",
+    )
+    prot_g.add_argument(
+        "--focus",
+        nargs="?",
+        const="ligand",
+        default=None,
+        metavar="LIGAND",
+        help="PCA-orient on ligand, crop viewport, and centre GIF rotation (bare = all ligands, or resname e.g. '6IC')",
+    )
+    prot_g.add_argument(
+        "--pocket",
+        nargs="?",
+        const="4.0",
+        default=None,
+        metavar="ANGSTROM",
+        help="Show binding-pocket side chains within cutoff (default: 4.0 Å; add --nci for dashed contacts)",
+    )
+    prot_g.add_argument(
+        "--sidechains",
+        default=None,
+        metavar="SPEC",
+        help="Explicit protein side chains to draw atomistically (e.g. 'A:12,A:16,ASP128,A:52A')",
+    )
+    prot_g.add_argument(
+        "--ligand-color",
+        default=None,
+        help=(
+            "Tint ligand carbons only while keeping O/N/S/P/halogens in CPK "
+            "(scoped to focused ligand under --focus; use --hl ligand COLOR for all-atom highlight)"
+        ),
+    )
+    prot_g.add_argument(
+        "--pocket-labels",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Show/hide haloed residue labels on interacting pocket / explicit side chains (default: off)",
+    )
+    prot_g.add_argument(
+        "--sidechain-blend",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Softly mute pocket/explicit side-chain heteroatoms 50%% toward their ribbon colour (default: on)",
+    )
+
     # --- Overlay / ensemble ---
     ov_g = p.add_argument_group("overlay / ensemble")
     ov_g.add_argument(
         "--overlay",
+        action="append",
         default=None,
         metavar="FILE",
-        help="Overlay molecule file — aligned onto the main input and drawn in magenta",
+        help=(
+            "Overlay molecule, protein, or docked ligand poses (repeatable; "
+            "multi-record SDF/XYZ files auto-expand on proteins and preserve receptor coordinates)"
+        ),
     )
     ov_g.add_argument(
         "--overlay-color",
         default=None,
         dest="overlay_color",
-        help="Overlay molecule color (hex or named, default: darkmagenta)",
+        help=(
+            "Overlay color (hex/named, default: mediumorchid; comma-separated for multiple overlays; "
+            "proteins also accept plddt, ss, chain, rainbow, a continuous palette, or chain colors)"
+        ),
     )
     ov_g.add_argument(
         "--ensemble",
@@ -1120,16 +1245,30 @@ def main() -> None:
     p = _build_parser(__version__)
     args = p.parse_args()
 
-    # ``--nci`` and ``--cube-color`` take optional/variable args, so argparse may
-    # consume an input path placed after them. Preserve original option ordering.
+    # ``--nci``, ``--focus``, ``--pocket``, and ``--cube-color`` take optional/variable args,
+    # so argparse may consume an input path placed after them. Preserve original option ordering.
     if args.input is None and isinstance(args.nci_detect, str) and Path(args.nci_detect).is_file():
         args.input = args.nci_detect
         args.nci_detect = True
+    if args.input is None and isinstance(args.focus, str) and Path(args.focus).is_file():
+        args.input = args.focus
+        args.focus = "ligand"
     if args.input is None and args.cube_color and len(args.cube_color) >= 2 and Path(args.cube_color[-1]).is_file():
         args.input = args.cube_color.pop()
     if args.interactive and args.rot:
         p.error("--rot cannot be combined with -I / --interactive")
-
+    _pocket: bool | float = False
+    if args.pocket is not None:
+        if args.input is None and Path(args.pocket).is_file():
+            args.input = args.pocket
+            _pocket = 4.0
+        else:
+            try:
+                _pocket = float(args.pocket)
+            except ValueError:
+                p.error(f"argument --pocket: invalid cutoff {args.pocket!r} (expected positive Å distance)")
+            if not math.isfinite(_pocket) or _pocket <= 0:
+                p.error(f"argument --pocket: cutoff must be finite and > 0 Å, got {_pocket}")
     from_stdin = not args.input and not sys.stdin.isatty()
     if not args.input and not args.smi and not from_stdin:
         p.error("No input file provided. Pass a file path, --smi, or pipe via stdin.")
@@ -1137,7 +1276,7 @@ def main() -> None:
         p.error(f"No such file or directory: {args.input!r}")
     from xyzrender import configure_logging
     from xyzrender.api import (
-        _load_overlay,
+        _load_overlay_mols,
         _needs_ts_detection,
         _resolve_gif_motion,
         load,
@@ -1264,6 +1403,7 @@ def main() -> None:
         "ensemble_color": args.ensemble_color,
         "ensemble_opacity": args.opacity,
         "auto_align": args.align,
+        "protein": args.protein,
     }
     source_options = {key: value for key, value in source_options.items() if value is not None}
     try:
@@ -1288,9 +1428,13 @@ def main() -> None:
         mol.to_xyz(xyz_path, title=args.smi)
         logger.info("3D geometry written to %s", xyz_path)
 
-    if args.only or args.exclude:
+    deferred_only = args.only or None
+    deferred_exclude = args.exclude or None
+    if (args.only or args.exclude) and mol.protein is None:
         try:
-            mol = _filter_molecule_atoms(mol, only=args.only or None, exclude=args.exclude or None)
+            mol = _filter_molecule_atoms(mol, only=deferred_only, exclude=deferred_exclude)
+            deferred_only = None
+            deferred_exclude = None
         except (TypeError, ValueError) as e:
             p.error(str(e))
 
@@ -1326,12 +1470,22 @@ def main() -> None:
             except ValueError as exc:
                 p.error(str(exc))
 
-    # Pre-load overlay once so render() + render_gif() don't each load it from disk.
-    if args.overlay and isinstance(args.overlay, str):
+    # Pre-load overlay(s) once so render() + render_gif() don't each load them from disk.
+    if args.overlay:
+        loaded_overlays = []
         try:
-            args.overlay = _load_overlay(mol, args.overlay, ts_detect=args.overlay_ts)
+            for ov_path in args.overlay:
+                loaded_overlays.extend(
+                    _load_overlay_mols(
+                        mol,
+                        ov_path,
+                        ts_detect=args.overlay_ts,
+                        protein=False if args.protein is False else None,
+                    )
+                )
         except (ValueError, FileNotFoundError) as exc:
             p.error(str(exc))
+        args.overlay = loaded_overlays[0] if len(loaded_overlays) == 1 else loaded_overlays
 
     overlay_overrides: dict = {}
     if args.overlay_ts_bond is not None:
@@ -1386,7 +1540,11 @@ def main() -> None:
             # this is a harmless no-op (Kabsch re-aligns).
             from xyzrender.types import Molecule
 
-            _also = [args.overlay] if isinstance(args.overlay, Molecule) else []
+            _also = (
+                [args.overlay]
+                if isinstance(args.overlay, Molecule)
+                else ([m for m in args.overlay if isinstance(m, Molecule)] if isinstance(args.overlay, list) else [])
+            )
             if animation_mol is not mol:
                 _also.append(animation_mol)
             orient(mol, also=_also, viewer=args.viewer)
@@ -1523,6 +1681,19 @@ def main() -> None:
         "pore_opacity": args.pore_opacity,
         "hide_metals": args.hide_metals,
         "ref": args.ref,
+        "protein_style": args.protein_style,
+        "protein_color": args.protein_color,
+        "protein_opacity": args.protein_opacity,
+        "protein_outline_width": args.protein_outline_width,
+        "protein_outline_color": args.protein_outline_color,
+        "focus": args.focus,
+        "sidechains": args.sidechains,
+        "ligand_color": args.ligand_color,
+        "pocket_labels": args.pocket_labels,
+        "sidechain_blend": args.sidechain_blend,
+        "only": deferred_only,
+        "exclude": deferred_exclude,
+        "pocket": _pocket,
     }
 
     # --- Render static SVG ---
