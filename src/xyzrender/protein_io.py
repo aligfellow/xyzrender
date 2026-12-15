@@ -17,6 +17,7 @@ from __future__ import annotations
 import difflib
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -93,37 +94,8 @@ STANDARD_AA: frozenset[str] = CANONICAL_AA | MODIFIED_AA
 
 WATER_NAMES: frozenset[str] = frozenset({"HOH", "WAT", "DOD", "SOL", "TIP", "TIP3", "SPC"})
 
-ION_NAMES: frozenset[str] = frozenset(
-    {
-        "NA",
-        "K",
-        "LI",
-        "MG",
-        "CA",
-        "ZN",
-        "FE",
-        "FE2",
-        "FE3",
-        "MN",
-        "CU",
-        "CU1",
-        "CO",
-        "NI",
-        "CL",
-        "BR",
-        "IOD",
-        "F",
-        "CD",
-        "HG",
-        "PT",
-        "AU",
-        "SR",
-        "BA",
-        "CS",
-    }
-)
-
 METAL_ELEMENTS: frozenset[str] = frozenset(DATA.metals)
+_ION_ELEMENTS: frozenset[str] = METAL_ELEMENTS | {"F", "Cl", "Br", "I"}
 
 _AA_PARENT_ALIAS: dict[str, str] = {
     "HID": "HIS",
@@ -138,6 +110,9 @@ _AA_PARENT_ALIAS: dict[str, str] = {
     "LYN": "LYS",
     "MSE": "MET",
     "CSO": "CYS",
+    "SEC": "CYS",
+    "PYL": "LYS",
+    "MLY": "LYS",
     "SEP": "SER",
     "TPO": "THR",
     "PTR": "TYR",
@@ -197,6 +172,9 @@ AA_SIDECHAIN_BONDS: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("P", "O1P", 1.5),
         ("P", "O2P", 1.5),
         ("P", "O3P", 1.5),
+        ("P", "OP1", 1.5),
+        ("P", "OP2", 1.5),
+        ("P", "OP3", 1.5),
     ),
     "THR": (("CA", "CB", 1.0), ("CB", "OG1", 1.0), ("CB", "CG2", 1.0)),
     "TPO": (
@@ -207,6 +185,9 @@ AA_SIDECHAIN_BONDS: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("P", "O1P", 1.5),
         ("P", "O2P", 1.5),
         ("P", "O3P", 1.5),
+        ("P", "OP1", 1.5),
+        ("P", "OP2", 1.5),
+        ("P", "OP3", 1.5),
     ),
     "CYS": (("CA", "CB", 1.0), ("CB", "SG", 1.0)),
     "CSO": (("CA", "CB", 1.0), ("CB", "SG", 1.0), ("SG", "OD", 1.0)),
@@ -270,6 +251,9 @@ AA_SIDECHAIN_BONDS: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("P", "O1P", 1.5),
         ("P", "O2P", 1.5),
         ("P", "O3P", 1.5),
+        ("P", "OP1", 1.5),
+        ("P", "OP2", 1.5),
+        ("P", "OP3", 1.5),
     ),
     "TRP": (
         ("CA", "CB", 1.0),
@@ -396,6 +380,7 @@ class ProteinData:
     has_header_ss: bool = False
     # Optional annotations populated during protein graph assembly
     pocket_labels: list[tuple[np.ndarray, str]] = field(default_factory=list)
+    _pocket_label_keys: tuple[tuple[str, int, str], ...] = ()
     ligand_nodes: tuple[int, ...] = ()
     sidechain_nodes: tuple[int, ...] = ()
     focus_nodes: tuple[int, ...] = ()
@@ -679,18 +664,27 @@ def _ligand_connectivity(
         for i, j in conect:
             if 0 <= i < n and 0 <= j < n and i != j:
                 pairs.add((min(i, j), max(i, j)))
-    if not pairs and n <= 160:
-        try:
-            atoms_in = [(e, tuple(c.tolist())) for e, c in zip(elements, coords, strict=True)]
-            g_conn = build_graph(atoms_in, quick=True)
-            for u, v in g_conn.edges():
-                ui, vi = int(u), int(v)
-                pairs.add((min(ui, vi), max(ui, vi)))
-        except Exception:
-            logger.debug("xyzgraph quick connectivity fallback on ligand (%d atoms)", n)
-    if not pairs:
-        for i, j, _dij in _vdw_covalent_pairs(coords, elements, dist):
-            pairs.add((i, j))
+    # If CONECT records are missing or partial (leaving degree-0 atoms in a multi-atom
+    # ligand), fill missing covalent bonds for isolated atoms via xyzgraph / VdW fallback.
+    bonded = {idx for pair in pairs for idx in pair}
+    unbonded = {idx for idx in range(n) if idx not in bonded} if n > 1 else set()
+    if not pairs or unbonded:
+        inferred: list[tuple[int, int]] = []
+        if n <= 160:
+            try:
+                atoms_in = [(e, tuple(c.tolist())) for e, c in zip(elements, coords, strict=True)]
+                g_conn = build_graph(atoms_in, quick=True)
+                inferred = [(min(int(u), int(v)), max(int(u), int(v))) for u, v in g_conn.edges()]
+            except Exception:
+                logger.debug("xyzgraph quick connectivity fallback on ligand (%d atoms)", n)
+        if not inferred:
+            inferred = [(i, j) for i, j, _dij in _vdw_covalent_pairs(coords, elements, dist)]
+        if not pairs:
+            pairs.update(inferred)
+        else:
+            for i, j in inferred:
+                if i in unbonded or j in unbonded:
+                    pairs.add((i, j))
     return sorted(pairs)
 
 
@@ -729,7 +723,20 @@ def _infer_heavy_atom_bonds(
             for u, v in ring_edges:
                 g[u][v]["bo"] = 1.5
 
-    # 2. Unambiguous multiple bonds from crystal bond lengths & heavy-atom degree
+    # 2. Delocalized carboxylate (-COO-) groups: C bonded to two degree-1 O within 1.32 A
+    for c_node in g.nodes():
+        if elements[c_node] != "C":
+            continue
+        term_o = [
+            nb
+            for nb in g.neighbors(c_node)
+            if elements[nb] == "O" and int(g.degree(nb)) == 1 and float(g[c_node][nb]["d"]) <= 1.32
+        ]
+        if len(term_o) == 2:
+            for o_nb in term_o:
+                g[c_node][o_nb]["bo"] = 1.5
+
+    # 3. Unambiguous multiple bonds from crystal bond lengths & heavy-atom degree
     for u, v, d in g.edges(data=True):
         if d["bo"] > 1.0:
             continue
@@ -1106,10 +1113,7 @@ def _assemble_protein(
                     res.bfactor = bf
             continue
         if rec == "HETATM":
-            if resname in ION_NAMES and aname.upper() in ION_NAMES:
-                ions.append(IonAtom(element=elem, resname=resname, chain=chain, resseq=resseq, position=coord))
-            else:
-                lig_groups.setdefault((chain, resseq, icode, resname), []).append((serial, aname, elem, coord))
+            lig_groups.setdefault((chain, resseq, icode, resname), []).append((serial, aname, elem, coord))
 
     chains: dict[str, list[Residue]] = {}
     for ch in chain_order:
@@ -1129,7 +1133,7 @@ def _assemble_protein(
 
     ligands: list[LigandGroup] = []
     for (ch, rseq, _icode, rname), items in lig_groups.items():
-        if len(items) == 1 and (rname in ION_NAMES or items[0][2].upper() in ION_NAMES):
+        if len(items) == 1 and items[0][2] in _ION_ELEMENTS:
             ions.append(IonAtom(element=items[0][2], resname=rname, chain=ch, resseq=rseq, position=items[0][3]))
             continue
         coords = np.array([it[3] for it in items], dtype=float)
@@ -1262,8 +1266,9 @@ def _parse_mmcif_records(
                         if not alt_filter.accept(rec, chain, resseq, icode, resname, aname, alt):
                             continue
                         raw_sym = _cif_pick(toks, i_sym)
-                        if raw_sym:
-                            elem = raw_sym.capitalize()
+                        clean_sym = re.sub(r"[^A-Za-z]", "", raw_sym) if raw_sym else ""
+                        if clean_sym:
+                            elem = clean_sym.capitalize()
                         else:
                             is_poly_atom = rec == "ATOM" or resname in STANDARD_AA
                             padded_name = f" {aname}" if (is_poly_atom and aname != "SE") else aname
@@ -1368,7 +1373,7 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
             if not alt_filter.accept(rec, chain, resseq, icode, resname, aname, alt):
                 continue
             bf = 0.0
-            if len(ln) >= 66:
+            if len(ln) > 60:
                 try:
                     bf_val = float(ln[60:66])
                     if math.isfinite(bf_val):

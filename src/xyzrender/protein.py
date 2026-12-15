@@ -99,7 +99,9 @@ class _RibbonCtx:
         alpha = fog_alpha(depth, self.cfg.fog_strength) * 0.72
         return hex_col if alpha <= 0.005 else blend_fog(hex_col, self.fog_col, alpha)
 
-    def shade(self, base_hex: str, normal_3d: np.ndarray, *, face_kind: str = "outer") -> str:
+    def shade(
+        self, base_hex: str, normal_3d: np.ndarray | tuple[float, float, float], *, face_kind: str = "outer"
+    ) -> str:
         return _shade_ribbon_color(
             base_hex, normal_3d, face_kind=face_kind, shading=self.shading, cfg=self.cfg, ramp_cache=self.ramp_cache
         )
@@ -316,7 +318,7 @@ def _darken_cached(
 
 def _shade_ribbon_color(
     base_hex: str,
-    normal_3d: np.ndarray,
+    normal_3d: np.ndarray | tuple[float, float, float],
     *,
     face_kind: str,  # "outer" | "inner_helix" | "flip_sheet"
     shading: str,
@@ -726,9 +728,17 @@ def _compute_ribbon_half_vecs(
     return np.column_stack((hv_x, hv_y))
 
 
+def _fmt_xy_tokens(pts: list[list[float]]) -> list[str]:
+    """Format 2D ``[x, y]`` points as compact SVG coordinate pairs."""
+    return [f"{round(x, 1) + 0.0:g} {round(y, 1) + 0.0:g}" for x, y in pts]
+
+
 def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
     """Emit fine z-sorted ribbon/coil quad tiles for true 3D depth interleaving."""
     m = len(tr.sp)
+    if m < 2:
+        return
+    light_2x, light_2y = _LIGHT_X, -_LIGHT_Y
     k = 0
     while k < m - 1:
         if tr.s_skip[k] or tr.in_arrow[k + 1] or tr.in_arrow[k]:
@@ -748,12 +758,22 @@ def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
             k += 1
             continue
 
-        z_tile = float(tr.sp[k : k_end + 1, 2].mean())
-        mid = (k + k_end) // 2
-        n_tile = _unit(tr.s_n[k : k_end + 1].mean(axis=0))
-        if tr.is_ribbon[mid] and tr.s_ss[mid] == "H" and n_tile[2] < 0.0:
+        sl = slice(k, k_end + 1)
+        zs = tr.sp[sl, 2].tolist()
+        ns = tr.s_n[sl].tolist()
+        n_pts = len(zs)
+        z_tile = sum(zs) / n_pts
+        mnx = sum(v[0] for v in ns)
+        mny = sum(v[1] for v in ns)
+        mnz = sum(v[2] for v in ns)
+        mn_len = math.sqrt(mnx * mnx + mny * mny + mnz * mnz)
+        n_tile = (mnx / mn_len, mny / mn_len, mnz / mn_len) if mn_len > 1e-12 else (0.0, 0.0, 1.0)
+
+        mid = (k + k_end) >> 1
+        mid_rib = bool(tr.is_ribbon[mid])
+        if mid_rib and tr.s_ss[mid] == "H" and n_tile[2] < 0.0:
             face_kind = "inner_helix"
-        elif tr.is_ribbon[mid] and tr.s_ss[mid] == "E" and n_tile[2] < 0.0:
+        elif mid_rib and tr.s_ss[mid] == "E" and n_tile[2] < 0.0:
             face_kind = "flip_sheet"
         else:
             face_kind = "outer"
@@ -761,16 +781,19 @@ def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
         base_hex = tr.s_col[mid]
         fill_col = ctx.fog(ctx.shade(base_hex, n_tile, face_kind=face_kind), z_tile)
 
-        l_pts = tr.left_2d[k : k_end + 1].copy()
-        r_pts = tr.right_2d[k : k_end + 1].copy()
-        for j_rel in range(len(l_pts) - 1):
-            if float(np.dot(r_pts[j_rel] - l_pts[j_rel], r_pts[j_rel + 1] - l_pts[j_rel + 1])) < 0.0:
-                if not tr.is_ribbon[k + j_rel] and tr.is_ribbon[k + j_rel + 1]:
-                    l_pts[j_rel], r_pts[j_rel] = r_pts[j_rel].copy(), l_pts[j_rel].copy()
+        l_pts = tr.left_2d[sl].tolist()
+        r_pts = tr.right_2d[sl].tolist()
+        for j in range(n_pts - 1):
+            if (r_pts[j][0] - l_pts[j][0]) * (r_pts[j + 1][0] - l_pts[j + 1][0]) + (r_pts[j][1] - l_pts[j][1]) * (
+                r_pts[j + 1][1] - l_pts[j + 1][1]
+            ) < 0.0:
+                if not tr.is_ribbon[k + j] and tr.is_ribbon[k + j + 1]:
+                    l_pts[j], r_pts[j] = r_pts[j], l_pts[j]
                 else:
-                    l_pts[j_rel + 1 :], r_pts[j_rel + 1 :] = r_pts[j_rel + 1 :].copy(), l_pts[j_rel + 1 :].copy()
+                    l_pts[j + 1 :], r_pts[j + 1 :] = r_pts[j + 1 :], l_pts[j + 1 :]
 
-        d_fill = _poly_d(np.vstack([l_pts, r_pts[::-1]]), closed=True)
+        lt, rt = _fmt_xy_tokens(l_pts), _fmt_xy_tokens(r_pts)
+        d_fill = "M" + "L".join(lt) + "L" + "L".join(reversed(rt)) + "Z"
         tile_lines: list[str] = []
         if ctx.op_attr:
             tile_lines.append(f"  <g{ctx.op_attr}>")
@@ -782,39 +805,49 @@ def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
                 f'stroke-width="0.65" stroke-linejoin="round"/>'
             )
 
-        if not tr.is_ribbon[mid] and ctx.shading != "flat":
-            hi_key = (base_hex, -3, 0.45)
+        if not mid_rib and ctx.shading != "flat":
+            hi_key = (base_hex, -4, 0.45)
             hi_cached = ctx.ramp_cache.get(hi_key)
             if hi_cached is None:
                 hi_cached = [Color.from_hex(base_hex).lighten(strength=0.45).hex]
                 ctx.ramp_cache[hi_key] = hi_cached
             hi_col = ctx.fog(hi_cached[0], z_tile)
-            hv_mid = r_pts[len(r_pts) // 2] - l_pts[len(l_pts) // 2]
-            lit_pts = (
-                0.28 * l_pts + 0.72 * r_pts if float(np.dot(hv_mid, _LIGHT_2D)) > 0 else 0.72 * l_pts + 0.28 * r_pts
+            m_rel = n_pts >> 1
+            wl, wr = (
+                (0.28, 0.72)
+                if (r_pts[m_rel][0] - l_pts[m_rel][0]) * light_2x + (r_pts[m_rel][1] - l_pts[m_rel][1]) * light_2y > 0.0
+                else (0.72, 0.28)
             )
+            lit = _fmt_xy_tokens(
+                [[wl * lx + wr * rx, wl * ly + wr * ry] for (lx, ly), (rx, ry) in zip(l_pts, r_pts, strict=True)]
+            )
+            hi_w = max(float(tr.s_w[mid]) * ctx.scale * 0.40, 1.0)
             tile_lines.append(
-                f'  <path d="{_poly_d(lit_pts, closed=False)}" fill="none" stroke="{hi_col}" '
-                f'stroke-width="{max(tr.s_w[mid] * ctx.scale * 0.40, 1.0):.2f}" stroke-linecap="round" opacity="0.55"/>'
+                f'  <path d="M{"L".join(lit)}" fill="none" stroke="{hi_col}" '
+                f'stroke-width="{hi_w:.2f}" stroke-linecap="round" opacity="0.55"/>'
             )
 
         if ctx.out_w > 0:
             out_col = ctx.fog(ctx.out_hex, z_tile)
-            edge_w = ctx.out_w * (0.85 if not tr.is_ribbon[mid] else 1.0)
-            d_edges = _poly_d(l_pts, closed=False) + _poly_d(r_pts, closed=False)
+            edge_w = ctx.out_w * (0.85 if not mid_rib else 1.0)
+            d_edges = "M" + "L".join(lt) + "M" + "L".join(rt)
             tile_lines.append(
                 f'  <path d="{d_edges}" fill="none" stroke="{out_col}" '
                 f'stroke-width="{edge_w:.2f}" stroke-linecap="round"/>'
             )
 
-        if not ctx.is_translucent and not tr.is_ribbon[mid] and 1 <= k < m - 1:
-            u_prev, u_next = tr.sp_2d[k] - tr.sp_2d[k - 1], tr.sp_2d[min(m - 1, k + 1)] - tr.sp_2d[k]
-            n_prev, n_next = float(np.linalg.norm(u_prev)), float(np.linalg.norm(u_next))
-            if n_prev < 1.2 or n_next < 1.2 or float(np.dot(u_prev, u_next)) / (n_prev * n_next) < 0.72:
-                r_j = max(tr.s_w[k] * ctx.scale, 1.5)
+        if not ctx.is_translucent and not mid_rib and 1 <= k < m - 1:
+            p_prev = tr.sp_2d[k - 1].tolist()
+            p_cur = tr.sp_2d[k].tolist()
+            p_next = tr.sp_2d[min(m - 1, k + 1)].tolist()
+            upx, upy = p_cur[0] - p_prev[0], p_cur[1] - p_prev[1]
+            unx, uny = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
+            n_prev, n_next = math.hypot(upx, upy), math.hypot(unx, uny)
+            if n_prev < 1.2 or n_next < 1.2 or (upx * unx + upy * uny) / (n_prev * n_next) < 0.72:
+                r_j = max(float(tr.s_w[k]) * ctx.scale, 1.5)
                 tile_lines.insert(
                     0,
-                    f'  <circle cx="{fmt_coord(tr.sp_2d[k, 0])}" cy="{fmt_coord(tr.sp_2d[k, 1])}" '
+                    f'  <circle cx="{fmt_coord(p_cur[0])}" cy="{fmt_coord(p_cur[1])}" '
                     f'r="{fmt_coord(r_j)}" fill="{fill_col}" stroke="none"/>',
                 )
         if ctx.op_attr:
@@ -1299,7 +1332,9 @@ def build_protein_overlays(
         ov_outline_w = ov_src.protein_outline_width if ov_src is not None else cfg.protein_outline_width
         ov_outline_c = ov_src.protein_outline_color if ov_src is not None else cfg.protein_outline_color
         ov_opacity = (
-            ov_spec.opacity if ov_spec.opacity is not None else (ov_src.protein_opacity if ov_src is not None else None)
+            ov_spec.opacity
+            if ov_spec.opacity is not None
+            else (ov_src.protein_opacity if ov_src is not None else cfg.protein_opacity)
         )
         ov_color = ov_spec.color or cfg.protein_color
         ov_colors = (

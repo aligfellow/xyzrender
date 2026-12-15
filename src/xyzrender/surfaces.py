@@ -152,6 +152,8 @@ def cube_supplies_density(cube: object, cube_map: object, esp: object, nci: obje
         and cube_map is None
         and (esp is not None or (nci is not None and not isinstance(nci, tuple)))
     )
+
+
 def resolve_cube_surface(
     mol: Molecule,
     cfg: RenderConfig,
@@ -410,15 +412,7 @@ def _surf_atom_arrays_and_scalars(
     if is_protein_surf:
         from xyzrender.protein_scene import protein_surf_arrays
 
-        pos, rad, scalars, palette, scalar_range = protein_surf_arrays(cfg, mode=params.mode, cache=cache)
-        if params.indices:
-            _, ex_pos, ex_rad = surface_atom_arrays(graph, params.indices)
-            if len(ex_pos) > 0:
-                pos = np.vstack([pos, ex_pos]) if len(pos) > 0 else ex_pos
-                rad = np.concatenate([rad, ex_rad]) if len(rad) > 0 else ex_rad
-                if scalars is not None:
-                    scalars = np.concatenate([scalars, np.zeros(len(ex_pos), dtype=float)])
-        return pos, rad, scalars, palette, scalar_range
+        return protein_surf_arrays(cfg, mode=params.mode, cache=cache, graph=graph, extra_indices=params.indices)
     nodes, pos, rad = surface_atom_arrays(graph, params.indices)
     if cache is not None and "surf_scalars" in cache:
         scalars, scalar_range = cache["surf_scalars"]
@@ -499,12 +493,9 @@ def compute_void_surface(
         if cfg.protein_data is not None and params.include_polymer:
             from xyzrender.protein_scene import protein_surf_arrays
 
-            pos, rad, _, _, _ = protein_surf_arrays(cfg, mode=None, cache=cache)
-            if params.indices:
-                _, ex_pos, ex_rad = surface_atom_arrays(graph, params.indices)
-                if len(ex_pos) > 0:
-                    pos = np.vstack([pos, ex_pos]) if len(pos) > 0 else ex_pos
-                    rad = np.concatenate([rad, ex_rad]) if len(rad) > 0 else ex_rad
+            pos, rad, _, _, _ = protein_surf_arrays(
+                cfg, mode=None, cache=cache, graph=graph, extra_indices=params.indices
+            )
         else:
             _, pos, rad = surface_atom_arrays(graph, params.indices)
         # Store the cached cavity volume in source space so project_cavity_surface(vol, pose) never double-rotates.

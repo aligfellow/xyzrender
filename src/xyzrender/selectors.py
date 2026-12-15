@@ -242,6 +242,7 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
             for nid in wanted
             if nid not in graph or (graph.nodes[nid].get("symbol") != "*" and not graph.nodes[nid].get("image"))
         }
+
     def _match_protein_ligand() -> set[int]:
         tok = spec.strip()
         return {

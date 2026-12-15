@@ -297,7 +297,9 @@ def _render_config_fields(config_data: dict) -> dict:
         overlay_kw: dict = dict(overlay_raw)
         _resolve_color_fields(overlay_kw, ("atom_stroke_color", "bond_color", "bond_outline_color"))
         if overlay_kw.get("color") is not None:
-            overlay_kw["color"] = resolve_overlay_color_spec(str(overlay_kw["color"]))
+            overlay_kw["color"] = resolve_protein_color_spec(
+                str(overlay_kw["color"]), field_name="overlay.color", allow_mode_list=True
+            )
         ov_inner = overlay_kw.get("config")
         if isinstance(ov_inner, (str, Mapping)):
             overlay_kw["config"] = build_config(ov_inner)
@@ -398,8 +400,13 @@ def _resolve_single_protein_color_token(token: str) -> str:
     return resolve_color(s)
 
 
-def resolve_overlay_color_spec(raw: str, *, field_name: str = "overlay.color") -> str:
-    """Resolve an overlay colour spec (single or comma-separated CSS colours / protein modes / palettes)."""
+def resolve_protein_color_spec(
+    raw: str,
+    *,
+    field_name: str = "protein_color",
+    allow_mode_list: bool = False,
+) -> str:
+    """Resolve a protein/overlay colour spec: mode name, continuous palette, CSS colour, or comma list."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"Invalid {field_name}: {raw!r}")
     s = raw.strip()
@@ -407,20 +414,8 @@ def resolve_overlay_color_spec(raw: str, *, field_name: str = "overlay.color") -
         parts = [c.strip() for c in s.split(",") if c.strip()]
         if not parts:
             raise ValueError(f"Invalid {field_name}: {raw!r}")
-        return ",".join(_resolve_single_protein_color_token(c) for c in parts)
-    return _resolve_single_protein_color_token(s)
-
-
-def resolve_protein_color_spec(raw: str, *, field_name: str = "protein_color") -> str:
-    """Resolve a protein colour spec: mode name, continuous palette, comma list of CSS colours, or CSS colour."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"Invalid {field_name}: {raw!r}")
-    s = raw.strip()
-    if "," in s:
-        parts = [c.strip() for c in s.split(",") if c.strip()]
-        if not parts:
-            raise ValueError(f"Invalid {field_name}: {raw!r}")
-        return ",".join(resolve_color(c) for c in parts)
+        resolver = _resolve_single_protein_color_token if allow_mode_list else resolve_color
+        return ",".join(resolver(c) for c in parts)
     return _resolve_single_protein_color_token(s)
 
 

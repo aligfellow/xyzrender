@@ -300,7 +300,6 @@ class Molecule:
     _protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
     _nci_detect: bool = field(default=False, init=False, repr=False, compare=False)
     _nci_types: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
-    _protein_graph_built: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def lattice(self) -> np.ndarray | None:

@@ -1720,7 +1720,6 @@ def _apply_overlay(
     )
     if rmol.protein is not None:
         out._protein_pose = cfg.protein_pose
-        out._protein_graph_built = True
     return out
 
 
