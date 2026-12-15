@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from xyzrender.cube import CubeData
+    from xyzrender.protein_scene import ProteinOptions
     from xyzrender.types import VectorArrow, VoidParams
 
 from xyzrender.align import (
@@ -78,10 +79,11 @@ class CellOptions:
 class OverlayOptions:
     """Overlay structure alignment and styling options forwarded to scene preparation."""
 
-    overlay: Molecule | None = None
+    overlay: Molecule | Sequence[Molecule] | None = None
     color: str | None = None
     opacity: float | None = None
     align_atoms: str | list[int] | None = None
+    explicit_align: bool = False
 
 
 @dataclass(frozen=True)
@@ -330,6 +332,7 @@ def _finish_scene(
     cell: CellOptions | None = None,
     overlay: OverlayOptions | None = None,
     hull: HullOptions | None = None,
+    protein: ProteinOptions | None = None,
 ) -> PreparedScene:
     """Own one feature order for static projection and fixed-scene animation.
 
@@ -348,7 +351,11 @@ def _finish_scene(
     if cell.supercell != (1, 1, 1) and mol.cell_data is None:
         raise ValueError("supercell requires an input with a unit cell (lattice).")
     rmol = mol
-    if detect_nci:
+    if rmol.protein is not None:
+        from xyzrender.protein_scene import ProteinOptions, apply_protein_workflow
+
+        rmol = apply_protein_workflow(rmol, cfg, protein or ProteinOptions(), has_overlay=overlay.overlay is not None)
+    elif detect_nci:
         _redetect_nci(rmol, detect_nci)
     if ref is not None:
         _apply_reference(rmol, cfg, Path(ref), ref_mol=ref_mol)
@@ -393,6 +400,8 @@ def _finish_scene(
             overlay_opacity=overlay.opacity,
             align_atoms=overlay.align_atoms,
             has_surfaces=surface_active,
+            show_ligands=protein.show_ligands if protein is not None else True,
+            explicit_align=overlay.explicit_align,
         )
     _apply_hull_pore_workflow(
         cfg,
@@ -429,7 +438,12 @@ def _finish_scene(
     if rot is not None:
         from xyzrender.align import apply_camera_rotation
 
-        apply_camera_rotation(rmol, cfg, rot)
+        pivot = None
+        if cfg.protein_data is not None:
+            from xyzrender.protein_scene import protein_rot_pivot
+
+            pivot = protein_rot_pivot(rmol, cfg)
+        apply_camera_rotation(rmol, cfg, rot, pivot=pivot)
     return PreparedScene(rmol, cfg, legend)
 
 
@@ -788,6 +802,9 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
                 remapped_pores.append(news)
         cfg.pore_node_ids = remapped_pores or None
 
+    if cfg.protein_data is not None and result.protein is not None:
+        cfg.protein_data = result.protein
+
     return result
 
 
@@ -953,7 +970,7 @@ def _select_molecule_nodes(
     real_position_order = [nid for nid in node_ids if graph.nodes[nid].get("symbol") != "*"]
     position_index = {nid: idx for idx, nid in enumerate(real_position_order)}
     kept_position_indices = [position_index[nid] for nid in ordered_keep if nid in position_index]
-    if not kept_position_indices:
+    if not kept_position_indices and mol.protein is None:
         raise ValueError("only/exclude atom filters removed every atom")
     filtered, node_map = select_graph(graph, ordered_keep)
     for old, new in node_map.items():
@@ -994,6 +1011,10 @@ def _select_molecule_nodes(
     result.graph = filtered
     result.cell_data = copy.deepcopy(mol.cell_data) if mol.cell_data is not None else None
     result.ensemble = ensemble
+    if mol.protein is not None:
+        from xyzrender.protein_scene import prune_protein_metadata
+
+        result.protein = prune_protein_metadata(mol.protein, filtered, node_map)
     source = mol._source_frame or SourceFrame.from_graph(mol.graph)
     result._source_frame = source.remapped(node_map)
     return result, node_map
@@ -1396,6 +1417,12 @@ def _apply_reference(
         msg = "--ref is not supported for periodic structures"
         raise ValueError(msg)
 
+    if rmol.protein is not None:
+        from xyzrender.protein_scene import align_protein_reference
+
+        if align_protein_reference(rmol, cfg, ref_path, ref_mol):
+            return
+
     if not ref_path.is_file():
         prepare_view(rmol, cfg, REFERENCE_VIEW)
         rmol.to_xyz(ref_path, title="xyzrender orientation reference")
@@ -1453,24 +1480,77 @@ def _apply_reference(
     apply_view(rmol, cfg, pose, positions=all_pos)
 
 
+_MULTI_OVERLAY_COLORS: tuple[str, ...] = (
+    "mediumorchid",
+    "coral",
+    "goldenrod",
+    "mediumseagreen",
+    "royalblue",
+    "hotpink",
+)
+
+
+def _resolve_overlay_color_specs(
+    overlay_color: str | None,
+    n_overlays: int,
+    default_color: str | None,
+) -> list[str | None]:
+    """Map *overlay_color* across *n_overlays* (preserving chain-list syntax for a single overlay)."""
+    if n_overlays <= 1:
+        return [overlay_color]
+    if overlay_color is None:
+        if default_color is not None and "," in default_color:
+            parts = [c.strip() for c in default_color.split(",") if c.strip()]
+            if parts:
+                return [parts[i % len(parts)] for i in range(n_overlays)]
+        palette: list[str] = []
+        seen: set[str] = set()
+        if default_color is not None and default_color.strip():
+            # Keep already-normalized protein modes/palettes (e.g. "plddt", "batlow") verbatim;
+            # resolve CSS names to hex so deduplication against _MULTI_OVERLAY_COLORS stays exact.
+            try:
+                first_col = resolve_color(default_color)
+            except ValueError:
+                first_col = default_color.strip()
+            seen.add(first_col)
+            palette.append(first_col)
+        for col in _MULTI_OVERLAY_COLORS:
+            hx = resolve_color(col)
+            if hx not in seen:
+                seen.add(hx)
+                palette.append(hx)
+        return [palette[i % len(palette)] for i in range(n_overlays)]
+    raw = overlay_color.strip()
+    if "," in raw:
+        parts = [c.strip() for c in raw.split(",") if c.strip()]
+        if not parts:
+            raise ValueError(f"Invalid overlay_color: {overlay_color!r}")
+        return [parts[i % len(parts)] for i in range(n_overlays)]
+    return [raw] * n_overlays
+
+
 def _apply_overlay(
     mol: Molecule,
     rmol: Molecule,
     cfg: "RenderConfig",
-    overlay: Molecule,
+    overlay: "Molecule | Sequence[Molecule]",
     *,
     view_pose: RigidTransform | None,
     overlay_color: str | None,
     overlay_opacity: float | None,
     align_atoms: "str | list[int] | None",
     has_surfaces: bool,
+    show_ligands: bool = True,
+    explicit_align: bool = False,
 ) -> Molecule:
-    """Align and merge an admitted overlay molecule onto *rmol*.
+    """Align and merge one or more admitted overlay molecules onto *rmol*.
 
     Consumes the resolved primary view, validates crystal/surface exclusivity,
-    Kabsch-aligns the overlay, resolves any per-overlay
-    style overrides onto ``cfg.overlay``, and returns a new :class:`Molecule`
-    with the merged graph.
+    aligns each overlay (C-alpha backbone alignment for protein+protein,
+    receptor-frame coordinates by default for protein+ligand unless
+    *explicit_align* is set, Kabsch/MCS for molecule+molecule), resolves
+    per-overlay colours/opacity, and returns a new :class:`Molecule` with the
+    merged graph.
     """
     from xyzrender.overlay import align, merge_graphs
 
@@ -1481,91 +1561,167 @@ def _apply_overlay(
         msg = "overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)"
         raise ValueError(msg)
 
-    overlay_mol = overlay
-    g1 = rmol.graph
-    g2 = copy.deepcopy(overlay_mol.graph)
-    capture_hydrogen_visibility(g2, cfg)
+    overlay_list = [overlay] if isinstance(overlay, Molecule) else list(overlay)
+    if not overlay_list:
+        return rmol
 
-    if overlay_color is not None:
-        cfg.overlay.color = resolve_color(overlay_color)
-    if overlay_opacity is not None:
-        cfg.overlay.opacity = overlay_opacity
+    g1_primary = rmol.graph
+    merged = g1_primary
+    base_ov = copy.copy(cfg.overlay)
+    color_specs = _resolve_overlay_color_specs(overlay_color, len(overlay_list), base_ov.color)
 
-    # Overlay-only bond rules applied pre-merge so index specs refer to mol2's
-    # own 1-indexed atoms (not the renumbered merged-graph IDs).
-    if cfg.overlay.unbond or cfg.overlay.bond:
-        from xyzrender.bond_rules import apply_bond_rules
+    for ov_idx, (overlay_mol, raw_col) in enumerate(zip(overlay_list, color_specs, strict=True), start=1):
+        if rmol.protein is None and overlay_mol.protein is not None:
+            msg = (
+                "Overlaying a protein onto a non-protein structure is not supported; "
+                "pass the protein as the primary input or load the overlay with protein=False / --no-protein"
+            )
+            raise ValueError(msg)
 
-        _ov_cfg = copy.copy(cfg)
-        _ov_cfg.unbond = list(cfg.overlay.unbond)
-        _ov_cfg.bond = list(cfg.overlay.bond)
-        _ov_cfg.haptic = False  # haptic is global; runs post-merge on the full graph
-        apply_bond_rules(g2, _ov_cfg)
+        ov_slot = copy.copy(base_ov)
+        if overlay_opacity is not None:
+            ov_slot.opacity = overlay_opacity
 
-    if cfg.auto_align:
-        # Strings pass straight through to overlay.align() (selectors resolves
-        # 1-based tokens); public 1-indexed list[int] converts to 0-indexed.
-        resolved_align_atoms: str | list[int] | None = align_atoms
-        if isinstance(align_atoms, list):
-            if any(idx < 1 for idx in align_atoms):
-                msg = f"align_atoms indices are 1-indexed (got {align_atoms!r})"
+        # --- Protein + Protein overlay (C-alpha alignment + shared 3D depth queue) ---
+        if rmol.protein is not None and overlay_mol.protein is not None:
+            from xyzrender.protein_scene import apply_protein_overlay
+
+            merged = apply_protein_overlay(
+                rmol,
+                cfg,
+                overlay_mol,
+                ov_slot,
+                ov_idx,
+                raw_col,
+                view_pose=view_pose,
+                merged=merged,
+                show_ligands=show_ligands,
+                single_overlay=len(overlay_list) == 1,
+            )
+            continue
+
+        # --- Small-molecule / docked ligand overlay ---
+        g2 = copy.deepcopy(overlay_mol.graph)
+        capture_hydrogen_visibility(g2, cfg)
+
+        cand_col = raw_col if raw_col is not None else ov_slot.color
+        if cand_col is not None:
+            try:
+                ov_slot.color = resolve_color(cand_col)
+            except ValueError as err:
+                msg = (
+                    f"Invalid overlay color {cand_col!r} for small-molecule/ligand overlay "
+                    "(expected a CSS color or hex)"
+                )
+                raise ValueError(msg) from err
+
+        # Overlay-only bond rules applied pre-merge so index specs refer to mol2's
+        # own 1-indexed atoms (not the renumbered merged-graph IDs).
+        if ov_slot.unbond or ov_slot.bond:
+            from xyzrender.bond_rules import apply_bond_rules
+
+            _ov_cfg = copy.copy(cfg)
+            _ov_cfg.unbond = list(ov_slot.unbond)
+            _ov_cfg.bond = list(ov_slot.bond)
+            _ov_cfg.haptic = False  # haptic is global; runs post-merge on the full graph
+            apply_bond_rules(g2, _ov_cfg)
+
+        # On protein inputs, docked ligands / different inhibitors already live in the
+        # receptor coordinate frame — preserve their true pocket positions unless the
+        # caller explicitly requested ligand-to-ligand alignment (--align / --align-atoms).
+        do_align = explicit_align if rmol.protein is not None else cfg.auto_align
+        if do_align:
+            if rmol.protein is not None and len(g1_primary) == 0:
+                msg = (
+                    "Cannot auto-align a ligand overlay onto an apo protein without ligands; "
+                    "omit --align / auto_align=True for pre-docked coordinates"
+                )
                 raise ValueError(msg)
-            resolved_align_atoms = [idx - 1 for idx in align_atoms]
-        aligned2 = align(g1, g2, align_atoms=resolved_align_atoms)
-    else:
-        # Keep mol2's raw coordinates — but mirror whatever rigid transform mol1
-        # received during PCA-orientation so the two stay co-registered when the
-        # files were already aligned.
-        aligned2 = np.array([g2.nodes[n]["position"] for n in g2.nodes()], dtype=float)
-        if view_pose is not None:
-            aligned2 = view_pose.points(aligned2)
-
-    # Visibility filter applied AFTER alignment (so Kabsch uses the full
-    # scaffold) and AFTER the overlay unbond/bond rules (so index specs refer
-    # to the original 1-indexed overlay atoms).  Dropping nodes also drops
-    # their incident edges — bonds to hidden atoms are removed cleanly.
-    if cfg.overlay.show:
-        from xyzrender.selectors import resolve_atom_indices
-
-        nodes_before = list(g2.nodes())
-        keep_0idx = resolve_atom_indices(",".join(cfg.overlay.show), g2)
-        keep_mask = [node in keep_0idx for node in nodes_before]
-        aligned2 = aligned2[keep_mask]
-        drop = [nid for idx, nid in enumerate(nodes_before) if not keep_mask[idx]]
-        g2.remove_nodes_from(drop)
-        if cfg.overlay.ts_bonds:
-            n2_before = len(nodes_before)
-            old_to_new = {
-                old_idx: new_idx for new_idx, old_idx in enumerate(i for i, keep in enumerate(keep_mask) if keep)
-            }
-            remapped_ts: list[tuple[int, int]] = []
-            for i, j in cfg.overlay.ts_bonds:
-                if not (0 <= i < n2_before and 0 <= j < n2_before):
-                    msg = f"--overlay-ts-bond pair ({i + 1}, {j + 1}) out of range for overlay with {n2_before} atoms"
+            resolved_align_atoms: str | list[int] | None = align_atoms
+            if isinstance(align_atoms, list):
+                if any(idx < 1 for idx in align_atoms):
+                    msg = f"align_atoms indices are 1-indexed (got {align_atoms!r})"
                     raise ValueError(msg)
-                if i in old_to_new and j in old_to_new:
-                    remapped_ts.append((old_to_new[i], old_to_new[j]))
-            cfg.overlay.ts_bonds = remapped_ts
+                resolved_align_atoms = [idx - 1 for idx in align_atoms]
+            align_target = g1_primary
+            if rmol.protein is not None and resolved_align_atoms is None:
+                lig_ids = list(rmol.protein.focus_ligand_nodes or rmol.protein.ligand_nodes)
+                if len(lig_ids) >= 3:
+                    align_target = g1_primary.subgraph(lig_ids).copy()
+            aligned2 = align(align_target, g2, align_atoms=resolved_align_atoms)
+        else:
+            aligned2 = (
+                np.array([g2.nodes[n]["position"] for n in g2.nodes()], dtype=float)
+                if len(g2) > 0
+                else np.zeros((0, 3), dtype=float)
+            )
+            if len(aligned2) > 0:
+                if rmol.protein is not None and not overlay_mol.oriented:
+                    if cfg.protein_pose is not None:
+                        aligned2 = cfg.protein_pose.points(aligned2)
+                elif view_pose is not None:
+                    aligned2 = view_pose.points(aligned2)
 
-    merged = merge_graphs(g1, g2, aligned2, cfg)
+        if ov_slot.show:
+            from xyzrender.selectors import resolve_atom_indices
 
-    # Full-config escape hatch: when cfg.overlay.config is set, attach it as a
-    # StyleRegion over the mol2 node IDs so every per-atom/bond field the
-    # renderer reads via _acfg takes effect on the overlay.  Scalar shortcuts
-    # from OverlayConfig still win via their per-node / per-edge overrides.
-    if cfg.overlay.config is not None:
-        from xyzrender.types import StyleRegion
+            nodes_before = list(g2.nodes())
+            keep_0idx = resolve_atom_indices(",".join(ov_slot.show), g2)
+            keep_mask = [node in keep_0idx for node in nodes_before]
+            aligned2 = aligned2[keep_mask]
+            drop = [nid for idx, nid in enumerate(nodes_before) if not keep_mask[idx]]
+            g2.remove_nodes_from(drop)
+            if ov_slot.ts_bonds:
+                n2_before = len(nodes_before)
+                old_to_new = {
+                    old_idx: new_idx for new_idx, old_idx in enumerate(i for i, keep in enumerate(keep_mask) if keep)
+                }
+                remapped_ts: list[tuple[int, int]] = []
+                for i, j in ov_slot.ts_bonds:
+                    if not (0 <= i < n2_before and 0 <= j < n2_before):
+                        msg = (
+                            f"--overlay-ts-bond pair ({i + 1}, {j + 1}) out of range for overlay with {n2_before} atoms"
+                        )
+                        raise ValueError(msg)
+                    if i in old_to_new and j in old_to_new:
+                        remapped_ts.append((old_to_new[i], old_to_new[j]))
+                ov_slot.ts_bonds = remapped_ts
 
-        validate_gradient(cfg.overlay.config)
-        mol2_nodes = [nid for nid, d in merged.nodes(data=True) if d.get("molecule_index", 0) == 1]
-        cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=cfg.overlay.config)]
+        # On protein pockets, tint overlay carbons (keeping N/O/F/Cl/S/P CPK) + darkened bonds
+        # so multiple docked poses or different inhibitors stay both distinct and chemically legible.
+        has_c = rmol.protein is not None and any(d.get("symbol") == "C" for _, d in g2.nodes(data=True))
+        merged = merge_graphs(
+            merged,
+            g2,
+            aligned2,
+            replace(cfg, overlay=ov_slot),
+            molecule_index=ov_idx,
+            carbon_only_color=has_c,
+        )
+        mol2_nodes = [nid for nid, d in merged.nodes(data=True) if d.get("molecule_index", 0) == ov_idx]
+        if ov_slot.config is not None and mol2_nodes:
+            from xyzrender.types import StyleRegion
 
-    return Molecule(
+            validate_gradient(ov_slot.config)
+            cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=ov_slot.config)]
+        if cfg.protein_data is not None:
+            from xyzrender.protein_scene import append_overlay_focus_nodes
+
+            append_overlay_focus_nodes(cfg, merged, mol2_nodes)
+        if len(overlay_list) == 1:
+            cfg.overlay = ov_slot
+
+    out = Molecule(
         graph=merged,
         cube_data=None,
         cell_data=None,
         oriented=True,
+        protein=(cfg.protein_data or rmol.protein) if rmol.protein is not None else None,
     )
+    if rmol.protein is not None:
+        out._protein_pose = cfg.protein_pose
+        out._protein_graph_built = True
+    return out
 
 
 def _validate_and_compute_surfaces(
@@ -1574,7 +1730,7 @@ def _validate_and_compute_surfaces(
     mo: bool,
     dens: bool,
     esp: "str | os.PathLike | CubeData | None",
-    nci: "str | os.PathLike | CubeData | None",
+    nci: "str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None",
     overrides: SurfaceOverrides,
     cube: "bool | str | os.PathLike | CubeData | None" = None,
     cube_map: "str | os.PathLike | CubeData | None" = None,

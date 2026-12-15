@@ -201,14 +201,18 @@ def scene_bounds(
     """
     cfg = scene.config
     graph = scene.graph
-    positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+    positions = (
+        np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+        if len(graph) > 0
+        else np.zeros((0, 3), dtype=float)
+    )
     atoms = [data[ATOM_APPEARANCE] for _, data in graph.nodes(data=True)]
     ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
     bonds, solid_nodes = _drawing_bonds(scene)
     glyphs = (
         _atom_glyph(data, cfg, ref_scale, has_solid_bond=node in solid_nodes) for node, data in graph.nodes(data=True)
     )
-    atom_pad = max(radius + stroke / (2 * ref_scale) for radius, stroke, _, _ in glyphs)
+    atom_pad = max((radius + stroke / (2 * ref_scale) for radius, stroke, _, _ in glyphs), default=0.0)
     atom_pad = max(
         atom_pad,
         max((atom.vdw_radius + atom.vdw_stroke_width / (2 * ref_scale) for atom in atoms if atom.vdw), default=0.0),
@@ -228,7 +232,17 @@ def scene_bounds(
         atom_pad = max(atom_pad, (half_width + bond.outline_width) / ref_scale)
     axis = None if rotation_axis is None else np.asarray(rotation_axis) / np.linalg.norm(rotation_axis)
     pivot = None if rotation_center is None else np.asarray(rotation_center)
-    groups: list[tuple[np.ndarray, float | np.ndarray]] = [(positions, atom_pad)]
+    groups: list[tuple[np.ndarray, float | np.ndarray]] = []
+    focused = False
+    if cfg.protein_data is not None or cfg.overlay_proteins:
+        from xyzrender.protein import protein_scene_groups
+
+        prot_groups, focused = protein_scene_groups(cfg, graph)
+        groups.extend(prot_groups)
+    if not focused and len(positions) > 0:
+        groups.insert(0, (positions, atom_pad))
+    if not groups:
+        groups.append((np.zeros((1, 3), dtype=float), 1.0))
     if cfg.cell_data is not None and cfg.show_cell:
         a, b, c = cfg.cell_data.lattice
         origin = cfg.cell_data.cell_origin
@@ -248,32 +262,33 @@ def scene_bounds(
     bounds = [_point_bounds(points, padding, axis, pivot) for points, padding in groups]
 
     # Union all populated static/frame cube surfaces before fitting, independently
-    # of the molecular full-orbit envelope.
-    for contour in (cfg.mo_contours, cfg.dens_contours, cfg.nci_contours):
-        if contour is not None and any(lb.loops for lb in contour.lobes):
-            if contour.lobe_x_min is not None:
-                bounds.append(
-                    (
-                        np.array([contour.lobe_x_min, contour.lobe_y_min]),
-                        np.array([contour.lobe_x_max, contour.lobe_y_max]),
+    # of the molecular full-orbit envelope (skipped when cropped to a protein focus).
+    if not focused:
+        for contour in (cfg.mo_contours, cfg.dens_contours, cfg.nci_contours):
+            if contour is not None and any(lb.loops for lb in contour.lobes):
+                if contour.lobe_x_min is not None:
+                    bounds.append(
+                        (
+                            np.array([contour.lobe_x_min, contour.lobe_y_min]),
+                            np.array([contour.lobe_x_max, contour.lobe_y_max]),
+                        )
                     )
-                )
+                else:
+                    bounds.append((np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])))
+        if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
+            esp = cfg.esp_surface
+            if esp.img_bounds is not None:
+                ex0, ex1, ey0, ey1 = esp.img_bounds
+                bounds.append((np.array([ex0, ey0]), np.array([ex1, ey1])))
             else:
-                bounds.append((np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])))
-    if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
-        esp = cfg.esp_surface
-        if esp.img_bounds is not None:
-            ex0, ex1, ey0, ey1 = esp.img_bounds
-            bounds.append((np.array([ex0, ey0]), np.array([ex1, ey1])))
-        else:
-            bounds.append((np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])))
-    for ms in cfg.mol_surfaces:
-        if ms.lobe is not None and ms.lobe.loops:
-            x0 = ms.lobe_x_min if ms.lobe_x_min is not None else ms.x_min
-            y0 = ms.lobe_y_min if ms.lobe_y_min is not None else ms.y_min
-            x1 = ms.lobe_x_max if ms.lobe_x_max is not None else ms.x_max
-            y1 = ms.lobe_y_max if ms.lobe_y_max is not None else ms.y_max
-            bounds.append((np.array([x0, y0]), np.array([x1, y1])))
+                bounds.append((np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])))
+        for ms in cfg.mol_surfaces:
+            if ms.lobe is not None and ms.lobe.loops:
+                x0 = ms.lobe_x_min if ms.lobe_x_min is not None else ms.x_min
+                y0 = ms.lobe_y_min if ms.lobe_y_min is not None else ms.y_min
+                x1 = ms.lobe_x_max if ms.lobe_x_max is not None else ms.x_max
+                y1 = ms.lobe_y_max if ms.lobe_y_max is not None else ms.y_max
+                bounds.append((np.array([x0, y0]), np.array([x1, y1])))
     return np.array([lo for lo, _ in bounds]).min(axis=0), np.array([hi for _, hi in bounds]).max(axis=0)
 
 
@@ -524,6 +539,7 @@ class _PaintContext:
     clip_tube_joints: bool
     bs_counter: itertools.count
     shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
+    protein_z_bounds: tuple[float, float] | None = None
 
 
 def _subset_mask(subset: list[int], n: int) -> np.ndarray:
@@ -768,6 +784,23 @@ def _build_depth_overlays(
         ms_lines = _mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}")
         if ms_lines:
             overlays.append((lobe.z_depth, ms_lines))
+
+    if cfg.protein_data is not None or cfg.overlay_proteins:
+        from xyzrender.protein import build_protein_overlays
+
+        overlays.extend(
+            build_protein_overlays(
+                cfg,
+                ctx.scale,
+                ctx.cx,
+                ctx.cy,
+                ctx.canvas_w,
+                ctx.canvas_h,
+                ctx.fog_col,
+                svg,
+                z_bounds=ctx.protein_z_bounds,
+            )
+        )
 
     # Stable sort preserves insertion order for ties, keeping NCI items coherent.
     overlays.sort(key=lambda x: x[0])
@@ -1492,11 +1525,15 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     node_ids = list(graph)
     n = len(node_ids)
     symbols = [graph.nodes[i]["symbol"] for i in node_ids]
-    pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
+    pos = (
+        np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
+        if n > 0
+        else np.zeros((0, 3), dtype=float)
+    )
     atoms = [graph.nodes[node][ATOM_APPEARANCE] for node in node_ids]
     colors = [atom.color for atom in atoms]
-    radii = np.array([atom.radius for atom in atoms])
-    vdw_radii = np.array([atom.vdw_radius for atom in atoms])
+    radii = np.array([atom.radius for atom in atoms], dtype=float)
+    vdw_radii = np.array([atom.vdw_radius for atom in atoms], dtype=float)
     vdw_set = {i for i, atom in enumerate(atoms) if atom.vdw}
 
     ref_scale = (REFERENCE_CANVAS - 2 * cfg.padding) / REFERENCE_SPAN
@@ -1534,9 +1571,22 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
 
     bonds, has_solid_bond = _drawing_bonds(scene)
     hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
-    zr = max(pos[:, 2].max() - pos[:, 2].min(), 1e-6)
-    fog_d = np.clip((pos[:, 2].max() - pos[:, 2] - FOG_NEAR) / zr, 0.0, 1.0)
-    fog_f = np.round(fog_alpha(fog_d, cfg.fog_strength), 2) if cfg.fog else np.zeros(n)
+    protein_z_bounds: tuple[float, float] | None = None
+    if cfg.protein_data is not None:
+        from xyzrender.protein import protein_z_bounds as _protein_z_bounds
+
+        protein_z_bounds = _protein_z_bounds(cfg, graph, pos)
+    if n > 0:
+        if protein_z_bounds is not None:
+            z_front, zr = protein_z_bounds[0], max(protein_z_bounds[1], 1e-6)
+            fog_d = np.clip((z_front - pos[:, 2] - FOG_NEAR) / zr, 0.0, 1.0)
+        else:
+            zr = max(pos[:, 2].max() - pos[:, 2].min(), 1e-6)
+            fog_d = np.clip((pos[:, 2].max() - pos[:, 2] - FOG_NEAR) / zr, 0.0, 1.0)
+        fog_f = np.round(fog_alpha(fog_d, cfg.fog_strength), 2) if cfg.fog else np.zeros(n)
+    else:
+        fog_d = np.zeros(0, dtype=float)
+        fog_f = np.zeros(0, dtype=float)
     fog_col = fog_target(cfg.background, cfg.fog_color)
 
     n_dof_levels = 20
@@ -1580,6 +1630,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         clip_tube_joints=False,
         bs_counter=itertools.count(),
         shade_color_cache={},
+        protein_z_bounds=protein_z_bounds,
     )
 
     # --- SVG header, background, and filter defs ---
@@ -1635,10 +1686,15 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         tail3d, tip3d = vector_segment(va, cfg.vector_scale)
         vec_tail3d.append(tail3d)
         vec_tip3d.append(tip3d)
-        host_ai = (
-            va.host_atom if va.host_atom is not None else int(np.argmin(np.linalg.norm(pos - vec_origins[vi], axis=1)))
-        )
-        vec_head_front.append(bool(tip3d[2] > pos[host_ai][2] + radii[host_ai]))
+        if n > 0:
+            host_ai = (
+                va.host_atom
+                if va.host_atom is not None
+                else int(np.argmin(np.linalg.norm(pos - vec_origins[vi], axis=1)))
+            )
+            vec_head_front.append(bool(tip3d[2] > pos[host_ai][2] + radii[host_ai]))
+        else:
+            vec_head_front.append(True)
 
     # --- Main depth-sorted molecule loop ---
     bond_schedule = _schedule_bonds(ctx, bonds, z_rank, hidden)
@@ -1757,6 +1813,14 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     if cfg.annotations:
         svg.extend(
             _annotations_svg(cfg, pos, hidden, scale, cx, cy, canvas_w, canvas_h, fog_f, fog_col, bw, fs_label, radii)
+        )
+    if cfg.protein_data is not None and cfg.protein_pocket_labels and cfg.protein_data.pocket_labels:
+        from xyzrender.protein import protein_pocket_labels_svg
+
+        svg.extend(
+            protein_pocket_labels_svg(
+                cfg, graph, scale, cx, cy, canvas_w, canvas_h, fs_label, project_fn=project_point, text_fn=_text_svg
+            )
         )
     for vi, va in enumerate(cfg.vectors):
         if va.draw_on_top:

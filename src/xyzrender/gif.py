@@ -502,13 +502,21 @@ def _render_rotation_gif(
 ) -> None:
     """Prepare each rotated scene once, then fit and paint the shared viewport."""
     graph, config = scene.model.graph, scene.config
-    positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
-    # Rotation retains all prepared sites in its pivot, including generated centroids.
-    pivot = positions.mean(axis=0)
     lattice = config.cell_data.lattice if config.cell_data is not None else None
     axis_vec, axis_sign = _rotation_axis(axis, lattice=lattice)
-    frame = {"positions": positions, "symbols": [data["symbol"] for _, data in graph.nodes(data=True)]}
-    center = _frame_center([frame], config, rotation_axis=axis_vec)
+    focused_protein = False
+    focus_clip_r: float | None = None
+    if config.protein_data is not None:
+        from xyzrender.protein_scene import protein_gif_pivot_and_clip
+
+        pivot, focused_protein, focus_clip_r = protein_gif_pivot_and_clip(graph, config)
+        center = (float(pivot[0]), float(pivot[1]))
+    else:
+        positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+        # Rotation retains all prepared sites in its pivot, including generated centroids.
+        pivot = positions.mean(axis=0)
+        frame = {"positions": positions, "symbols": [data["symbol"] for _, data in graph.nodes(data=True)]}
+        center = _frame_center([frame], config, rotation_axis=axis_vec)
 
     angles = _rotation_angles(n_frames, sign=axis_sign, bounce_degrees=bounce_degrees)
     if bounce_degrees is not None:
@@ -519,7 +527,9 @@ def _render_rotation_gif(
     surface_caches = tuple({} for _ in surfaces)
     for surface, cache in zip(surfaces, surface_caches, strict=True):
         recompute_surface(surface, graph, config, cache, prime_only=True, legend=scene.legend)
-    extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches)
+    extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches, clip_radius=focus_clip_r)
+    if focused_protein:
+        extra_bounds = None
     worker = partial(
         _render_rot_frame,
         scene=drawing_scene(graph, config, scene.legend),

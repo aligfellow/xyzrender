@@ -149,6 +149,8 @@ def stamp_structure_nodes(
     stroke_width: float | None = None,
     stroke_color: str | None = None,
     z_offset: float = 0.0,
+    preserve_index: bool = False,
+    carbon_only_color: bool = False,
 ) -> None:
     """Copy *source* nodes into *merged* with per-structure attributes.
 
@@ -160,10 +162,11 @@ def stamp_structure_nodes(
     """
     for k, old_id in enumerate(id_map):
         data = dict(source.nodes[old_id])
-        data["molecule_index"] = molecule_index
+        if not (preserve_index and "molecule_index" in data):
+            data["molecule_index"] = molecule_index
         x, y, z = aligned_positions[k]
         data["position"] = (float(x), float(y), float(z) + z_offset)
-        if color is not None:
+        if color is not None and (not carbon_only_color or data.get("symbol") == "C"):
             data["structure_color"] = color
         if opacity is not None:
             data["structure_opacity"] = opacity
@@ -187,6 +190,7 @@ def stamp_structure_edges(
     bond_width: float | None = None,
     outline_width: float | None = None,
     outline_color: str | None = None,
+    preserve_index: bool = False,
 ) -> None:
     """Copy *source* edges into *merged* (renumbered via *id_map*).
 
@@ -203,7 +207,7 @@ def stamp_structure_edges(
     endpoints are not both in *id_map* are skipped (useful for per-frame
     ensemble graphs that contain out-of-range references).
     """
-    extras: dict = {"molecule_index": molecule_index}
+    extras: dict = {} if preserve_index else {"molecule_index": molecule_index}
     if bond_color is not None:
         extras["bond_color_override"] = bond_color
     elif color is not None:
@@ -218,6 +222,8 @@ def stamp_structure_edges(
     for i, j, d in source.edges(data=True):
         if i in id_map and j in id_map:
             edge_data = dict(d)
+            if preserve_index and "molecule_index" not in edge_data:
+                edge_data["molecule_index"] = molecule_index
             donor = edge_data.get("dative_donor")
             if donor in id_map:
                 edge_data["dative_donor"] = id_map[donor]

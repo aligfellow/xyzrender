@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from xyzrender.cube_surfaces import ESPSurface, NCIContours
     from xyzrender.mol_surface import MolecularSurface
     from xyzrender.parsers import MolData
+    from xyzrender.protein_io import ProteinData
 
 
 class BondStyle(Enum):
@@ -290,11 +291,16 @@ class Molecule:
     cell_data: CellData | None = None
     oriented: bool = False
     ensemble: EnsembleFrames | None = None
+    protein: ProteinData | None = None
     _source_frame: SourceFrame | None = field(default=None, init=False, repr=False, compare=False)
     _input: SourceInput | None = field(default=None, init=False, repr=False, compare=False)
     _trajectory_sources: tuple[SourceInput, ...] = field(default=(), init=False, repr=False, compare=False)
     _trajectory_reference_idx: int = field(default=0, init=False, repr=False, compare=False)
     _vibration: VibrationFrames | None = field(default=None, init=False, repr=False, compare=False)
+    _protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
+    _nci_detect: bool = field(default=False, init=False, repr=False, compare=False)
+    _nci_types: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
+    _protein_graph_built: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def lattice(self) -> np.ndarray | None:
@@ -339,10 +345,16 @@ class Molecule:
                         moved.conformer_graphs.append(owned_graph)
             self.ensemble = moved
         pose.apply(self.graph, self.cell_data, positions=positions)
+        if self.protein is not None:
+            self._protein_pose = self._protein_pose.then(pose) if self._protein_pose is not None else pose
         self._source_frame = source.moved(pose)
 
     def _surface_pose(self, cube: CubeData) -> RigidTransform:
         """Register an attached volume against the trusted physical source."""
+        if self.protein is not None:
+            return self._protein_pose or RigidTransform(
+                np.eye(3, dtype=float), np.zeros(3, dtype=float), np.zeros(3, dtype=float)
+            )
         return self._source().volume_pose(cube)
 
     def orient(
@@ -368,6 +380,23 @@ class Molecule:
         a second molecule.
         """
         if self.oriented and not force:
+            return None
+
+        if self.protein is not None:
+            from xyzrender.protein_scene import protein_pca_pose
+
+            pose = protein_pca_pose(
+                self.protein,
+                self.graph,
+                self._protein_pose,
+                use_focus=bool(self.protein.focus_ligand_nodes),
+                tilt_degrees=tilt_degrees,
+            )
+            if pose is not None:
+                self._apply_pose(pose)
+                self.oriented = True
+                return (pose.rotation.copy(), pose.source_center.copy()) if return_transform else None
+            self.oriented = True
             return None
 
         node_ids = list(self.graph.nodes())
@@ -555,6 +584,8 @@ DEFAULT_DENS_COLOR: str = "steelblue"
 DEFAULT_ESP_ISOVALUE: float = 0.001
 
 DEFAULT_SURF_COLOR: str = "steelblue"
+DEFAULT_PROTEIN_SURF_COLOR: str = "lightgray"
+DEFAULT_PROTEIN_SURF_OPACITY: float = 0.35
 DEFAULT_SURF_PROBE: float = 1.4
 DEFAULT_SURF_LAYER: str = "front"
 DEFAULT_VOID_COLOR: str = "peru"
@@ -562,6 +593,8 @@ DEFAULT_VOID_COLOR: str = "peru"
 DEFAULT_NCI_ISOVALUE: float = 0.3
 DEFAULT_NCI_MODE: str = "mapped"
 DEFAULT_NCI_OPACITY: float = 0.9
+
+_DEFAULT_PROTEIN_OUTLINE_COLOR: str = "darkslategray"
 
 
 # ---------------------------------------------------------------------------
@@ -632,6 +665,8 @@ class SurfParams:
     opacity: float | None = None  # None = inherit surf_opacity / surface_opacity / default
     outline_width: float | None = None  # None = inherit surface_outline_width; 0.0 = explicit off
     outline_color: str | None = None  # None = inherit surface_outline_color
+    mode: str | None = None  # protein surface scalar mode: None (plain) | "hydrophobicity"
+    include_polymer: bool = False  # True to include ProteinData polymer atoms on protein inputs
 
 
 @dataclass(frozen=True)
@@ -654,6 +689,7 @@ class VoidParams:
     opacity: float | None = None  # None = inherit void_opacity / surface_opacity / default
     outline_width: float | None = None  # None = inherit surface_outline_width; 0.0 = explicit off
     outline_color: str | None = None  # None = inherit surface_outline_color
+    include_polymer: bool = False  # True to include ProteinData polymer atoms on protein inputs
 
 
 @dataclass(frozen=True)
@@ -817,10 +853,12 @@ class RenderConfig:
     surface_gradient_strength: float = 1.25  # contrast range for shaded surface gradients (0 = flat)
     surface_outline_width: float = 0.0  # 0 = no outline (MO, density, ESP, pores, NCI, surf, void)
     surface_outline_color: str = "#000000"
-    surf_color: str = DEFAULT_SURF_COLOR
+    surf_color: str | None = None  # None = auto ("lightgray" protein, "steelblue" small mol), or "hydrophobicity"
     surf_probe: float = DEFAULT_SURF_PROBE
-    surf_layer: str | None = None  # None = auto ("front")
-    surf_opacity: float | None = None  # None = inherits surface_opacity if sole surface, else 0.7
+    surf_layer: str | None = None  # None = auto ("front" small mol, "back" protein)
+    surf_opacity: float | None = (
+        None  # None = auto (0.35 protein, 0.7 small mol; inherits surface_opacity if sole surf)
+    )
     void_color: str = DEFAULT_VOID_COLOR
     void_probe: float | None = None
     void_opacity: float | None = None  # None = inherits surface_opacity if no cube active, else 0.7
@@ -930,6 +968,19 @@ class RenderConfig:
     style_regions: list[StyleRegion] = field(default_factory=list)
     # Preset-defined regions: {"M": "flat"} or {"M": {"atom_scale": 4.0}} resolved at render time
     region_specs: dict[str, str | dict] | None = None
+    # Protein macromolecular rendering (native ribbons + depth-interleaved ligands/pocket)
+    protein_data: ProteinData | None = None
+    protein_pose: RigidTransform | None = None
+    overlay_proteins: list[tuple[ProteinData, RigidTransform | None, OverlayConfig]] = field(default_factory=list)
+    protein_style: str = "cartoon"  # cartoon | cylinders | tube
+    protein_color: str = "auto"  # auto | ss | chain | rainbow | plddt | <palette> | <color(s)>
+    protein_colors: list[str] | None = None  # optional palette for ss (H, E, C) or chain cycling
+    protein_opacity: float | None = None  # ribbon opacity (None = 1.0 full, auto-softens to 0.65 under --focus)
+    protein_outline_width: float | None = None  # ribbon outline px (None = default 1.5, 0 = off)
+    protein_outline_color: str = _DEFAULT_PROTEIN_OUTLINE_COLOR  # ribbon outline color (independent of surface outline)
+    protein_focus: str | None = None  # None (full protein) | "ligand" | specific resname e.g. "6IC"
+    protein_pocket_labels: bool = False  # clean haloed residue labels on pocket side chains
+    sidechain_blend: bool = True  # softly mute pocket/sidechain heteroatoms (50% toward ribbon colour)
 
     def __post_init__(self) -> None:
         """Resolve omitted ``show_vdw`` from ``vdw_indices``."""
