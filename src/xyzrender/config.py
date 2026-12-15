@@ -19,11 +19,11 @@ from xyzrender.cmap import bond_color_hex, cmap_value_range, scalar_color
 from xyzrender.colors import DEFAULT_CMAP_PALETTE, Color, bond_color_from_atom, get_color, resolve_color
 from xyzrender.selectors import resolve_atom_indices
 from xyzrender.types import (
-    _DEFAULT_SURFACE_OPACITY,
     _HIDDEN_HYDROGEN,
     _STYLE_SOURCE,
     ATOM_APPEARANCE,
     BOND_APPEARANCE,
+    DEFAULT_SURFACE_OPACITY,
     AtomAppearance,
     BondAppearance,
     BondStyle,
@@ -56,12 +56,12 @@ class SurfaceOverrides:
     """
 
     iso: float | None = None
-    cube_color: str | tuple[str, ...] | None = None
+    cube_color: str | Sequence[str] | None = None
     nci_mode: str | None = None
     nci_cutoff: float | None = None
 
 
-def effective_surface_opacity(cfg: RenderConfig, *, default: float = _DEFAULT_SURFACE_OPACITY) -> float:
+def effective_surface_opacity(cfg: RenderConfig, *, default: float = DEFAULT_SURFACE_OPACITY) -> float:
     """Resolve effective surface/cube opacity (explicit ``cfg.surface_opacity`` or *default*)."""
     return float(cfg.surface_opacity) if cfg.surface_opacity is not None else float(default)
 
@@ -106,7 +106,7 @@ _FIELD_ALIASES = (
     ("nci_iso", "nci_isovalue"),
 )
 _RENDER_CONFIG_FIELDS = frozenset(f.name for f in fields(RenderConfig))
-_VALID_NCI_MODES = ("mapped", "avg", "uniform")
+VALID_NCI_MODES = ("mapped", "avg", "uniform")
 
 
 def _resolve_nci_mode_color(mode: str) -> str:
@@ -114,7 +114,7 @@ def _resolve_nci_mode_color(mode: str) -> str:
     try:
         return resolve_color(mode)
     except ValueError:
-        msg = f"Unknown nci_mode: {mode!r} (expected {', '.join(repr(m) for m in _VALID_NCI_MODES)}, or a valid color)"
+        msg = f"Unknown nci_mode: {mode!r} (expected {', '.join(repr(m) for m in VALID_NCI_MODES)}, or a valid color)"
         raise ValueError(msg) from None
 
 
@@ -302,7 +302,7 @@ def _render_config_fields(config_data: dict) -> dict:
         merged["overlay"] = OverlayConfig(**overlay_kw)
 
     # nci_mode can be a mode name ("mapped", "avg", "uniform") or a color — resolve if color
-    if "nci_mode" in merged and merged["nci_mode"] not in (*_VALID_NCI_MODES, None):
+    if "nci_mode" in merged and merged["nci_mode"] not in (*VALID_NCI_MODES, None):
         merged["nci_mode"] = _resolve_nci_mode_color(merged["nci_mode"])
 
     # axis_colors comes from JSON as a list of 3 strings; convert to tuple and resolve
@@ -333,7 +333,7 @@ def _render_config_fields(config_data: dict) -> dict:
     return merged
 
 
-_VALID_SURFACE_STYLES = ("banded", "smooth", "flat", "schematic", "mesh", "contour", "dot")
+_VALID_SURFACE_STYLES = ("banded", "smooth", "flat", "creased", "schematic", "mesh", "contour", "dot")
 
 
 def validate_surface_config(cfg: RenderConfig) -> None:
@@ -345,26 +345,22 @@ def validate_surface_config(cfg: RenderConfig) -> None:
         isinstance(cfg.surface_bands, bool) or not isinstance(cfg.surface_bands, int) or cfg.surface_bands < 2
     ):
         raise ValueError("surface_bands must be an integer >= 2")
-    if cfg.surface_opacity is not None and (not isfinite(cfg.surface_opacity) or cfg.surface_opacity < 0):
-        raise ValueError("surface_opacity must be finite and >= 0")
-    if cfg.surf_opacity is not None and (not isfinite(cfg.surf_opacity) or cfg.surf_opacity < 0):
-        raise ValueError("surf_opacity must be finite and >= 0")
-    if cfg.void_opacity is not None and (not isfinite(cfg.void_opacity) or cfg.void_opacity < 0):
-        raise ValueError("void_opacity must be finite and >= 0")
-    if not isfinite(cfg.nci_opacity) or cfg.nci_opacity < 0:
-        raise ValueError("nci_opacity must be finite and >= 0")
-    if not isfinite(cfg.surface_gradient_strength) or cfg.surface_gradient_strength < 0:
-        raise ValueError("surface_gradient_strength must be finite and >= 0")
-    if not isfinite(cfg.surface_outline_width) or cfg.surface_outline_width < 0:
-        raise ValueError("surface_outline_width must be finite and >= 0")
+    for name, value in (
+        ("surface_opacity", cfg.surface_opacity),
+        ("surf_opacity", cfg.surf_opacity),
+        ("void_opacity", cfg.void_opacity),
+        ("nci_opacity", cfg.nci_opacity),
+        ("surface_gradient_strength", cfg.surface_gradient_strength),
+        ("surface_outline_width", cfg.surface_outline_width),
+        ("surf_probe", cfg.surf_probe),
+        ("glow_strength", cfg.glow_strength),
+    ):
+        if value is not None and (not isfinite(value) or value < 0):
+            raise ValueError(f"{name} must be finite and >= 0")
     if cfg.surf_layer is not None and cfg.surf_layer not in ("front", "back"):
         raise ValueError("surf_layer must be one of front, back")
-    if not isfinite(cfg.surf_probe) or cfg.surf_probe < 0:
-        raise ValueError("surf_probe must be finite and >= 0")
     if cfg.void_probe is not None and (not isfinite(cfg.void_probe) or cfg.void_probe <= 0):
         raise ValueError("void_probe must be finite and > 0")
-    if not isfinite(cfg.glow_strength) or cfg.glow_strength < 0:
-        raise ValueError("glow_strength must be finite and >= 0")
 
 
 def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -> RenderConfig:
@@ -702,23 +698,23 @@ def build_surface_params(
                 raise ValueError("--nci-surf takes 1 color for uniform mode, got 2")
             if overrides.nci_mode is not None and overrides.nci_mode != "uniform":
                 raise ValueError("Cannot combine --nci-mode with --cube-color")
-            _nci_color_mode = "uniform"
-            _nci_color = resolve_color(cols[0])
+            nci_color_mode = "uniform"
+            nci_color = resolve_color(cols[0])
         else:
             nci_mode = overrides.nci_mode or cfg.nci_mode
             if nci_mode in ("mapped", "avg"):
-                _nci_color_mode = nci_mode
-                _nci_color = "forestgreen"
+                nci_color_mode = nci_mode
+                nci_color = "forestgreen"
             elif nci_mode == "uniform":
-                _nci_color_mode = "uniform"
-                _nci_color = "forestgreen"
+                nci_color_mode = "uniform"
+                nci_color = "forestgreen"
             else:
-                _nci_color_mode = "uniform"
-                _nci_color = _resolve_nci_mode_color(nci_mode)
+                nci_color_mode = "uniform"
+                nci_color = _resolve_nci_mode_color(nci_mode)
         nci_params = NCIParams(
             isovalue=iso if iso is not None else cfg.nci_isovalue,
-            color=_nci_color,
-            color_mode=_nci_color_mode,
+            color=nci_color,
+            color_mode=nci_color_mode,
             dens_cutoff=overrides.nci_cutoff,
         )
 

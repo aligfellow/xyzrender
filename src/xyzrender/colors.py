@@ -286,7 +286,7 @@ def get_band_colors(color: Color, cfg: RenderConfig, strength: float, *, bands: 
     return shades
 
 
-_FOG_NEAR = 1.0  # Å of depth before fog kicks in
+FOG_NEAR = 1.0  # Å of depth before fog kicks in
 _MAX_FOG = 0.70  # deepest primitives keep at least 30% of their own colour
 _FOG_MIN_DELTA_E = 10.0  # ...and never come within this much CIELAB ΔE of the background
 

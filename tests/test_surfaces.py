@@ -337,7 +337,6 @@ def test_compute_esp_surface_sets_surface(caffeine_mol, caffeine_dens_cube, caff
     assert cfg.esp_surface is not None
     assert len(cfg.esp_surface.outer_loops) > 0
     assert len(cfg.esp_surface.esp_bands) > 0
-    assert len(cfg.esp_surface.layers) > 0
 
 
 def test_esp_surface_svg_returns_elements(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
@@ -733,7 +732,8 @@ def test_molecular_and_cavity_surfaces_pure_vector():
     prop_ext = build_molecular_surface(
         host_pos, host_rad, surface_style="smooth", grid_res=80, atom_scalars=scalars, palette="vik"
     )
-    assert len(prop_ext.prop_bands) >= 4
+    assert prop_ext.lobe is not None
+    assert len(prop_ext.lobe.prop_bands) >= 4
     prop_svg = "\n".join(molecular_surface_svg(prop_ext, 30.0, 0.0, 0.0, 400, 400))
     assert "<clipPath" in prop_svg
     assert 'fill="none" stroke="' not in prop_svg
@@ -951,8 +951,9 @@ def test_surface_gradient_strength_controls_contrast(
     ms_zero = build_molecular_surface(
         pos, rad, atom_scalars=pos[:, 0], surface_style="banded", surface_gradient_strength=0.0, grid_res=64
     )
-    assert ms_zero.shadow_bands == []
-    assert ms_zero.highlight_bands == []
+    assert ms_zero.lobe is not None
+    assert ms_zero.lobe.shadow_bands == []
+    assert ms_zero.lobe.highlight_bands == []
 
     # Validation rejects negative strength
     with pytest.raises(ValueError, match="surface_gradient_strength"):
@@ -1318,7 +1319,7 @@ def test_surface_selectors_occlusion_simplify_and_config_validation(caffeine_mol
     pos = np.array([[0.0, 0.0, 10.0], *[[0.0, 0.0, -10.0 - k] for k in range(5)]], dtype=float)
     rad = np.full(len(pos), 1.7)
     scalars = np.array([1.0, -1.0, -1.0, -1.0, -1.0, -1.0], dtype=float)
-    _, _, _, _, sc = _project_25d_spheres(pos, rad, grid_res=60, atom_scalars=scalars)
+    sc = _project_25d_spheres(pos, rad, grid_res=60, atom_scalars=scalars).scalars
     assert sc is not None
     assert float(sc[30, 30]) > 0.9
 
@@ -1450,7 +1451,8 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
     del g_stripped.nodes[1][_STYLE_SOURCE]
     recompute_surface(surf_b, g_stripped, cfg_rep, cache, prime_only=False)
     assert cfg_rep.mol_surfaces
-    assert cfg_rep.mol_surfaces[0].prop_base_color != ""
+    assert cfg_rep.mol_surfaces[0].lobe is not None
+    assert cfg_rep.mol_surfaces[0].lobe.prop_base_color != ""
 
 
 def test_gif_stitch_preserves_mid_trajectory_new_colour(tmp_path):
@@ -1533,8 +1535,8 @@ def test_molecular_surface_scalars_permutation_invariant():
     pos = np.array([[-0.9, 0.0, 0.0], [0.9, 0.0, 0.0]], dtype=float)
     rad = np.array([1.7, 1.7], dtype=float)
     sc = np.array([-1.0, 1.0], dtype=float)
-    _, _, _, _, f1 = _project_25d_spheres(pos, rad, atom_scalars=sc, grid_res=80)
-    _, _, _, _, f2 = _project_25d_spheres(pos[::-1], rad[::-1], atom_scalars=sc[::-1], grid_res=80)
+    f1 = _project_25d_spheres(pos, rad, atom_scalars=sc, grid_res=80).scalars
+    f2 = _project_25d_spheres(pos[::-1], rad[::-1], atom_scalars=sc[::-1], grid_res=80).scalars
     assert f1 is not None
     assert f2 is not None
     assert float(np.max(np.abs(f1 - f2))) < 1e-5
@@ -1747,8 +1749,9 @@ def test_mol_surface_large_span_constant_scalar_selectors_and_hide_metals():
         atom_scalars=np.array([5.0, 5.0]),
         palette="vik",
     )
-    assert ms_const.prop_base_color == palette_color("vik", 0.5).hex
-    assert ms_const.prop_bands == []
+    assert ms_const.lobe is not None
+    assert ms_const.lobe.prop_base_color == palette_color("vik", 0.5).hex
+    assert ms_const.lobe.prop_bands == []
 
     # Supercell _STYLE_SOURCE replicas & ghost image=True exclusion & out-of-range string raises
     g = nx.Graph()
@@ -1850,8 +1853,10 @@ def test_mo_esp_colors_and_config_principled_fixes():
     ms_7 = build_molecular_surface(
         pts2, rads2, atom_scalars=np.array([-1e-7, 1e-7]), scalar_range=(-1e-7, 1e-7), palette="vik"
     )
-    assert len(ms_1.prop_bands) > 0
-    assert len(ms_7.prop_bands) == len(ms_1.prop_bands)
+    assert ms_1.lobe is not None
+    assert ms_7.lobe is not None
+    assert len(ms_1.lobe.prop_bands) > 0
+    assert len(ms_7.lobe.prop_bands) == len(ms_1.lobe.prop_bands)
 
     # 3. Asymptotic surface_shading_ramp preserves distinct bands on pastel & dark bases and respects sat_factor=0
     for col in ("lightblue", "lightsteelblue", "maroon", "darkgreen", "#222222"):
@@ -2792,3 +2797,69 @@ def test_unified_cube_color_opacity_and_camera_rot(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["xyzrender", str(caff_path), "-I", "--rot", "x:-30"])
     with pytest.raises(SystemExit):
         cli_main()
+
+
+def test_flat_surface_depth_jump_creases_across_surface_types(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
+    """Flat outlined surfaces extract and emit Goodsell-style interior depth-jump creases cleanly."""
+    from xyzrender import render
+    from xyzrender.contours import CropWindow, extract_depth_creases
+    from xyzrender.cube_surfaces import build_density_contours, build_esp_surface, dens_layers_svg, esp_surface_svg
+    from xyzrender.mol_surface import build_molecular_surface, molecular_surface_svg
+    from xyzrender.types import ESPParams
+
+    # 1. Synthetic overlapping depth step produces interior crease chains; smooth ramp produces none
+    crop = CropWindow(0, 40, 0, 40, 40)
+    mask = np.zeros((40, 40), dtype=bool)
+    mask[4:36, 4:36] = True
+    z_step = np.where(np.arange(40)[None, :] < 20, 4.0, 0.0).astype(np.float32)
+    z_step = np.broadcast_to(z_step, (40, 40)).copy()
+    creases = extract_depth_creases(z_step, mask, crop, dz_jump=1.5)
+    assert len(creases) >= 1
+    assert all(ch.ndim == 2 and ch.shape[1] == 2 and len(ch) >= 2 for ch in creases)
+    z_smooth = np.broadcast_to(np.linspace(0.0, 2.0, 40, dtype=np.float32)[None, :], (40, 40)).copy()
+    assert extract_depth_creases(z_smooth, mask, crop, dz_jump=1.5) == []
+
+    # 2. Pure flat stays crease-free; creased extracts clean occlusion creases & built-in ink outline
+    pos = np.array([[0.0, 0.0, 5.0], [1.8, 0.0, 5.0], [0.9, 1.4, -2.0], [2.4, 1.4, -2.0]], dtype=float)
+    rad = np.full(4, 2.2)
+    ms_flat = build_molecular_surface(pos, rad, surface_style="flat", grid_res=90, outline_width=1.4)
+    assert ms_flat.lobe is not None
+    assert ms_flat.lobe.crease_lines == []
+
+    ms_cr = build_molecular_surface(pos, rad, surface_style="creased", grid_res=90, outline_width=1.4)
+    assert ms_cr.lobe is not None
+    assert len(ms_cr.lobe.crease_lines) >= 1
+    svg_outlined = "\n".join(molecular_surface_svg(ms_cr, 25.0, 0.0, 0.0, 400, 400))
+    svg_no_outline = "\n".join(molecular_surface_svg(ms_cr, 25.0, 0.0, 0.0, 400, 400, outline_width=0.0))
+    assert 'stroke-linecap="round"' in svg_outlined
+    assert 'stroke-linecap="round"' not in svg_no_outline
+
+    # Scalar-coloured creased --surf also populates & emits creases inside clipPath
+    ms_sc = build_molecular_surface(
+        pos, rad, atom_scalars=np.array([0.0, 0.3, 0.7, 1.0]), surface_style="creased", grid_res=90, outline_width=1.4
+    )
+    assert ms_sc.lobe is not None
+    assert len(ms_sc.lobe.crease_lines) >= 1
+    svg_sc = "\n".join(molecular_surface_svg(ms_sc, 25.0, 0.0, 0.0, 400, 400))
+    assert 'stroke-linecap="round"' in svg_sc
+
+    # 3. Creased density & ESP cubes build and render cleanly (and canvas-relative outline applies on render())
+    dens_cr = build_density_contours(caffeine_dens_cube, 0.001, "#4682b4", surface_style="creased")
+    assert dens_cr.lobes
+    dens_svg = "\n".join(
+        dens_layers_svg(dens_cr, 0.7, 40.0, 0.0, 0.0, 400, 400, surface_style="creased", outline_width=1.2)
+    )
+    assert "<path " in dens_svg
+
+    esp_cr = build_esp_surface(caffeine_dens_cube, caffeine_esp_cube, ESPParams(), surface_style="creased")
+    assert esp_cr.outer_loops
+    esp_svg = "\n".join(esp_surface_svg(esp_cr, 40.0, 0.0, 0.0, 400, 400, 0.7, outline_width=1.2))
+    assert "<clipPath" in esp_svg
+
+    # Zero-flag default ink outline fires on render(..., surface_style="creased") at canvas-relative width
+    import re
+
+    svg_auto_cr = str(render(caffeine_mol, surf=True, surface_style="creased", orient=False))
+    m_sw = re.search(r'fill="#4682b4"[^>]*stroke="#000000" stroke-width="([0-9.]+)"', svg_auto_cr)
+    assert m_sw is not None
+    assert 1.2 <= float(m_sw.group(1)) <= 1.6

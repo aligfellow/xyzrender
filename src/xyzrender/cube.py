@@ -7,13 +7,16 @@ import weakref
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, TypeVar, overload
 
 import numpy as np
 from xyzgraph import DATA
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+_T = TypeVar("_T")
+_D = TypeVar("_D")
 
 logger = logging.getLogger(__name__)
 
@@ -130,22 +133,39 @@ _REFINED_CUBE_CACHE: dict[tuple, tuple[weakref.ref[CubeData], CubeData]] = {}
 _BINARY_CUBE_CACHE: dict[tuple, tuple[weakref.ref[CubeData], CubeData]] = {}
 
 
+@overload
 def weak_cube_cache_get(
-    cache: dict[tuple, tuple[weakref.ref[CubeData], Any]],
+    cache: dict[tuple, tuple[weakref.ref[CubeData], _T]],
     key: tuple,
     owner: CubeData,
-    default: Any = None,
-) -> Any:
+) -> _T | None: ...
+
+
+@overload
+def weak_cube_cache_get(
+    cache: dict[tuple, tuple[weakref.ref[CubeData], _T]],
+    key: tuple,
+    owner: CubeData,
+    default: _D,
+) -> _T | _D: ...
+
+
+def weak_cube_cache_get(
+    cache: dict[tuple, tuple[weakref.ref[CubeData], _T]],
+    key: tuple,
+    owner: CubeData,
+    default: _D | None = None,
+) -> _T | _D | None:
     """Look up a GC-safe weakref-bound cache entry keyed by *owner* cube."""
     cached = cache.get(key)
     return cached[1] if cached is not None and cached[0]() is owner else default
 
 
 def weak_cube_cache_put(
-    cache: dict[tuple, tuple[weakref.ref[CubeData], Any]],
+    cache: dict[tuple, tuple[weakref.ref[CubeData], _T]],
     key: tuple,
     owner: CubeData,
-    value: Any,
+    value: _T,
     *,
     max_entries: int = 8,
 ) -> None:
@@ -154,6 +174,20 @@ def weak_cube_cache_put(
         cache.clear()
     cache[key] = (weakref.ref(owner), value)
     weakref.finalize(owner, cache.pop, key, None)
+
+
+def unravel_flat_3d(
+    flat_indices: np.ndarray,
+    shape: tuple[int, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack C-order 3D flat voxel indices into ``(i, j, k)`` index arrays."""
+    _, n2, n3 = shape
+    s1 = n2 * n3
+    ii = flat_indices // s1
+    rem = flat_indices - ii * s1
+    jj = rem // n3
+    kk = rem - jj * n3
+    return ii, jj, kk
 
 
 def _catmull_rom_axis_2x(a: np.ndarray, axis: int) -> np.ndarray:
@@ -326,7 +360,7 @@ def gaussian_blur_3d(arr: np.ndarray, sigma: float = 0.7) -> np.ndarray:
     return out
 
 
-def _binary_level_bounds(arr: np.ndarray) -> tuple[float, float] | None:
+def binary_level_bounds(arr: np.ndarray) -> tuple[float, float] | None:
     """Return ``(lo_max, hi_min)`` if *arr* has strictly two discrete levels, else ``None``.
 
     Evaluates in native floating precision and checks each level against its own
@@ -357,7 +391,7 @@ def _binary_level_bounds(arr: np.ndarray) -> tuple[float, float] | None:
 
 def is_binary_grid(arr: np.ndarray) -> bool:
     """Return True if *arr* contains strictly two discrete levels (e.g. a 0/1 cavity mask)."""
-    return _binary_level_bounds(arr) is not None
+    return binary_level_bounds(arr) is not None
 
 
 def smooth_binary_cube(cube: CubeData, isovalue: float) -> CubeData:
@@ -368,7 +402,7 @@ def smooth_binary_cube(cube: CubeData, isovalue: float) -> CubeData:
     3D EDT on the tight padded bounding box eliminates staircased voxel-face normals at
     any grid spacing.
     """
-    bounds = _binary_level_bounds(cube.grid_data)
+    bounds = binary_level_bounds(cube.grid_data)
     if bounds is None:
         return cube
     lo_max, hi_min = bounds

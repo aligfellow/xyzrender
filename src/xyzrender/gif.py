@@ -619,7 +619,7 @@ def render_rotation_gif(
         mo_pose = mo_pose.then(view) if mo_pose is not None else None
         dens_pose = dens_pose.then(view) if dens_pose is not None else None
     surfaces = tuple(
-        bind_surface(model, cube, owned, params, pose=pose)
+        bind_surface(model, cube, params, pose=pose)
         for params, cube, pose in ((mo_params, mo_cube, mo_pose), (dens_params, dens_cube, dens_pose))
         if params is not None and cube is not None
     )
@@ -1062,6 +1062,7 @@ def _parallel_render(
                 initargs=(bound_worker,),
             )
         )
+        # Also install in parent so serial _collect_jobs test hooks can invoke _run_pool_worker.
         prev_worker = _POOL_WORKER_FN
         _init_pool_worker(bound_worker)
         try:

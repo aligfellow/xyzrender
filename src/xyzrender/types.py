@@ -542,24 +542,24 @@ class ScalarLegend(_SharedAppearance):
 # Surface parameter defaults — named constants
 # ---------------------------------------------------------------------------
 
-_DEFAULT_SURFACE_OPACITY: float = 0.7
-_DEFAULT_MO_ISOVALUE: float = 0.05
-_DEFAULT_MO_POS_COLOR: str = "steelblue"
-_DEFAULT_MO_NEG_COLOR: str = "maroon"
+DEFAULT_SURFACE_OPACITY: float = 0.7
+DEFAULT_MO_ISOVALUE: float = 0.05
+DEFAULT_MO_POS_COLOR: str = "steelblue"
+DEFAULT_MO_NEG_COLOR: str = "maroon"
 
-_DEFAULT_DENS_ISOVALUE: float = 0.001
-_DEFAULT_DENS_COLOR: str = "steelblue"
+DEFAULT_DENS_ISOVALUE: float = 0.001
+DEFAULT_DENS_COLOR: str = "steelblue"
 
-_DEFAULT_ESP_ISOVALUE: float = 0.001
+DEFAULT_ESP_ISOVALUE: float = 0.001
 
-_DEFAULT_SURF_COLOR: str = "steelblue"
-_DEFAULT_SURF_PROBE: float = 1.4
-_DEFAULT_SURF_LAYER: str = "front"
-_DEFAULT_VOID_COLOR: str = "peru"
+DEFAULT_SURF_COLOR: str = "steelblue"
+DEFAULT_SURF_PROBE: float = 1.4
+DEFAULT_SURF_LAYER: str = "front"
+DEFAULT_VOID_COLOR: str = "peru"
 
-_DEFAULT_NCI_ISOVALUE: float = 0.3
-_DEFAULT_NCI_MODE: str = "mapped"
-_DEFAULT_NCI_OPACITY: float = 0.9
+DEFAULT_NCI_ISOVALUE: float = 0.3
+DEFAULT_NCI_MODE: str = "mapped"
+DEFAULT_NCI_OPACITY: float = 0.9
 
 
 # ---------------------------------------------------------------------------
@@ -567,7 +567,7 @@ _DEFAULT_NCI_OPACITY: float = 0.9
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(frozen=True)
 class MOParams:
     """Parameters for MO (molecular orbital) surface rendering.
 
@@ -581,12 +581,12 @@ class MOParams:
         Color for the negative-phase lobe (hex or CSS4 name).
     """
 
-    isovalue: float = _DEFAULT_MO_ISOVALUE
-    pos_color: str = _DEFAULT_MO_POS_COLOR
-    neg_color: str = _DEFAULT_MO_NEG_COLOR
+    isovalue: float = DEFAULT_MO_ISOVALUE
+    pos_color: str = DEFAULT_MO_POS_COLOR
+    neg_color: str = DEFAULT_MO_NEG_COLOR
 
 
-@dataclass
+@dataclass(frozen=True)
 class DensParams:
     """Parameters for electron density surface rendering.
 
@@ -598,11 +598,11 @@ class DensParams:
         Fill color for the density contour (hex or CSS4 name).
     """
 
-    isovalue: float = _DEFAULT_DENS_ISOVALUE
-    color: str = _DEFAULT_DENS_COLOR
+    isovalue: float = DEFAULT_DENS_ISOVALUE
+    color: str = DEFAULT_DENS_COLOR
 
 
-@dataclass
+@dataclass(frozen=True)
 class ESPParams:
     """Parameters for scalar-mapped cube isosurface rendering (``--esp`` / ``--cube-map``).
 
@@ -615,7 +615,7 @@ class ESPParams:
         (``None`` falls back to ``DEFAULT_ESP_PALETTE``).
     """
 
-    isovalue: float = _DEFAULT_ESP_ISOVALUE
+    isovalue: float = DEFAULT_ESP_ISOVALUE
     palette: str | None = None
 
 
@@ -624,9 +624,9 @@ class SurfParams:
     """Parameters for smooth external molecular surface rendering (``--surf``)."""
 
     indices: tuple[int, ...] | None = None  # 0-indexed node IDs, or None for all real atoms
-    color: str = _DEFAULT_SURF_COLOR
-    probe: float = _DEFAULT_SURF_PROBE
-    layer: str | None = None  # None = auto ("front" small mol, "back" protein)
+    color: str = DEFAULT_SURF_COLOR
+    probe: float = DEFAULT_SURF_PROBE
+    layer: str | None = None  # None = auto ("front")
     opacity: float | None = None  # None = inherit surf_opacity / surface_opacity / default
     outline_width: float | None = None  # None = inherit surface_outline_width; 0.0 = explicit off
     outline_color: str | None = None  # None = inherit surface_outline_color
@@ -643,7 +643,7 @@ class VoidParams:
     """
 
     indices: tuple[int, ...] | None = None  # 0-indexed host node IDs, or None for all real atoms
-    color: str = _DEFAULT_VOID_COLOR
+    color: str = DEFAULT_VOID_COLOR
     probe: float | None = None  # inner rolling probe radius (Å); None = auto
     probe_out: float | None = None  # outer window-sealing probe (Å); None = auto minimax
     trim: float | None = None  # frontier trim at open windows (Å); None = auto
@@ -654,7 +654,7 @@ class VoidParams:
     outline_color: str | None = None  # None = inherit surface_outline_color
 
 
-@dataclass
+@dataclass(frozen=True)
 class NCIParams:
     """Parameters for NCI (non-covalent interaction) surface rendering.
 
@@ -675,9 +675,9 @@ class NCIParams:
         are not pre-removed).
     """
 
-    isovalue: float = _DEFAULT_NCI_ISOVALUE
+    isovalue: float = DEFAULT_NCI_ISOVALUE
     color: str = "forestgreen"
-    color_mode: str = _DEFAULT_NCI_MODE
+    color_mode: str = DEFAULT_NCI_MODE
     dens_cutoff: float | None = None
 
 
@@ -810,16 +810,16 @@ class RenderConfig:
     nci_contours: NCIContours | None = None
     mol_surfaces: list[MolecularSurface] = field(default_factory=list)
     surface_opacity: float | None = None  # None = per-wrapper default (0.7 cubes/void/small-mol surf, nci_opacity NCI)
-    surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "schematic" | "mesh" | "contour" | "dot"
+    surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "creased" | "schematic" | "mesh" | "contour" | "dot"
     surface_bands: int | None = None  # optional override for shaded bands / stylised contour ring count
     surface_gradient_strength: float = 1.25  # contrast range for shaded surface gradients (0 = flat)
     surface_outline_width: float = 0.0  # 0 = no outline (MO, density, ESP, pores, NCI, surf, void)
     surface_outline_color: str = "#000000"
-    surf_color: str = _DEFAULT_SURF_COLOR
-    surf_probe: float = _DEFAULT_SURF_PROBE
-    surf_layer: str | None = None  # None = auto ("front" small mol, "back" protein)
-    surf_opacity: float | None = None  # None = auto (0.3 protein, 0.7 small mol; inherits surface_opacity if sole surf)
-    void_color: str = _DEFAULT_VOID_COLOR
+    surf_color: str = DEFAULT_SURF_COLOR
+    surf_probe: float = DEFAULT_SURF_PROBE
+    surf_layer: str | None = None  # None = auto ("front")
+    surf_opacity: float | None = None  # None = inherits surface_opacity if sole surface, else 0.7
+    void_color: str = DEFAULT_VOID_COLOR
     void_probe: float | None = None
     void_opacity: float | None = None  # None = inherits surface_opacity if no cube active, else 0.7
     # Annotations and measurements
@@ -843,14 +843,14 @@ class RenderConfig:
     cbar: bool = False  # show a vertical colorbar on the right
     cbar_unit: str | None = None  # optional unit label drawn above the colorbar
     # Surface parameter defaults (populated from preset by build_config)
-    mo_isovalue: float = _DEFAULT_MO_ISOVALUE
-    mo_pos_color: str = _DEFAULT_MO_POS_COLOR
-    mo_neg_color: str = _DEFAULT_MO_NEG_COLOR
-    dens_isovalue: float = _DEFAULT_DENS_ISOVALUE
-    dens_color: str = _DEFAULT_DENS_COLOR
-    nci_isovalue: float = _DEFAULT_NCI_ISOVALUE
-    nci_mode: str = _DEFAULT_NCI_MODE
-    nci_opacity: float = _DEFAULT_NCI_OPACITY
+    mo_isovalue: float = DEFAULT_MO_ISOVALUE
+    mo_pos_color: str = DEFAULT_MO_POS_COLOR
+    mo_neg_color: str = DEFAULT_MO_NEG_COLOR
+    dens_isovalue: float = DEFAULT_DENS_ISOVALUE
+    dens_color: str = DEFAULT_DENS_COLOR
+    nci_isovalue: float = DEFAULT_NCI_ISOVALUE
+    nci_mode: str = DEFAULT_NCI_MODE
+    nci_opacity: float = DEFAULT_NCI_OPACITY
     # Highlight (atom group coloring)
     highlight_groups: list[HighlightGroup] = field(default_factory=list)
     highlight_colors: list[str] = field(

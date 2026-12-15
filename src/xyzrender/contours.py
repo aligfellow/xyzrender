@@ -5,12 +5,12 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.cube import BOHR_TO_ANG, CubeData
+from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -26,11 +26,17 @@ LIGHT_DIR: np.ndarray = np.array([-0.50, 0.55, 0.67], dtype=float)
 LIGHT_DIR = LIGHT_DIR / np.linalg.norm(LIGHT_DIR)
 
 SHADED_STYLES: frozenset[str] = frozenset({"banded", "smooth"})
-SCHEMATIC_STYLES: frozenset[str] = frozenset({"schematic"})
+FLAT_STYLES: frozenset[str] = frozenset({"flat", "creased"})
 WIREFRAME_STYLES: frozenset[str] = frozenset({"mesh", "contour", "dot"})
+DEFAULT_CREASED_OUTLINE_WIDTH: float = 1.5
 DEFAULT_BANDED_COUNT: int = 9
 DEFAULT_SMOOTH_COUNT: int = 18
 _CLIP_SEQ = itertools.count(1)
+
+
+def next_clip_id(prefix: str = "sclip") -> str:
+    """Return a process-unique SVG ``<clipPath>`` ID with *prefix*."""
+    return f"{prefix}_{next(_CLIP_SEQ)}"
 
 
 def resolve_surface_bands(
@@ -110,6 +116,52 @@ class LobeContour2D:
     prop_bands: list[tuple[list[np.ndarray], str]] = field(default_factory=list)
     shadow_bands: list[tuple[list[np.ndarray], float]] = field(default_factory=list)
     highlight_bands: list[tuple[list[np.ndarray], float]] = field(default_factory=list)
+    # Interior occlusion creases (populated when surface_style == "creased")
+    crease_lines: list[np.ndarray] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CropWindow:
+    """Cropped slice of a 2D raycast grid and its mapping back to full grid space."""
+
+    r0: int
+    r1: int
+    c0: int
+    c1: int
+    res: int
+
+    def slice_of(self, grid: np.ndarray) -> np.ndarray:
+        """Return the cropped sub-array of *grid*."""
+        return grid[self.r0 : self.r1, self.c0 : self.c1]
+
+    def map_loops(self, loops: list[np.ndarray]) -> list[np.ndarray]:
+        """Map cropped-grid marching-squares loops into full grid coordinates."""
+        offset = np.array([self.r0, self.c0])
+        return [loop + offset for loop in loops]
+
+
+class CatmullRomControls(NamedTuple):
+    """Catmull-Rom cubic Bezier control-point coordinate arrays."""
+
+    p1x: np.ndarray
+    p1y: np.ndarray
+    cp1x: np.ndarray
+    cp1y: np.ndarray
+    cp2x: np.ndarray
+    cp2y: np.ndarray
+    p2x: np.ndarray
+    p2y: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class ScalarShadeBands:
+    """Extracted scalar property bands and optional neutral matte shading bands."""
+
+    base_color: str
+    prop_bands: list[tuple[list[np.ndarray], str]]
+    shadow_bands: list[tuple[list[np.ndarray], float]]
+    highlight_bands: list[tuple[list[np.ndarray], float]]
+    scalar_norm: np.ndarray
 
 
 @runtime_checkable
@@ -226,19 +278,6 @@ def tight_loop_bounds(
     )
 
 
-def _unravel_flat_3d(
-    flat_indices: np.ndarray, shape: tuple[int, int, int]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Unpack C-order 3D flat voxel indices into ``(i, j, k)`` index arrays."""
-    _, n2, n3 = shape
-    s1 = n2 * n3
-    ii = flat_indices // s1
-    rem = flat_indices - ii * s1
-    jj = rem // n3
-    kk = rem - jj * n3
-    return ii, jj, kk
-
-
 def boundary_mask_3d(mask: np.ndarray, *, pad_value: bool = False) -> np.ndarray:
     """Return 6-connected boundary voxels of a 3D boolean mask.
 
@@ -302,7 +341,7 @@ def connected_components_3d_flat(mask: np.ndarray, *, min_cells: int = 1, connec
                     stack.append(nb)
         if len(comp_p) >= min_cells:
             cp = np.array(comp_p, dtype=np.intp)
-            pi, pj, pk = _unravel_flat_3d(cp, (n1 + 2, n2 + 2, n3 + 2))
+            pi, pj, pk = unravel_flat_3d(cp, (n1 + 2, n2 + 2, n3 + 2))
             comps.append((pi - 1) * s1 + (pj - 1) * s2 + (pk - 1))
     return comps
 
@@ -311,7 +350,7 @@ def voxel_positions_ang(cube: CubeData, flat_indices: np.ndarray) -> np.ndarray:
     """Compute 3D Angstrom coordinates only for *flat_indices* (avoids full-grid allocation)."""
     if flat_indices.size == 0:
         return np.empty((0, 3), dtype=np.float32)
-    ijk = np.column_stack(_unravel_flat_3d(flat_indices, cube.grid_shape)).astype(np.float64, copy=False)
+    ijk = np.column_stack(unravel_flat_3d(flat_indices, cube.grid_shape)).astype(np.float64, copy=False)
     return ((cube.origin + ijk @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
 
 
@@ -760,8 +799,8 @@ def catmull_rom_controls(
     sy: np.ndarray,
     *,
     closed: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute Catmull-Rom cubic Bezier ``(p1x, p1y, cp1x, cp1y, cp2x, cp2y, p2x, p2y)`` arrays."""
+) -> CatmullRomControls:
+    """Compute Catmull-Rom cubic Bezier control-point arrays."""
     n = len(sx)
     if closed:
         ex = np.empty(n + 3)
@@ -788,7 +827,7 @@ def catmull_rom_controls(
     cp1y = p1y + (p2y - p0y) / 6.0
     cp2x = p2x - (p3x - p1x) / 6.0
     cp2y = p2y - (p3y - p1y) / 6.0
-    return p1x, p1y, cp1x, cp1y, cp2x, cp2y, p2x, p2y
+    return CatmullRomControls(p1x, p1y, cp1x, cp1y, cp2x, cp2y, p2x, p2y)
 
 
 def loop_to_path_d(
@@ -1343,6 +1382,157 @@ def render_clipped_bands_svg(
     return lines
 
 
+def depth_crease_jump(span_ang: float) -> float:
+    """Scale depth-jump threshold smoothly from small molecules (~1.8 Å) to large complexes (~3.8 Å)."""
+    return max(1.8, min(3.8, 0.044 * span_ang))
+
+
+def _rdp_open(pts: np.ndarray, tol: float = 0.55) -> np.ndarray:
+    """Ramer-Douglas-Peucker simplification for an open 2D polyline."""
+    if len(pts) <= 2:
+        return pts
+    start, end = pts[0], pts[-1]
+    vec = end - start
+    norm = float(np.hypot(vec[0], vec[1]))
+    if norm < 1e-9:
+        dists = np.hypot(pts[:, 0] - start[0], pts[:, 1] - start[1])
+    else:
+        dists = np.abs(vec[0] * (pts[:, 1] - start[1]) - vec[1] * (pts[:, 0] - start[0])) / norm
+    idx = int(np.argmax(dists))
+    if dists[idx] > tol:
+        return np.vstack([_rdp_open(pts[: idx + 1], tol)[:-1], _rdp_open(pts[idx:], tol)])
+    return np.vstack([pts[0:1], pts[-1:]])
+
+
+def extract_depth_creases(
+    z_front: np.ndarray,
+    hit_mask: np.ndarray,
+    crop: CropWindow,
+    *,
+    dz_jump: float = 2.4,
+    min_arc: float = 8.5,
+) -> list[np.ndarray]:
+    """Trace 1-pixel thinned foreground occlusion creases via directional NMS + hysteresis."""
+    valid = np.asarray(hit_mask, dtype=bool) & np.isfinite(z_front)
+    if int(valid.sum()) < 25:
+        return []
+    dz_lo = 0.62 * dz_jump
+    z = np.where(valid, z_front, np.float32(0.0))
+    h, w = valid.shape
+    drop = np.zeros((h, w), dtype=np.float32)
+    best_dr = np.zeros((h, w), dtype=np.int8)
+    best_dc = np.zeros((h, w), dtype=np.int8)
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        ra, rb = slice(max(0, -dr), h - max(0, dr)), slice(max(0, dr), h - max(0, -dr))
+        ca, cb = slice(max(0, -dc), w - max(0, dc)), slice(max(0, dc), w - max(0, -dc))
+        d = np.where(valid[ra, ca] & valid[rb, cb], z[ra, ca] - z[rb, cb], np.float32(0.0))
+        better = d > drop[ra, ca]
+        drop[ra, ca] = np.where(better, d, drop[ra, ca])
+        best_dr[ra, ca] = np.where(better, np.int8(dr), best_dr[ra, ca])
+        best_dc[ra, ca] = np.where(better, np.int8(dc), best_dc[ra, ca])
+
+    # Erode 2 px from outer silhouette so interior creases never double-trace the perimeter
+    interior = valid.copy()
+    for _ in range(2):
+        interior[0, :] = interior[-1, :] = interior[:, 0] = interior[:, -1] = False
+        if h > 2 and w > 2:
+            interior[1:-1, 1:-1] &= interior[:-2, 1:-1] & interior[2:, 1:-1] & interior[1:-1, :-2] & interior[1:-1, 2:]
+    drop = np.where(interior, drop, np.float32(0.0))
+
+    # 1-pixel non-maximum suppression along each pixel's jump direction
+    nms = drop > dz_lo
+    ys_c, xs_c = np.nonzero(nms)
+    for r, c in zip(ys_c.tolist(), xs_c.tolist(), strict=True):
+        dr, dc = int(best_dr[r, c]), int(best_dc[r, c])
+        v = drop[r, c]
+        r1, c1, r2, c2 = r + dr, c + dc, r - dr, c - dc
+        if (0 <= r1 < h and 0 <= c1 < w and drop[r1, c1] > v) or (0 <= r2 < h and 0 <= c2 < w and drop[r2, c2] >= v):
+            nms[r, c] = False
+
+    # Hysteresis: keep 8-connected ridge pixels linked to at least one strong cliff (>= dz_jump)
+    strong = nms & (drop >= dz_jump)
+    if not strong.any():
+        return []
+    keep = np.zeros_like(nms)
+    stack = list(zip(*np.nonzero(strong), strict=True))
+    for r, c in stack:
+        keep[r, c] = True
+    while stack:
+        r, c = stack.pop()
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < h and 0 <= nc < w and nms[nr, nc] and not keep[nr, nc]:
+                    keep[nr, nc] = True
+                    stack.append((nr, nc))
+
+    ys, xs = np.nonzero(keep)
+    if len(ys) < 4:
+        return []
+    pts = set(zip(ys.tolist(), xs.tolist(), strict=True))
+    nbrs = {
+        (r, c): [(r + dr, c + dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr or dc) and (r + dr, c + dc) in pts]
+        for r, c in pts
+    }
+    visited: set[tuple[int, int]] = set()
+    starts = [p for p, adj in nbrs.items() if len(adj) == 1] + [p for p, adj in nbrs.items() if len(adj) != 1]
+    out: list[np.ndarray] = []
+    for start in starts:
+        if start in visited:
+            continue
+        chain = [start]
+        visited.add(start)
+        cur, prev = start, None
+        while True:
+            cands = [nb for nb in nbrs[cur] if nb not in visited]
+            if not cands:
+                break
+            if prev is not None and len(cands) > 1:
+                vx, vy = cur[1] - prev[1], cur[0] - prev[0]
+                cands.sort(key=lambda nb: -((nb[1] - cur[1]) * vx + (nb[0] - cur[0]) * vy))
+            nxt = cands[0]
+            visited.add(nxt)
+            chain.append(nxt)
+            prev, cur = cur, nxt
+        arr = np.array(chain, dtype=float)
+        if len(arr) < 4 or float(np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1])).sum()) < min_arc:
+            continue
+        for _ in range(2):
+            sm = arr.copy()
+            sm[1:-1] = 0.25 * arr[:-2] + 0.50 * arr[1:-1] + 0.25 * arr[2:]
+            arr = sm
+        arr = _rdp_open(arr, tol=0.55)
+        if len(arr) >= 2:
+            out.append(arr)
+    return crop.map_loops(out)
+
+
+def crease_paths_svg(
+    crease_lines: list[np.ndarray],
+    grid: ContourGrid,
+    scale: float,
+    cx: float,
+    cy: float,
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    outline_width: float,
+    outline_color: str,
+    indent: str = "    ",
+) -> list[str]:
+    """Emit combined SVG stroke ``<path>`` for flat-surface Goodsell depth creases."""
+    if not crease_lines or outline_width <= 0:
+        return []
+    parts = [d for ln in crease_lines if (d := open_path_to_d(ln, grid, scale, cx, cy, canvas_w, canvas_h))]
+    if not parts:
+        return []
+    sw = outline_width * 0.78
+    return [
+        f'{indent}<path d="{"".join(parts)}" fill="none" stroke="{outline_color}" '
+        f'stroke-width="{sw:.2f}" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>'
+    ]
+
+
 def extract_scalar_and_shade(
     crop: CropWindow,
     hit_c: np.ndarray,
@@ -1365,14 +1555,7 @@ def extract_scalar_and_shade(
     shade_spacing: float = 3.8,
     extract_bands: bool = True,
     light_field: np.ndarray | None = None,
-) -> tuple[
-    np.ndarray,
-    bool,
-    str,
-    list[tuple[list[np.ndarray], str]],
-    list[tuple[list[np.ndarray], float]],
-    list[tuple[list[np.ndarray], float]],
-]:
+) -> ScalarShadeBands:
     """Normalize a 2D scalar field and extract colour bands + neutral matte shading."""
     sc_in = (
         gaussian_blur_2d(extrapolate_outside_mask(sc_c, hit_c, 1.5, outside_value=vmin), scalar_blur)
@@ -1412,7 +1595,13 @@ def extract_scalar_and_shade(
                 min_perimeter=shade_min_perimeter,
                 spacing=shade_spacing,
             )
-    return sc_norm, is_const, base_color, prop_bands, rim_bands, spec_bands
+    return ScalarShadeBands(
+        base_color=base_color,
+        prop_bands=prop_bands,
+        shadow_bands=rim_bands,
+        highlight_bands=spec_bands,
+        scalar_norm=sc_norm,
+    )
 
 
 def render_scalar_bands_svg(
@@ -1432,10 +1621,36 @@ def render_scalar_bands_svg(
     *,
     outline_width: float = 0.0,
     outline_color: str = "#000000",
+    crease_lines: list[np.ndarray] | None = None,
+    stroke_prop_bands: bool = False,
 ) -> list[str]:
-    """Emit clipped scalar-property + neutral-shade SVG bands with optional outline."""
+    """Emit clipped scalar-property + neutral-shade SVG bands with optional outline & depth creases."""
     inner = scalar_bands_svg(d_outer, base_color, prop_bands, grid, scale, cx, cy, canvas_w, canvas_h)
     inner.extend(neutral_shade_svg(shadow_bands, highlight_bands, grid, scale, cx, cy, canvas_w, canvas_h))
+    if stroke_prop_bands and outline_width > 0 and prop_bands:
+        seam_w = outline_width * 0.85
+        for loops, _ in prop_bands:
+            d_b = combined_path_d(loops, grid, scale, cx, cy, canvas_w, canvas_h)
+            if d_b:
+                inner.append(
+                    f'      <path d="{d_b}" fill="none" stroke="{outline_color}" '
+                    f'stroke-width="{seam_w:.2f}" stroke-linejoin="round"/>'
+                )
+    if crease_lines and outline_width > 0:
+        inner.extend(
+            crease_paths_svg(
+                crease_lines,
+                grid,
+                scale,
+                cx,
+                cy,
+                canvas_w,
+                canvas_h,
+                outline_width=outline_width,
+                outline_color=outline_color,
+                indent="      ",
+            )
+        )
     return render_clipped_bands_svg(
         d_outer,
         clip_id,
@@ -1503,6 +1718,11 @@ def raycast_to_shaded_lobe(
             spacing=sp,
             fixed_range=fixed_range,
         )
+    elif surface_style == "creased":
+        span = max(rc.x_max - rc.x_min, rc.y_max - rc.y_min)
+        lobe.crease_lines = extract_depth_creases(
+            rc_crop.slice_of(rc.z_front), hit_c, rc_crop, dz_jump=depth_crease_jump(span)
+        )
     return lobe
 
 
@@ -1529,11 +1749,10 @@ def extract_schematic_rings(
     if n_rings <= 1:
         return [LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_depth)]
     upper = schematic_upper_density(dens_cube, isovalue) if upper_dens is None else upper_dens
-    n_r = n_rings
     if isovalue > 0.0 and upper > isovalue:
-        thresholds = np.geomspace(isovalue, upper, n_r)
+        thresholds = np.geomspace(isovalue, upper, n_rings)
     elif upper > isovalue:
-        thresholds = np.linspace(isovalue, upper, n_r)
+        thresholds = np.linspace(isovalue, upper, n_rings)
     else:
         return [LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_depth)]
     layers = [LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_depth)]
@@ -1805,7 +2024,7 @@ def render_lobe_svg(
             2,
         )
         ramp = surface_shading_ramp(fill_color, n_ramp, config, shadow_sat_floor=0.48)
-        cid = clip_id or f"sclip_{next(_CLIP_SEQ)}"
+        cid = clip_id or next_clip_id("sclip")
         inner_paths = [f'      <path d="{d_all}" fill="{ramp[0]}"/>']
         for loops, shade_t in lobe.shade_bands:
             d_band = combined_path_d(loops, grid, scale, cx, cy, canvas_w, canvas_h)
@@ -1821,16 +2040,31 @@ def render_lobe_svg(
             outline_color=outline_color,
         )
 
-    if surface_style in (*SCHEMATIC_STYLES, "flat", *SHADED_STYLES):
+    if surface_style in ("schematic", *FLAT_STYLES, *SHADED_STYLES):
         if outline_width > 0:
             stroke_attr = f' stroke="{outline_color}" stroke-width="{outline_width:.2f}" stroke-linejoin="round"'
         else:
             stroke_attr = ' stroke="none"'
-        return [
+        lines = [
             f'  <g opacity="{opacity:.3f}">',
             f'    <path d="{d_all}" fill="{fill_color}" fill-rule="evenodd"{stroke_attr}/>',
-            "  </g>",
         ]
+        if surface_style == "creased" and outline_width > 0 and lobe.crease_lines:
+            lines.extend(
+                crease_paths_svg(
+                    lobe.crease_lines,
+                    grid,
+                    scale,
+                    cx,
+                    cy,
+                    canvas_w,
+                    canvas_h,
+                    outline_width=outline_width,
+                    outline_color=outline_color,
+                )
+            )
+        lines.append("  </g>")
+        return lines
 
     # Derive stroke color (darkened fill)
     from xyzrender.colors import Color
@@ -1882,26 +2116,6 @@ def render_lobe_svg(
                 )
     lines.append("  </g>")
     return lines
-
-
-@dataclass(frozen=True)
-class CropWindow:
-    """Cropped slice of a 2D raycast grid and its mapping back to full grid space."""
-
-    r0: int
-    r1: int
-    c0: int
-    c1: int
-    res: int
-
-    def slice_of(self, grid: np.ndarray) -> np.ndarray:
-        """Return the cropped sub-array of *grid*."""
-        return grid[self.r0 : self.r1, self.c0 : self.c1]
-
-    def map_loops(self, loops: list[np.ndarray]) -> list[np.ndarray]:
-        """Map cropped-grid marching-squares loops into full grid coordinates."""
-        offset = np.array([self.r0, self.c0])
-        return [loop + offset for loop in loops]
 
 
 def crop_nonzero_grid(grid: np.ndarray, *, pad: int) -> CropWindow | None:

@@ -129,7 +129,7 @@ Surfaces:
   --void [ATOMS]          3D enclosed internal void volume (all or host atoms)
   --hull [INDICES]        Convex hull (all / "rings" / "metals" / atom subsets)
   --opacity F             Surface / overlay / ensemble opacity 0..1 (also --surf-opacity, --void-opacity)
-  --surface-style STYLE   banded (default), smooth, flat, schematic, mesh, contour, dot
+  --surface-style STYLE   banded (default), smooth, flat, creased, schematic, mesh, contour, dot
   --surface-bands N       Shading band count or legacy ring count (>= 2)
   --surface-gradient-strength F
                           Surface shading contrast strength (0 = flat, default: 1.25)
@@ -439,7 +439,10 @@ def main() -> None:
         default=None,
         metavar="STYLE",
         dest="surface_style",
-        help="Surface style: banded (default), smooth, flat, schematic (fading dens/ESP rings), mesh, contour, dot",
+        help=(
+            "Surface style: banded (default), smooth, flat, creased (flat + ink depth creases), "
+            "schematic, mesh, contour, dot"
+        ),
     )
     surf_g.add_argument(
         "--surface-bands",

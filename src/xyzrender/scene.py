@@ -1207,7 +1207,6 @@ def _prepare_source_style(
     overlay_config: OverlayConfig | None = None,
     auto_align: bool | None = None,
     haptic: bool | None = None,
-    mo: bool = False,
     mol_color: str | None = None,
     highlight: str | list[int] | list[list[int] | str] | list[tuple] | None = None,
     regions: list[tuple[str | list[int], str | RenderConfig]] | None = None,
@@ -1659,7 +1658,8 @@ def _validate_and_compute_surfaces(
     :func:`~xyzrender.surfaces.resolve_cube_surface` and populates the config
     with contour data.
     """
-    from xyzrender.surfaces import compute_bound_cube_surface, resolve_cube_surface
+    from xyzrender.cube_surfaces import project_cube_surface
+    from xyzrender.surfaces import resolve_cube_surface
 
     rmol, cfg = scene.model, scene.config
     bound_cube = resolve_cube_surface(
@@ -1674,20 +1674,20 @@ def _validate_and_compute_surfaces(
         nci=nci,
     )
     if bound_cube is not None:
-        compute_bound_cube_surface(bound_cube, rmol, cfg)
+        project_cube_surface(rmol.graph, cfg, bound_cube)
 
     has_surf = surf is not None and surf is not False
     has_void = void is not None and void is not False
     if has_surf or has_void:
-        from xyzrender.surfaces import _compute_surf_surface, _compute_void_surface, build_mol_surface_params
+        from xyzrender.surfaces import build_mol_surface_params, compute_surf_surface, compute_void_surface
 
         s_params, v_params = build_mol_surface_params(
             cfg, rmol.graph, surf=surf, void=void, has_cube=bound_cube is not None
         )
         if s_params is not None:
-            _compute_surf_surface(rmol.graph, cfg, s_params, legend=scene.legend)
+            compute_surf_surface(rmol.graph, cfg, s_params, legend=scene.legend)
         if v_params is not None:
-            _compute_void_surface(rmol.graph, cfg, v_params)
+            compute_void_surface(rmol.graph, cfg, v_params)
 
 
 def _apply_cell_config(

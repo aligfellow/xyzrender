@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from enum import Enum
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.contours import _unravel_flat_3d
-from xyzrender.cube import BOHR_TO_ANG, CubeData, weak_cube_cache_get, weak_cube_cache_put
+from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d, weak_cube_cache_get, weak_cube_cache_put
+from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
     import weakref
@@ -67,7 +68,7 @@ def sample_cube_trilinear(
     return c0 + (c1 - c0) * du
 
 
-@dataclass
+@dataclass(frozen=True)
 class CubeRaycast2D:
     """Exact front-to-back trilinear 3D ray-cast of a cube isosurface."""
 
@@ -287,12 +288,46 @@ def _eval_cell_cubic_corners(
     return hit, z_first, f_max
 
 
+class _RayCamera(NamedTuple):
+    rot: np.ndarray
+    atom_centroid: np.ndarray
+    target_centroid: np.ndarray
+    inv_steps: np.ndarray
+    mat: np.ndarray
+    offset: np.ndarray
+
+
+class RayGrid(NamedTuple):
+    """Isotropic square 2D ray-casting grid in Angstrom camera coordinates."""
+
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    span: float
+    xs: np.ndarray
+    ys: np.ndarray
+
+
+def _cube_voxel_affine(
+    cube: CubeData,
+    r_mat: np.ndarray,
+    ac: np.ndarray,
+    tc: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build ``(inv_steps, mat, offset)`` mapping camera Angstroms to fractional *cube* voxel coords."""
+    inv_steps = np.linalg.inv(cube.steps)
+    mat = ((r_mat @ inv_steps) / BOHR_TO_ANG).astype(np.float32)
+    offset = (((ac - tc @ r_mat) / BOHR_TO_ANG - cube.origin) @ inv_steps).astype(np.float32)
+    return inv_steps, mat, offset
+
+
 def _setup_ray_camera(
     cube: CubeData,
     rot: np.ndarray | None,
     atom_centroid: np.ndarray | None,
     target_centroid: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> _RayCamera:
     """Normalize camera pose and build Angstrom-camera -> cube-voxel affine transform."""
     if rot is None:
         r_mat = np.eye(3, dtype=float)
@@ -302,10 +337,8 @@ def _setup_ray_camera(
         r_mat = np.asarray(rot, dtype=float)
         ac = np.zeros(3, dtype=float) if atom_centroid is None else np.asarray(atom_centroid, dtype=float)
         tc = np.zeros(3, dtype=float) if target_centroid is None else np.asarray(target_centroid, dtype=float)
-    inv_steps = np.linalg.inv(cube.steps)
-    mat = ((r_mat @ inv_steps) / BOHR_TO_ANG).astype(np.float32)
-    offset = (((ac - tc @ r_mat) / BOHR_TO_ANG - cube.origin) @ inv_steps).astype(np.float32)
-    return r_mat, ac, tc, inv_steps, mat, offset
+    inv_steps, mat, offset = _cube_voxel_affine(cube, r_mat, ac, tc)
+    return _RayCamera(r_mat, ac, tc, inv_steps, mat, offset)
 
 
 def square_ray_grid(
@@ -314,13 +347,15 @@ def square_ray_grid(
     y_min: float,
     y_max: float,
     res: int,
-) -> tuple[float, float, float, float, float, np.ndarray, np.ndarray]:
+) -> RayGrid:
     """Expand XY bounds into an isotropic square grid and return axis coordinates."""
     cx, cy = 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)
     span = max(x_max - x_min, y_max - y_min, 1e-6)
     half = 0.5 * span
     x0, x1, y0, y1 = cx - half, cx + half, cy - half, cy + half
-    return x0, x1, y0, y1, span, np.linspace(x0, x1, res, dtype=np.float32), np.linspace(y0, y1, res, dtype=np.float32)
+    return RayGrid(
+        x0, x1, y0, y1, span, np.linspace(x0, x1, res, dtype=np.float32), np.linspace(y0, y1, res, dtype=np.float32)
+    )
 
 
 _UNIT_CELL_OFFSETS = np.array(
@@ -632,19 +667,32 @@ def _compute_cam_normals(
     return n_cam
 
 
-_MISSING = object()
-_ISOSURFACE_ACTIVE_CACHE: dict[tuple, tuple[weakref.ref[CubeData], object]] = {}
+@dataclass(frozen=True, slots=True)
+class _ActiveIsosurfaceCells:
+    active_flat: np.ndarray
+    lo: tuple[int, int, int]
+    hi: tuple[int, int, int]
+    corners_ang: np.ndarray
+    surf_centers: np.ndarray
+    cell_radius: float
+
+
+class _Missing(Enum):
+    TOKEN = 0
+
+
+_ISOSURFACE_ACTIVE_CACHE: dict[tuple, tuple[weakref.ref[CubeData], _ActiveIsosurfaceCells | None]] = {}
 
 
 def _get_isosurface_active_cells(
     cube: CubeData,
     isovalue: float,
-) -> tuple[np.ndarray, int, int, int, int, int, int, np.ndarray, np.ndarray, float] | None:
+) -> _ActiveIsosurfaceCells | None:
     """Return GC-safe cached active-cell mask, AABB corners, and surface-shell centers for ``cube >= isovalue``."""
     key = (id(cube), id(cube.grid_data), float(isovalue))
-    cached = weak_cube_cache_get(_ISOSURFACE_ACTIVE_CACHE, key, cube, _MISSING)
-    if cached is not _MISSING:
-        return cached  # type: ignore[return-value]
+    cached = weak_cube_cache_get(_ISOSURFACE_ACTIVE_CACHE, key, cube, _Missing.TOKEN)
+    if cached is not _Missing.TOKEN:
+        return cached
 
     vflat, vshape = _as_f32_flat(cube.grid_data)
     if vshape[0] < 2 or vshape[1] < 2 or vshape[2] < 2:
@@ -653,7 +701,7 @@ def _get_isosurface_active_cells(
     above_v = vol32 >= np.float32(isovalue)
     full_act, surf_act = _surface_shell_mask(above_v)
     ca_idx = np.argwhere(full_act)
-    result: tuple[np.ndarray, int, int, int, int, int, int, np.ndarray, np.ndarray, float] | None = None
+    result: _ActiveIsosurfaceCells | None = None
     if ca_idx.size > 0:
         lo_i = ca_idx.min(axis=0)
         hi_i = ca_idx.max(axis=0) + 1
@@ -668,7 +716,14 @@ def _get_isosurface_active_cells(
             surf_centers = ((cube.origin + (s_ijk + 0.5) @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
             surf_centers.flags.writeable = False
             r_cell = _cell_bounding_radius(cube.steps)
-            result = (ca_flat, li0, li1, li2, hi0, hi1, hi2, corners_ang, surf_centers, r_cell)
+            result = _ActiveIsosurfaceCells(
+                active_flat=ca_flat,
+                lo=(li0, li1, li2),
+                hi=(hi0, hi1, hi2),
+                corners_ang=corners_ang,
+                surf_centers=surf_centers,
+                cell_radius=r_cell,
+            )
     weak_cube_cache_put(_ISOSURFACE_ACTIVE_CACHE, key, cube, result)
     return result
 
@@ -688,12 +743,15 @@ def raycast_cube_isosurface(
     fixed_bounds: tuple[float, float, float, float] | None = None,
 ) -> CubeRaycast2D | None:
     """March orthographic rays front-to-back through a 3D cube via exact active-cell 3D DDA."""
-    from xyzrender.utils import transform_points
-
     active_info = _get_isosurface_active_cells(dens_cube, isovalue)
     if active_info is None:
         return None
-    ca_flat, li0, li1, li2, hi0, hi1, hi2, corners_ang, surf_centers, r_cell = active_info
+    ca_flat = active_info.active_flat
+    li0, li1, li2 = active_info.lo
+    hi0, hi1, hi2 = active_info.hi
+    corners_ang = active_info.corners_ang
+    surf_centers = active_info.surf_centers
+    r_cell = active_info.cell_radius
     vflat, vshape = _as_f32_flat(dens_cube.grid_data)
     # Symmetric floor below isovalue scaled to the field's positive excursion when isovalue <= 0,
     # preventing both deep-negative backgrounds and over-wide floors from shrinking thin/low-amplitude surfaces.
@@ -804,9 +862,7 @@ def raycast_cube_isosurface(
                 negate=negate_normal,
             )
         if esp_cube is not None and esp_front is not None:
-            inv_e = np.linalg.inv(esp_cube.steps)
-            mat_e = ((r_mat @ inv_e) / BOHR_TO_ANG).astype(np.float32)
-            off_e = (((ac - tc @ r_mat) / BOHR_TO_ANG - esp_cube.origin) @ inv_e).astype(np.float32)
+            _, mat_e, off_e = _cube_voxel_affine(esp_cube, r_mat, ac, tc)
             px_h, py_h = px_r[hit_r], py_r[hit_r]
             ue = px_h * mat_e[0, 0] + py_h * mat_e[1, 0] + zf_h * mat_e[2, 0] + off_e[0]
             ve = px_h * mat_e[0, 1] + py_h * mat_e[1, 1] + zf_h * mat_e[2, 1] + off_e[1]
@@ -828,7 +884,7 @@ def raycast_cube_isosurface(
     )
 
 
-@dataclass
+@dataclass(frozen=True)
 class MOLobeBatch:
     """Precomputed cube-space lookup tables for single-pass batched multi-lobe MO ray-casting."""
 
@@ -882,7 +938,7 @@ def prepare_mo_lobe_batch(
         if fidx.size == 0 or nx_c == 0 or ny_c == 0 or nz_c == 0:
             continue
         lobe_id_flat[fidx] = lid
-        ai, aj, ak = _unravel_flat_3d(fidx, vshape)
+        ai, aj, ak = unravel_flat_3d(fidx, vshape)
         lo0, lo1, lo2 = max(0, int(ai.min()) - 1), max(0, int(aj.min()) - 1), max(0, int(ak.min()) - 1)
         hi0, hi1, hi2 = min(nx_c, int(ai.max()) + 1), min(ny_c, int(aj.max()) + 1), min(nz_c, int(ak.max()) + 1)
         if lo0 >= hi0 or lo1 >= hi1 or lo2 >= hi2:
@@ -961,13 +1017,11 @@ def raycast_cube_lobes(
     *,
     res: int,
     fixed_bounds: tuple[float, float, float, float],
-    esp_cube: CubeData | None = None,
+    scalar_cube: CubeData | None = None,
     compute_normals: bool = True,
     full_max: bool = False,
 ) -> list[CubeRaycast2D | None]:
     """Ray-cast all connected cube lobes simultaneously via the shared exact 3D DDA engine."""
-    from xyzrender.utils import transform_points
-
     n_lobes = len(batch.valid_lobe)
     results: list[CubeRaycast2D | None] = [None] * n_lobes
     n1, n2, n3 = batch.vshape
@@ -1097,15 +1151,21 @@ def raycast_cube_lobes(
             negate=ray_pos_all[hit_r] == 1,
         )
 
-    esp_r = np.zeros(cursor, dtype=np.float32) if esp_cube is not None else None
-    if esp_cube is not None and esp_r is not None and hit_r.any():
+    esp_r = np.zeros(cursor, dtype=np.float32) if scalar_cube is not None else None
+    if scalar_cube is not None and esp_r is not None and hit_r.any():
         zf_h = zf_r[hit_r]
-        esp_r[hit_r] = sample_cube_trilinear(
-            esp_cube,
-            u0[hit_r] + du_dz * zf_h,
-            v0[hit_r] + dv_dz * zf_h,
-            w0[hit_r] + dw_dz * zf_h,
-        )
+        same_grid = np.allclose(scalar_cube.origin, cube.origin) and np.allclose(scalar_cube.steps, cube.steps)
+        if same_grid:
+            us = u0[hit_r] + du_dz * zf_h
+            vs = v0[hit_r] + dv_dz * zf_h
+            ws = w0[hit_r] + dw_dz * zf_h
+        else:
+            _, mat_s, off_s = _cube_voxel_affine(scalar_cube, r_mat, ac, tc)
+            px_h, py_h = px_r[hit_r], py_r[hit_r]
+            us = px_h * mat_s[0, 0] + py_h * mat_s[1, 0] + zf_h * mat_s[2, 0] + off_s[0]
+            vs = px_h * mat_s[0, 1] + py_h * mat_s[1, 1] + zf_h * mat_s[2, 1] + off_s[1]
+            ws = px_h * mat_s[0, 2] + py_h * mat_s[1, 2] + zf_h * mat_s[2, 2] + off_s[2]
+        esp_r[hit_r] = sample_cube_trilinear(scalar_cube, us, vs, ws)
 
     for lid, sp in enumerate(lobe_spans):
         if sp is None:

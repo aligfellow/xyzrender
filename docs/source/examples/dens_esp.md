@@ -33,7 +33,7 @@ xyzrender caffeine_dens.cube --dens --surface-style contour -o caffeine_dens_con
 | `--surface-style STYLE` | `banded` (default), `smooth`, `flat`, `schematic`, `contour`, `dot` |
 | `--surface-bands N` | Override band or ring count |
 | `--surface-gradient-strength FLOAT` | Surface shading contrast (default: `1.25`; `0` = flat) |
-| `--surface-outline-width [PX]` | Opt-in silhouette outline (default: `0` = off) |
+| `--surface-outline-width [PX]` | Opt-in silhouette outline; in `flat` style, also draws interior depth-jump occlusion creases (default: `0` = off) |
 | `--cube-color COLOR` | Surface color as hex or [named color](https://matplotlib.org/stable/gallery/color/named_colors.html) (default: `steelblue`; pass two colors for bipolar `±iso`) |
 
 ## Electrostatic potential (ESP) surface

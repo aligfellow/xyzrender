@@ -174,12 +174,12 @@ def _admit_overlay_mol(
 def _warn_ignored_surface_params(
     *,
     has_cube_any: bool,
-    cube_color: Any,
+    cube_color: object,
     has_nci: bool,
     nci_mode: str | None,
     nci_cutoff: float | None,
-    hull: Any,
-    hull_color: Any,
+    hull: object,
+    hull_color: object,
     hull_opacity: float | None,
     hull_edge: bool | None,
     has_surf: bool,
@@ -879,11 +879,11 @@ def compute_void(
         is found.
     """
     from xyzrender.mol_surface import compute_cavity_volume
-    from xyzrender.surfaces import _surface_atom_arrays, resolve_surface_nodes
+    from xyzrender.surfaces import resolve_surface_nodes, surface_atom_arrays
 
     graph = molecule.graph if isinstance(molecule, Molecule) else load(molecule, quick=True).graph
     indices = resolve_surface_nodes(atoms, graph, what="void") if atoms is not None else None
-    _, pos, rad = _surface_atom_arrays(graph, indices)
+    _, pos, rad = surface_atom_arrays(graph, indices)
     return compute_cavity_volume(
         pos,
         rad,
@@ -1320,7 +1320,6 @@ def render(
         void_probe=void_probe,
         void_opacity=void_opacity,
         haptic=haptic,
-        mo=mo,
         hy=hy,
         no_hy=no_hy,
         bo=bo,
@@ -1414,7 +1413,7 @@ def render(
         void=void,
         overrides=SurfaceOverrides(
             iso=iso,
-            cube_color=cube_color if isinstance(cube_color, str) or cube_color is None else tuple(cube_color),
+            cube_color=cube_color,
             nci_mode=nci_mode,
             nci_cutoff=nci_cutoff,
         ),
@@ -1761,19 +1760,28 @@ def render_gif(
     if (has_cube or mo or dens or has_esp or has_nci or has_surf or has_void) and (
         has_vibration or gif_trj or gif_diffuse
     ):
-        active_surf = (
-            "cube"
-            if has_cube
-            else (
-                "mo"
-                if mo
-                else (
-                    "dens" if dens else ("esp" if has_esp else ("nci" if has_nci else ("surf" if has_surf else "void")))
-                )
+        active_surf = next(
+            name
+            for name, on in (
+                ("cube", has_cube),
+                ("mo", mo),
+                ("dens", dens),
+                ("esp", has_esp),
+                ("nci", has_nci),
+                ("surf", has_surf),
+                ("void", has_void),
             )
+            if on
         )
-        active_gif = (
-            "gif_ts" if gif_ts else ("gif_vib" if gif_vib is not None else ("gif_trj" if gif_trj else "gif_diffuse"))
+        active_gif = next(
+            name
+            for name, on in (
+                ("gif_ts", gif_ts),
+                ("gif_vib", gif_vib is not None),
+                ("gif_trj", gif_trj),
+                ("gif_diffuse", gif_diffuse),
+            )
+            if on
         )
         msg = f"render_gif: {active_surf} surface is only supported with gif_rot/gif_bounce, not {active_gif}"
         raise ValueError(msg)
@@ -1969,7 +1977,6 @@ def render_gif(
         void_probe=void_probe,
         void_opacity=void_opacity,
         haptic=haptic,
-        mo=mo,
         hy=hy,
         no_hy=no_hy,
         bo=bo,
@@ -2159,7 +2166,9 @@ def render_gif(
     rmol, cfg = scene.model, scene.config
 
     # Surfaces
-    bound: list = []
+    from xyzrender.surfaces import BoundSurface
+
+    bound: list[BoundSurface] = []
     if has_cube or mo or dens or has_esp or has_nci:
         from xyzrender.surfaces import resolve_cube_surface
 
@@ -2168,7 +2177,7 @@ def render_gif(
             cfg,
             SurfaceOverrides(
                 iso=iso,
-                cube_color=cube_color if isinstance(cube_color, str) or cube_color is None else tuple(cube_color),
+                cube_color=cube_color,
                 nci_mode=nci_mode,
                 nci_cutoff=nci_cutoff,
             ),
@@ -2187,7 +2196,7 @@ def render_gif(
         s_params, v_params = build_mol_surface_params(cfg, rmol.graph, surf=surf, void=void, has_cube=bool(bound))
         for m_params in (s_params, v_params):
             if m_params is not None:
-                bound.append(bind_surface(rmol, None, cfg, m_params))
+                bound.append(bind_surface(rmol, None, m_params))
     surfaces = tuple(bound)
 
     _render_rotation_gif(

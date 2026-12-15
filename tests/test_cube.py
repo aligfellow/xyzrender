@@ -530,7 +530,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     for mol, params in ((mol_mo, MOParams()), (mol_d, DensParams())):
         assert mol.cube_data is not None
         pivot = np.array([d["position"] for _, d in mol.graph.nodes(data=True)], dtype=float).mean(axis=0)
-        surf = bind_surface(mol, mol.cube_data, cfg, params)
+        surf = bind_surface(mol, mol.cube_data, params)
         cache: dict = {}
         recompute_surface(surf, mol.graph, cfg, cache, prime_only=True)
         prime_surface_rotation_bounds((surf,), pivot, (cache,))

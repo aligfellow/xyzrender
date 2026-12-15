@@ -135,7 +135,7 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 | `--nci-mode MODE` | NCI surface coloring: `mapped` (default, per-point sign(λ₂)·ρ), `avg` (per-patch mean), `uniform`, or a colour name/hex |
 | `--iso` | Isosurface threshold. Defaults: MO `0.05`, density/ESP `0.001`. Interaction surfaces are *starting points* — tune per cube: low-field RDG `0.3`; IGMH `dg_inter` `0.005`, `dg_intra` `0.05`–`0.3` |
 | `--opacity` | Surface / overlay / ensemble opacity (0–1; defaults: `0.7` cubes/void/small-mol surf, `0.9` NCI) |
-| `--surface-style STYLE` | Surface rendering style: `banded` (default, 9 matte-satin bands), `smooth` (18 bands), `flat` (unshaded single fill), `schematic` (6 fading concentric rings), `mesh`, `contour`, `dot` |
+| `--surface-style STYLE` | Surface rendering style: `banded` (default, 9 matte-satin bands), `smooth` (18 bands), `flat` (unshaded fill), `creased` (flat + ink occlusion creases), `schematic` (6 fading rings), `mesh`, `contour`, `dot` |
 | `--surface-bands N` | Override band/ring count for `banded`, `smooth`, `schematic`, `contour`, `dot`, or stepped pore spheres |
 | `--surface-gradient-strength FLOAT` | Surface shading contrast strength (default: `1.25`; `0` = flat, independent of atom/bond shading) |
 | `--surface-outline-width [PX]` | Opt-in outer contour outline across MO, density, ESP, `--cube`, `--surf`, `--void`, NCI, and pore spheres (default: 0 = off) |
