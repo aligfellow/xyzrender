@@ -151,12 +151,24 @@ def nodes_by_original_index(graph: nx.Graph) -> dict[int, list[int]]:
     return by_orig
 
 
+def matches_ligand_filter(chain: str, resname: str, spec: str) -> bool:
+    """Return True if *(chain, resname)* matches a ligand selector like ``'6IC'`` or ``'A:6IC'``."""
+    s = spec.strip()
+    if ":" in s:
+        ch_req, rn_req = s.split(":", 1)
+        return chain.upper() == ch_req.strip().upper() and resname.upper() == rn_req.strip().upper()
+    return resname.upper() == s.upper()
+
+
 def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
     """Resolve a spec string to a set of 0-indexed atom indices in *graph*.
 
     Accepts comma-separated tokens where each token is a category/element
-    (``"M"``, ``"Fe"``), a numeric index (``"8"``), or a numeric range
-    (``"1-5"``).  Numeric specs are 1-indexed (converted to 0-indexed).
+    (``"M"``, ``"Fe"``), a numeric index (``"8"``), a numeric range
+    (``"1-5"``), or on protein graphs a role alias (``"ligand"``,
+    ``"sidechains"``, ``"pocket"``) or ligand/ion resname (``"6IC"``,
+    ``"GDP"``, ``"A:6IC"``).  Numeric specs are 1-indexed (converted to
+    0-indexed).
 
     The ``L`` and ``het`` category tokens are **graph-context-aware**: when the
     graph has metals they resolve to *atoms bonded to a metal* (the chemistry
@@ -173,7 +185,8 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
     Parameters
     ----------
     spec:
-        Comma-separated categories, element symbols, or 1-indexed numeric ranges.
+        Comma-separated categories, element symbols, protein roles/resnames,
+        or 1-indexed numeric ranges.
     graph:
         The molecular graph to resolve against.
 
@@ -192,8 +205,17 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
         return result
     # "all" / "*": every atom in the graph (symbol != "*" excludes NCI centroid
     # dummy nodes, which aren't real atoms).
-    if spec.strip() in {"all", "*"}:
+    stripped_low = spec.strip().lower()
+    if stripped_low in {"all", "*"}:
         return {nid for nid, data in graph.nodes(data=True) if data.get("symbol", "") != "*"}
+    # Protein role aliases (only on protein graphs or empty apo graphs, so mistaken
+    # "ligand" on non-protein organometallics still raises ValueError instead of no-oping).
+    has_protein_roles = len(graph) == 0 or any("protein_role" in d for _, d in graph.nodes(data=True))
+    if has_protein_roles:
+        if stripped_low in {"ligand", "ligands"}:
+            return {nid for nid, data in graph.nodes(data=True) if data.get("protein_role") == "ligand"}
+        if stripped_low in {"sidechain", "sidechains", "pocket"}:
+            return {nid for nid, data in graph.nodes(data=True) if data.get("protein_role") == "sidechain"}
     # Numeric range?  Check BEFORE normalize_token (which rejects digits).
     # Filtered render graphs may carry the original 0-indexed atom number so
     # user-facing selectors can still refer to the input file after relabeling.
@@ -220,9 +242,24 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
             for nid in wanted
             if nid not in graph or (graph.nodes[nid].get("symbol") != "*" and not graph.nodes[nid].get("image"))
         }
-    # Category / element
-    norm = normalize_token(spec.strip())
-    symbols = resolve_element_set(norm)
+    def _match_protein_ligand() -> set[int]:
+        tok = spec.strip()
+        return {
+            nid
+            for nid, data in graph.nodes(data=True)
+            if data.get("protein_role") in ("ligand", "ion")
+            and matches_ligand_filter(str(data.get("chain", "")), str(data.get("resname", "")), tok)
+        }
+
+    # Category / element (fall back to protein ligand/ion resname e.g. "6IC", "GDP", "PI", "NO", "A:6IC")
+    try:
+        norm = normalize_token(spec.strip())
+        symbols = resolve_element_set(norm)
+    except ValueError:
+        lig_matches = _match_protein_ligand()
+        if lig_matches:
+            return lig_matches
+        raise
     matched = {nid for nid, data in graph.nodes(data=True) if data.get("symbol") in symbols}
     # Chemistry-aware narrowing: L and het mean "ligand" and "ligand-heteroatom"
     # respectively — atoms bonded to a metal.  When the graph has no metals
@@ -231,4 +268,8 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
         metals = {nid for nid, data in graph.nodes(data=True) if data.get("symbol") in DATA.metals}
         if metals:
             matched = {n for n in matched if any(nb in metals for nb in graph.neighbors(n))}
+    if not matched:
+        lig_matches = _match_protein_ligand()
+        if lig_matches:
+            return lig_matches
     return matched
