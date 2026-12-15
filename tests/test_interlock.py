@@ -196,3 +196,23 @@ def test_interlock_coincident_z_aligned_spheres_no_nan():
     for poly in polys:
         if poly is not None:
             assert np.all(np.isfinite(poly))
+
+
+def test_tube_hidden_hydrogens_keeps_heavy_atom_marker():
+    """Heavy atoms whose only solid bonds go to hidden H atoms still draw a marker circle in tube preset."""
+    from xml.etree import ElementTree as ET
+
+    import networkx as nx
+
+    from xyzrender.types import Molecule
+
+    g = nx.Graph()
+    g.add_node(0, symbol="C", atomic_number=6, position=(0.0, 0.0, 0.0))
+    for i, pos in enumerate(((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)), start=1):
+        p = np.array(pos, dtype=float)
+        p = p / np.linalg.norm(p) * 1.09
+        g.add_node(i, symbol="H", atomic_number=1, position=tuple(p))
+        g.add_edge(0, i, bond_order=1.0)
+    root = ET.fromstring(str(render(Molecule(graph=g), config="tube", orient=False)))
+    radii = [float(el.attrib["r"]) for el in root.findall(".//{*}circle")]
+    assert any(r > 0.0 for r in radii)

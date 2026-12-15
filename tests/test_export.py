@@ -106,3 +106,19 @@ def test_svg_to_tiff_writes_deflate_tiff(cairosvg, tmp_path):
     assert img.width > 0
     assert img.height > 0
     assert img.info.get("compression") == "tiff_adobe_deflate"
+
+
+def test_svg_to_png_exact_dpi_dimensions(cairosvg, tmp_path):
+    """ViewBox SVGs rasterize to exact dpi/96 pixel sizes (no integer zoom quantization)."""
+    from PIL import Image
+
+    from xyzrender.export import svg_to_png
+
+    svg_800 = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">'
+        '<circle cx="400" cy="400" r="100" fill="red"/></svg>'
+    )
+    for dpi, expected in ((72, 600), (150, 1250), (300, 2500)):
+        out = tmp_path / f"dpi_{dpi}.png"
+        svg_to_png(svg_800, str(out), dpi=dpi)
+        assert Image.open(out).size == (expected, expected)

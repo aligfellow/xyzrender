@@ -118,43 +118,49 @@ def find_mcs_mapping(
     ):
         candidates.append((pos1, aligned))
 
-    # Ring seeds — align each pair of same-size rings (5- or 6-mem cycles, so
-    # benzene/cyclopentadienyl/heterocycle pairs all qualify).  Needed when
-    # neither molecule has a unique shared heteroatom for _local_het_seeds.
-    # Each ring pair contributes 2 seed orientations (normal sign-flip).
-    for aligned in _ring_seeds(graph1, graph2, pos1, pos2, nodes1, nodes2):
-        candidates.append((pos1, aligned))
-
-    # --- Evaluate each candidate: ICP → BFS connected match ---
+    # --- Evaluate PCA + heteroatom seeds first; only generate ring seeds if not yet optimal ---
     node_to_idx1 = {n: i for i, n in enumerate(nodes1)}
     node_to_idx2 = {n: i for i, n in enumerate(nodes2)}
+    max_possible = min(len(nodes1), len(nodes2))
 
     best_match: list[tuple[int, int]] = []
-    for ref, init_aligned in candidates:
-        aligned = _icp_refine(
-            ref,
-            sym1,
-            init_aligned.copy(),
-            sym2,
-            kabsch_rotation,
-            type_aware=type_aware,
-        )
-        match = _connected_match(
-            ref,
-            sym1,
-            aligned,
-            sym2,
-            graph1,
-            graph2,
-            nodes1,
-            nodes2,
-            node_to_idx1,
-            node_to_idx2,
-            threshold,
-            type_aware=type_aware,
-        )
-        if len(match) > len(best_match):
-            best_match = match
+
+    def _eval_candidates(cands: list[tuple[np.ndarray, np.ndarray]]) -> None:
+        nonlocal best_match
+        for ref, init_aligned in cands:
+            aligned = _icp_refine(
+                ref,
+                sym1,
+                init_aligned.copy(),
+                sym2,
+                kabsch_rotation,
+                type_aware=type_aware,
+            )
+            match = _connected_match(
+                ref,
+                sym1,
+                aligned,
+                sym2,
+                graph1,
+                graph2,
+                nodes1,
+                nodes2,
+                node_to_idx1,
+                node_to_idx2,
+                threshold,
+                type_aware=type_aware,
+            )
+            if len(match) > len(best_match):
+                best_match = match
+                if len(best_match) >= max_possible:
+                    return
+
+    _eval_candidates(candidates)
+    if len(best_match) < max_possible:
+        # Ring seeds — align pairs of same-size 5/6-membered cycles when PCA/het
+        # seeds haven't already achieved a complete match.
+        ring_cands = [(pos1, aligned) for aligned in _ring_seeds(graph1, graph2, pos1, pos2, nodes1, nodes2)]
+        _eval_candidates(ring_cands)
 
     if len(best_match) < min_atoms:
         return None
@@ -394,13 +400,12 @@ def _ring_seeds(
 
     f1 = list(frames(graph1, pos1, nodes1))
     f2 = list(frames(graph2, pos2, nodes2))
-    return [
-        (pos2 - c2) @ rotation_to_align(n2, sign * n1).T + c1
-        for size1, c1, n1 in f1
-        for size2, c2, n2 in f2
-        if size1 == size2
-        for sign in (1.0, -1.0)
-    ]
+    pairs = [(c1, n1, c2, n2) for size1, c1, n1 in f1 for size2, c2, n2 in f2 if size1 == size2]
+    max_ring_pairs = 64
+    if len(pairs) > max_ring_pairs:
+        step = len(pairs) / max_ring_pairs
+        pairs = [pairs[int(i * step)] for i in range(max_ring_pairs)]
+    return [(pos2 - c2) @ rotation_to_align(n2, sign * n1).T + c1 for c1, n1, c2, n2 in pairs for sign in (1.0, -1.0)]
 
 
 def _local_het_seeds(

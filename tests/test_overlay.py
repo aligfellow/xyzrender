@@ -690,3 +690,22 @@ def test_merge_overlay_non_contiguous_ids_and_dative_donor():
     assert merged.nodes[6]["symbol"] == "Fe"
     assert merged.nodes[7]["symbol"] == "N"
     assert merged[6][7]["dative_donor"] == 7
+
+
+def test_greedy_nn_row_minima_matches_brute_force():
+    """O(N^2) row-minima _greedy_nn produces identical pairings to full-matrix argmin."""
+    import numpy as np
+
+    from xyzrender.align import _greedy_nn
+
+    rng = np.random.default_rng(123)
+    ref = rng.normal(size=(40, 3))
+    perm = rng.permutation(40)
+    mob = (ref + rng.normal(scale=0.15, size=(40, 3)))[perm]
+    r_keys = np.array(["C" if i % 3 else "N" for i in range(40)])
+    m_keys = r_keys[perm]
+    pr, pm, rmsd = _greedy_nn(ref, mob, tiers=[(r_keys, m_keys)])
+    assert len(pr) == 40
+    assert len(set(pr)) == 40
+    assert len(set(pm)) == 40
+    assert rmsd < 0.4

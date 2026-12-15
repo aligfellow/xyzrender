@@ -138,11 +138,18 @@ def _drawing_bonds(scene: DrawingScene) -> tuple[list[tuple[int, int, BondAppear
     bonds = []
     solid_nodes: set[int] = set()
     if not scene.config.hide_bonds:
+        nodes = scene.graph.nodes
         for first, second, edge in scene.graph.edges(data=True):
             appearance = edge[BOND_APPEARANCE]
             if appearance.width > 0 or appearance.outline_width > 0:
                 bonds.append((min(first, second), max(first, second), appearance))
-                if appearance.style == BondStyle.SOLID:
+                if (
+                    appearance.style == BondStyle.SOLID
+                    and first != second
+                    and appearance.opacity >= 0.01
+                    and not nodes[first][ATOM_APPEARANCE].hidden
+                    and not nodes[second][ATOM_APPEARANCE].hidden
+                ):
                     solid_nodes.update((first, second))
     return bonds, solid_nodes
 

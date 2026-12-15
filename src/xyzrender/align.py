@@ -82,14 +82,18 @@ def _greedy_nn(
     pm: list[int] = []
     total_sq = 0.0
 
+    row_ids = np.arange(n_ref)
+
     def _drain(eligible: np.ndarray) -> None:
         nonlocal total_sq
+        row_min_col = np.argmin(eligible, axis=1)
+        row_min_val = eligible[row_ids, row_min_col]
         while len(pr) < k:
-            flat = int(np.argmin(eligible))
-            d = eligible.flat[flat]
+            i = int(np.argmin(row_min_val))
+            d = row_min_val[i]
             if not np.isfinite(d):
                 return
-            i, j = divmod(flat, n_mob)
+            j = int(row_min_col[i])
             pr.append(i)
             pm.append(j)
             total_sq += float(d) ** 2
@@ -97,6 +101,12 @@ def _greedy_nn(
             eligible[:, j] = np.inf
             work[i, :] = np.inf
             work[:, j] = np.inf
+            row_min_val[i] = np.inf
+            stale = np.nonzero((row_min_col == j) & np.isfinite(row_min_val))[0]
+            if stale.size:
+                new_cols = np.argmin(eligible[stale], axis=1)
+                row_min_col[stale] = new_cols
+                row_min_val[stale] = eligible[stale, new_cols]
 
     for ref_key, mob_key in tiers or ():
         if len(pr) == k:
