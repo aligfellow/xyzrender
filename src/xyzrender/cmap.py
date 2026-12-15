@@ -6,8 +6,6 @@ from html import escape
 from math import isfinite
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from xyzrender.colors import PALETTES, Color, palette_color
 
 if TYPE_CHECKING:
@@ -56,16 +54,6 @@ def scalar_color(value: float, palette: str, vmin: float, vmax: float) -> Color:
 def bond_color_hex(value: float, palette: str, vmin: float, vmax: float) -> str:
     """Return the shared scalar mapping as hex for bond-color callers."""
     return scalar_color(value, palette, vmin, vmax).hex
-
-
-def build_palette_lut(palette: str, size: int = 256) -> np.ndarray:
-    """Return an RGB LUT sampled from a named palette."""
-    lut = np.zeros((size, 3), dtype=np.uint8)
-    scale = max(size - 1, 1)
-    for i in range(size):
-        c = palette_color(palette, i / scale)
-        lut[i] = (c.r, c.g, c.b)
-    return lut
 
 
 # ---------------------------------------------------------------------------
@@ -160,14 +148,16 @@ def colorbar_svg(
     ]
     max_int_chars = max(len(f"{val:.3f}".replace("-", "\u2212").split(".")[0]) for _, val in ticks)
     decimal_x = label_x + max_int_chars * char_w
-    text_attrs = f'font-family="monospace" font-size="{fs:.1f}px" fill="{label_color}" dominant-baseline="central"'
+    from xyzrender.export import FONT_MONO
+
+    text_attrs = f'font-family="{FONT_MONO}" font-size="{fs:.1f}px" fill="{label_color}" dominant-baseline="central"'
 
     if unit:
         unit_y = bar_top - unit_gap - unit_fs / 2
         legend_width = colorbar_extra_width(vmin, vmax, font_size, unit)
         unit_x = mol_canvas_w + legend_width / 2
         unit_attrs = (
-            f'font-family="monospace" font-size="{unit_fs:.1f}px" fill="{label_color}" '
+            f'font-family="{FONT_MONO}" font-size="{unit_fs:.1f}px" fill="{label_color}" '
             f'dominant-baseline="central" text-anchor="middle"'
         )
         elems.append(f'  <text x="{unit_x:.1f}" y="{unit_y:.1f}" {unit_attrs}>{escape(unit)}</text>')

@@ -3,29 +3,41 @@
 from __future__ import annotations
 
 import logging
-from collections import deque
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from xyzrender.colors import _FOG_NEAR, Color, blend_fog, fog_alpha
 from xyzrender.contours import (
-    BLUR_SIGMA,
     MIN_LOBE_VOLUME_BOHR3,
-    UPSAMPLE_FACTOR,
+    SHADED_STYLES,
+    WIREFRAME_STYLES,
+    CropWindow,
+    CubeRaycast2D,
     Lobe3D,
     LobeContour2D,
     MOContours,
+    MOLobeBatch,
     SurfaceContours,
-    compute_grid_positions,
-    cube_corners_ang,
-    project_region_to_contours,
+    connected_components_3d_flat,
+    crop_nonzero_grid,
+    cube_frame_bounds,
+    extract_mesh_geometry,
+    gaussian_blur_2d,
+    lobe_effective_z,
+    prepare_mo_lobe_batch,
+    raycast_cube_lobes,
+    raycast_to_shaded_lobe,
     render_lobe_svg,
-    upsampled_resolution,
+    tight_loop_bounds,
+    voxel_positions_ang,
 )
+from xyzrender.cube import prepare_cube, weak_cube_cache_get, weak_cube_cache_put
 from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
+    import weakref
+
     import networkx as nx
 
     from xyzrender.cube import CubeData
@@ -34,6 +46,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Sub-pixel Gaussian anti-aliasing on the 2D screen-space raycast grid before marching squares.
+_MO_OUTER_BLUR = 0.7
+
 
 # ---------------------------------------------------------------------------
 # 3D connected component labeling (BFS flood-fill)
@@ -41,12 +56,7 @@ logger = logging.getLogger(__name__)
 
 
 def find_3d_lobes(grid_3d: np.ndarray, isovalue: float, steps: np.ndarray | None = None) -> list[Lobe3D]:
-    """Find connected 3D orbital lobes at ±isovalue via BFS flood-fill."""
-    shape = grid_3d.shape
-    s1, s2 = shape[1] * shape[2], shape[2]
-    lobes: list[Lobe3D] = []
-
-    # Derive cell count threshold from physical volume and voxel size
+    """Find connected 3D orbital lobes at ±isovalue via shared flat-index 3D BFS."""
     if steps is not None:
         voxel_vol = abs(float(np.linalg.det(steps)))
         min_cells = max(2, int(MIN_LOBE_VOLUME_BOHR3 / voxel_vol + 0.5))
@@ -54,96 +64,78 @@ def find_3d_lobes(grid_3d: np.ndarray, isovalue: float, steps: np.ndarray | None
         min_cells = 5  # fallback for callers without cube metadata
     logger.debug("Voxel volume: %.4g Bohr³, min lobe cells: %d", voxel_vol if steps is not None else 0.0, min_cells)
 
+    lobes: list[Lobe3D] = []
     for phase in ("pos", "neg"):
         mask = grid_3d >= isovalue if phase == "pos" else grid_3d <= -isovalue
-        visited = np.zeros(shape, dtype=bool)
-        visited[~mask] = True  # non-mask cells don't need visiting
-
-        candidates = np.argwhere(mask)
-        for idx in range(len(candidates)):
-            i, j, k = int(candidates[idx, 0]), int(candidates[idx, 1]), int(candidates[idx, 2])
-            if visited[i, j, k]:
-                continue
-
-            component: list[int] = []
-            queue = deque([(i, j, k)])
-            visited[i, j, k] = True
-            while queue:
-                ci, cj, ck = queue.popleft()
-                component.append(ci * s1 + cj * s2 + ck)
-                for di, dj, dk in ((-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)):
-                    ni, nj, nk = ci + di, cj + dj, ck + dk
-                    if 0 <= ni < shape[0] and 0 <= nj < shape[1] and 0 <= nk < shape[2]:
-                        if not visited[ni, nj, nk]:
-                            visited[ni, nj, nk] = True
-                            queue.append((ni, nj, nk))
-
-            if len(component) >= min_cells:
-                lobes.append(Lobe3D(flat_indices=np.array(component, dtype=np.intp), phase=phase))
-            else:
-                logger.debug(
-                    "Discarded %s component with %d voxels (< %d minimum)",
-                    phase,
-                    len(component),
-                    min_cells,
-                )
+        for comp in connected_components_3d_flat(mask, min_cells=min_cells):
+            lobes.append(Lobe3D(flat_indices=comp, phase=phase))
 
     logger.debug("Found %d 3D lobes at isovalue %.4g", len(lobes), isovalue)
     return lobes
 
 
 # ---------------------------------------------------------------------------
-# Per-lobe 2D projection + contouring
+# Per-lobe 2D contouring from batched ray-cast results
 # ---------------------------------------------------------------------------
 
 
-def _project_lobe_2d(
+def _lobe_from_raycast(
     lobe: Lobe3D,
-    pos_flat_ang: np.ndarray,
-    values_flat: np.ndarray,
-    resolution: int,
-    x_min: float,
-    x_max: float,
-    y_min: float,
-    y_max: float,
+    rc: CubeRaycast2D,
+    lobe_pos_raw: np.ndarray,
     isovalue: float,
     *,
     rot: np.ndarray | None = None,
     atom_centroid: np.ndarray | None = None,
     target_centroid: np.ndarray | None = None,
-    blur_sigma: float = BLUR_SIGMA,
-    upsample_factor: int = UPSAMPLE_FACTOR,
-    surface_style: str = "solid",
+    surface_style: str = "banded",
+    surface_bands: int | None = None,
+    surface_gradient_strength: float = 1.25,
 ) -> LobeContour2D | None:
-    """Project one 3D lobe to 2D, blur, upsample, and extract contours."""
-    lobe_pos = pos_flat_ang[lobe.flat_indices].copy()
-    lobe_vals = values_flat[lobe.flat_indices]
-
-    # Rotate only this lobe's positions
-    lobe_pos = transform_points(lobe_pos, rot, atom_centroid, target_centroid)
-
-    # Bin lobe values into a 2D grid (max-intensity for pos, min for neg)
-    grid_2d = np.zeros((resolution, resolution))
-    lx = lobe_pos[:, 0]
-    ly = lobe_pos[:, 1]
-    xi = np.clip(((lx - x_min) / (x_max - x_min) * (resolution - 1)).astype(int), 0, resolution - 1)
-    yi = np.clip(((ly - y_min) / (y_max - y_min) * (resolution - 1)).astype(int), 0, resolution - 1)
-
-    if lobe.phase == "pos":
-        np.maximum.at(grid_2d, (yi, xi), lobe_vals)
-    else:
-        np.minimum.at(grid_2d, (yi, xi), lobe_vals)
-
-    return project_region_to_contours(
-        grid_2d,
-        resolution,
-        lobe_pos,
-        lobe.phase,
+    """Convert one lobe's ray-cast 2D buffers into shaded contour loops."""
+    lobe_pos = transform_points(lobe_pos_raw.copy(), rot, atom_centroid, target_centroid)
+    want_shade = surface_style in SHADED_STYLES and surface_gradient_strength > 0
+    is_wire = surface_style in WIREFRAME_STYLES
+    z_depth = float(lobe_pos[:, 2].mean())
+    # Fixed physical lighting range prevents per-frame percentile wobble on small rotating lobes
+    lc = raycast_to_shaded_lobe(
+        rc,
         isovalue,
-        blur_sigma=blur_sigma,
-        upsample_factor=upsample_factor,
+        phase=lobe.phase,
         surface_style=surface_style,
+        surface_bands=surface_bands,
+        outer_blur=_MO_OUTER_BLUR,
+        min_perimeter=8.0,
+        outer_spacing=2.2,
+        outer_tol=None if is_wire else 0.20,
+        band_min_perimeter=5.0,
+        extrap_sigma=1.4,
+        blur_sigma=0.9,
+        fixed_range=(0.24, 0.94),
+        z_depth=z_depth,
+        voxel_pos=lobe_pos.astype(np.float32, copy=False),
+        shaded=want_shade,
     )
+    if lc is not None and is_wire:
+        rc_crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, rc.resolution, 0, rc.resolution, rc.resolution)
+        mv_sm = gaussian_blur_2d(rc_crop.slice_of(rc.max_val), _MO_OUTER_BLUR)
+        n_iso = (
+            0
+            if surface_style == "mesh"
+            else (max(2, int(surface_bands)) if surface_bands is not None else (10 if surface_style == "dot" else 5))
+        )
+        n_lines = max(6, int(surface_bands)) if (surface_style == "mesh" and surface_bands is not None) else 16
+        iso_loops, grid_lines = extract_mesh_geometry(
+            mv_sm,
+            isovalue,
+            np.array([rc_crop.r0, rc_crop.c0], dtype=float),
+            n_iso_levels=n_iso,
+            n_lines=n_lines if surface_style == "mesh" else 0,
+            min_perimeter=6.0,
+        )
+        lc.mesh_iso_loops = iso_loops
+        lc.mesh_grid_lines = grid_lines
+    return lc
 
 
 # ---------------------------------------------------------------------------
@@ -160,99 +152,112 @@ def build_mo_contours(
     target_centroid: np.ndarray | None = None,
     resolution: int | None = None,
     lobes_3d: list[Lobe3D] | None = None,
-    pos_flat_ang: np.ndarray | None = None,
+    lobe_pos_list: list[np.ndarray] | None = None,
+    lobe_batch: MOLobeBatch | None = None,
     fixed_bounds: tuple[float, float, float, float] | None = None,
-    surface_style: str = "solid",
+    surface_style: str = "banded",
+    surface_bands: int | None = None,
+    surface_gradient_strength: float = 1.25,
 ) -> SurfaceContours:
-    """Build MO contour data from a parsed cube file.
-
-    Each 3D lobe is projected and contoured independently.  Surface
-    appearance (isovalue, colors, blur, upsampling) is driven by *params*.
-
-    Pre-computed *lobes_3d*, *pos_flat_ang*, and *fixed_bounds* may be
-    passed to avoid redundant computation across GIF frames.
-
-    Parameters
-    ----------
-    cube:
-        Parsed Gaussian cube file containing the orbital data.
-    params:
-        MO surface parameters (isovalue, colors, blur, upsampling).
-    rot:
-        Optional 3x3 rotation matrix to align the cube grid with the
-        current atom orientation (output of :func:`~xyzrender.utils.kabsch_rotation`).
-    atom_centroid:
-        Centroid of the original cube atom positions (Å).
-    target_centroid:
-        Centroid of the current (possibly rotated) atom positions (Å).
-    resolution:
-        Override the projection grid resolution (default: largest grid dimension).
-    lobes_3d:
-        Pre-computed 3D lobes (cached between GIF frames).
-    pos_flat_ang:
-        Pre-computed flattened grid positions in Å (cached between GIF frames).
-    fixed_bounds:
-        Fixed ``(x_min, x_max, y_min, y_max)`` in Å (cached between GIF frames).
-
-    Returns
-    -------
-    SurfaceContours
-        Projection data and contour loops ready for SVG rendering.
-    """
+    """Build MO contour data from a parsed cube file via single-pass batched 3D ray-casting."""
     from xyzrender.colors import resolve_color
 
     isovalue = params.isovalue
+    if lobes_3d is None and lobe_batch is None:
+        cube = prepare_cube(cube, isovalue)
     pos_color = resolve_color(params.pos_color)
     neg_color = resolve_color(params.neg_color)
-    blur_sigma = params.blur_sigma
-    upsample_factor = params.upsample_factor
-    n1, n2, n3 = cube.grid_shape
-    base_res = resolution or max(n1, n2, n3)
 
-    # Pre-compute grid positions in Angstrom (reuse if cached)
-    if pos_flat_ang is None:
-        pos_flat_ang = compute_grid_positions(cube)
-
-    values_flat = cube.grid_data.ravel()
-
-    # 2D bounds: use fixed bounds (gif-rot) or compute from cube corners
-    if fixed_bounds is not None:
-        x_min, x_max, y_min, y_max = fixed_bounds
-    else:
-        corners = cube_corners_ang(cube)
-        corners = transform_points(corners, rot, atom_centroid, target_centroid)
-        x_min, x_max = float(corners[:, 0].min()), float(corners[:, 0].max())
-        y_min, y_max = float(corners[:, 1].min()), float(corners[:, 1].max())
-        x_pad = (x_max - x_min) * 0.01 + 1e-9
-        y_pad = (y_max - y_min) * 0.01 + 1e-9
-        x_min -= x_pad
-        x_max += x_pad
-        y_min -= y_pad
-        y_max += y_pad
-
-    # Find 3D lobes (reuse if cached)
     if lobes_3d is None:
         lobes_3d = find_3d_lobes(cube.grid_data, isovalue, steps=cube.steps)
 
-    # Project and contour each lobe independently (rotation per-lobe)
+    if not lobes_3d:
+        x_min, x_max, y_min, y_max = fixed_bounds if fixed_bounds is not None else (0.0, 0.0, 0.0, 0.0)
+        logger.warning("No MO contours at isovalue %.4g — try a smaller value with --iso", isovalue)
+        return MOContours(
+            lobes=[],
+            resolution=0,
+            x_min=x_min,
+            x_max=x_max,
+            y_min=y_min,
+            y_max=y_max,
+            pos_color=pos_color,
+            neg_color=neg_color,
+        )
+
+    batch = (
+        lobe_batch
+        if lobe_batch is not None
+        else prepare_mo_lobe_batch(cube, isovalue, [lb.flat_indices for lb in lobes_3d], [lb.phase for lb in lobes_3d])
+    )
+
+    if fixed_bounds is not None:
+        x_min, x_max, y_min, y_max = fixed_bounds
+    elif not batch.valid_lobe.any():
+        logger.warning("No MO contours at isovalue %.4g — try a smaller value with --iso", isovalue)
+        return MOContours(
+            lobes=[],
+            resolution=0,
+            x_min=0.0,
+            x_max=0.0,
+            y_min=0.0,
+            y_max=0.0,
+            pos_color=pos_color,
+            neg_color=neg_color,
+        )
+    else:
+        corners_rot = transform_points(
+            batch.lobe_corners_ang[batch.valid_lobe].reshape(-1, 3).copy(), rot, atom_centroid, target_centroid
+        )
+        x_min, x_max = float(corners_rot[:, 0].min()), float(corners_rot[:, 0].max())
+        y_min, y_max = float(corners_rot[:, 1].min()), float(corners_rot[:, 1].max())
+        pad = max(0.4, 0.08 * max(x_max - x_min, y_max - y_min))
+        x_min -= pad
+        x_max += pad
+        y_min -= pad
+        y_max += pad
+
+    # Ensure square bounds so raycast grid matches SurfaceContours coordinates identically
+    cx_b, cy_b = 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)
+    half_b = 0.5 * max(x_max - x_min, y_max - y_min, 1e-6)
+    x_min, x_max = cx_b - half_b, cx_b + half_b
+    y_min, y_max = cy_b - half_b, cy_b + half_b
+
+    ray_res = resolution if resolution is not None else 120
     lobe_contours: list[LobeContour2D] = []
-    for lobe in lobes_3d:
-        lc = _project_lobe_2d(
+    want_shade = surface_style in SHADED_STYLES and surface_gradient_strength > 0
+    is_wire = surface_style in WIREFRAME_STYLES
+    raycasts = raycast_cube_lobes(
+        cube,
+        batch,
+        isovalue,
+        rot,
+        atom_centroid,
+        target_centroid,
+        res=ray_res,
+        fixed_bounds=(x_min, x_max, y_min, y_max),
+        compute_normals=want_shade,
+        full_max=is_wire,
+    )
+
+    # Extract per-lobe contours from batched raycast results
+    for idx_l, (lobe, rc) in enumerate(zip(lobes_3d, raycasts, strict=True)):
+        if rc is None:
+            continue
+        lobe_pos_raw = (
+            lobe_pos_list[idx_l] if lobe_pos_list is not None else voxel_positions_ang(cube, lobe.flat_indices)
+        )
+        lc = _lobe_from_raycast(
             lobe,
-            pos_flat_ang,
-            values_flat,
-            base_res,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
+            rc,
+            lobe_pos_raw,
             isovalue,
             rot=rot,
             atom_centroid=atom_centroid,
             target_centroid=target_centroid,
-            blur_sigma=blur_sigma,
-            upsample_factor=upsample_factor,
             surface_style=surface_style,
+            surface_bands=surface_bands,
+            surface_gradient_strength=surface_gradient_strength,
         )
         if lc is not None:
             lobe_contours.append(lc)
@@ -260,7 +265,6 @@ def build_mo_contours(
     # Sort back-to-front by z-depth
     lobe_contours.sort(key=lambda lc: lc.z_depth)
 
-    res = upsampled_resolution(base_res, upsample_factor)
     total_loops = sum(len(lc.loops) for lc in lobe_contours)
     if total_loops == 0:
         logger.warning(
@@ -274,20 +278,12 @@ def build_mo_contours(
         total_loops,
         isovalue,
     )
-    # Compute tight Angstrom extent from actual contour loops
-    lobe_x_min = lobe_x_max = lobe_y_min = lobe_y_max = None
     all_loops = [loop for lc in lobe_contours for loop in lc.loops]
-    if all_loops:
-        pts = np.concatenate(all_loops, axis=0)
-        res_m1 = max(res - 1, 1)
-        lobe_x_min = float(x_min + (pts[:, 1].min() / res_m1) * (x_max - x_min))
-        lobe_x_max = float(x_min + (pts[:, 1].max() / res_m1) * (x_max - x_min))
-        lobe_y_min = float(y_min + (pts[:, 0].min() / res_m1) * (y_max - y_min))
-        lobe_y_max = float(y_min + (pts[:, 0].max() / res_m1) * (y_max - y_min))
+    lobe_x_min, lobe_x_max, lobe_y_min, lobe_y_max = tight_loop_bounds(all_loops, ray_res, x_min, x_max, y_min, y_max)
 
     return MOContours(
         lobes=lobe_contours,
-        resolution=res,
+        resolution=ray_res,
         x_min=x_min,
         x_max=x_max,
         y_min=y_min,
@@ -306,92 +302,8 @@ def build_mo_contours(
 # ---------------------------------------------------------------------------
 
 
-# Default surface_opacity for MO renders when --opacity is unset; MO lobes are
-# conceptually translucent isosurfaces so the out-of-the-box look is partial.
-MO_DEFAULT_OPACITY = 0.6
-
-
-def _lobe_effective_z(
-    lobe: LobeContour2D,
-    atom_pos: np.ndarray,
-    atom_radii: np.ndarray,
-) -> float:
-    """Compute a single effective z for a lobe via per-atom occlusion constraints.
-
-    For each atom whose 2D circle (in the same Å frame as the lobe's voxel
-    positions) overlaps any of the lobe's voxels, derive a constraint:
-
-    - If the lobe's local average z at the atom's screen location is in front
-      of the atom centre, the lobe must drain *after* the atom
-      (``effective_z >= atom_z``).
-    - If the local average z is behind, the lobe must drain *before* the atom
-      (``effective_z <= atom_z``).
-
-    Local average z (rather than max) is used so a thin tail of voxels near the
-    atom doesn't over-promote the whole lobe to "in front" — ordering flips
-    only when the lobe's local *bulk* is genuinely on the opposite side.
-
-    The returned ``effective_z`` lies in the feasible interval when one exists,
-    otherwise the conservative fallback (``lower_bound + epsilon``) biases the
-    lobe toward "in front of locally-front atoms" — the locally-behind atom
-    that lost the constraint gets the centroid-style artifact, but isolated to
-    that single atom rather than affecting the whole lobe.
-
-    Returns the lobe's ``z_depth`` if no atom overlaps in 2D (no visual conflict
-    is possible) or if ``voxel_pos`` is unavailable.
-    """
-    if lobe.voxel_pos is None or len(atom_pos) == 0:
-        return lobe.z_depth
-
-    vox = lobe.voxel_pos
-    lower = -np.inf  # effective_z must be >= lower (lobe drains AFTER these atoms)
-    upper = np.inf  # effective_z must be <= upper (lobe drains BEFORE these atoms)
-    n_overlap = 0
-
-    # Quick lobe 2D bbox cull to skip atoms far from the lobe
-    lx_min, ly_min = vox[:, 0].min(), vox[:, 1].min()
-    lx_max, ly_max = vox[:, 0].max(), vox[:, 1].max()
-
-    for ai in range(len(atom_pos)):
-        ax, ay, az = atom_pos[ai]
-        ar = atom_radii[ai]
-        if ax + ar < lx_min or ax - ar > lx_max:
-            continue
-        if ay + ar < ly_min or ay - ar > ly_max:
-            continue
-        dx = vox[:, 0] - ax
-        dy = vox[:, 1] - ay
-        overlap = (dx * dx + dy * dy) < (ar * ar)
-        if not overlap.any():
-            continue
-        local_z = float(vox[overlap, 2].mean())
-        n_overlap += 1
-        if local_z > az:
-            lower = max(lower, az)
-        elif az < upper:
-            upper = az
-
-    if n_overlap == 0:
-        return lobe.z_depth
-    if upper > lower:
-        # Feasible: any value in (lower, upper) satisfies all per-pair
-        # constraints.  Pick a value that anchors to a finite bound so the
-        # lobe's queue position stays meaningfully scaled to the molecule.
-        if np.isfinite(lower) and np.isfinite(upper):
-            return float(0.5 * (lower + upper))
-        if np.isfinite(lower):
-            # All overlapping atoms are behind the lobe → drain just after the
-            # frontmost such atom.
-            return float(lower + 1e-3)
-        if np.isfinite(upper):
-            # All overlapping atoms are in front of the lobe → drain just before
-            # the backmost such atom.
-            return float(upper - 1e-3)
-        return lobe.z_depth
-    # Conflict: lobe wraps two atoms in opposite directions. Conservative
-    # fallback — favour "lobe in front of locally-front atoms".
-    logger.debug("Lobe occlusion conflict (lower=%.3f upper=%.3f), falling back", lower, upper)
-    return float(lower + 1e-6)
+# Shared occlusion-aware effective z helper (re-exported for backward compatibility)
+_lobe_effective_z = lobe_effective_z
 
 
 def mo_lobe_svg_items(
@@ -403,10 +315,9 @@ def mo_lobe_svg_items(
     canvas_w: int,
     canvas_h: int,
     *,
-    surface_style: str = "solid",
+    surface_style: str = "banded",
     stroke_width: float = 1.5,
     mesh_inner_width: float = 0.8,
-    flat: bool = False,
     outline_width: float = 0.0,
     outline_color: str = "#000000",
     atom_pos: np.ndarray | None = None,
@@ -416,6 +327,7 @@ def mo_lobe_svg_items(
     fog_col: Color | None = None,
     fog_z_front: float = 0.0,
     fog_z_range: float = 1.0,
+    config: RenderConfig | None = None,
 ) -> list[tuple[float, list[str]]]:
     """Return per-lobe ``(z_depth, svg_lines)`` items for z-interleaved rendering.
 
@@ -427,15 +339,15 @@ def mo_lobe_svg_items(
     otherwise it falls back to the lobe's centroid z.
 
     Depth cueing comes from the z-interleaved drawing order plus the same fog blend the
-    atoms use.  ``flat=True`` disables fog on MO lobes.
+    atoms use (disable with ``fog=False``).
 
     Items are returned sorted ascending by their queue z; the caller pools them
     with other surface overlays and re-sorts.
     """
     items: list[tuple[float, list[str]]] = []
     use_constraints = atom_pos is not None and atom_radii is not None
-    use_fog = fog_enabled and fog_col is not None and fog_strength > 0 and fog_z_range > 0 and not flat
-    for lobe in mo.lobes:
+    use_fog = fog_enabled and fog_col is not None and fog_strength > 0 and fog_z_range > 0
+    for idx_lobe, lobe in enumerate(mo.lobes):
         color_hex = mo.pos_color if lobe.phase == "pos" else mo.neg_color
         if use_fog:
             assert fog_col is not None
@@ -465,6 +377,8 @@ def mo_lobe_svg_items(
             mesh_inner_width=mesh_inner_width,
             outline_width=outline_width,
             outline_color=outline_color,
+            config=config,
+            clip_id=f"mo_clip_{idx_lobe}",
         )
         if svg_lines:
             items.append((queue_z, svg_lines))
@@ -478,6 +392,33 @@ def mo_lobe_svg_items(
 # ---------------------------------------------------------------------------
 
 
+_WORKER_LOBE_BATCHES: dict[tuple[int, int, float], tuple[weakref.ref[CubeData], MOLobeBatch]] = {}
+
+
+def _get_mo_lobe_batch(
+    cube: CubeData,
+    isovalue: float,
+    lobes_3d: list[Lobe3D],
+) -> MOLobeBatch:
+    """Lazily build and cache multi-lobe ownership/halo tables per worker process (GC-safe, zero IPC pickling)."""
+    key = (id(cube), id(cube.grid_data), float(isovalue))
+    cached = weak_cube_cache_get(_WORKER_LOBE_BATCHES, key, cube)
+    if cached is not None:
+        return cached
+    batch = prepare_mo_lobe_batch(cube, isovalue, [lb.flat_indices for lb in lobes_3d], [lb.phase for lb in lobes_3d])
+    weak_cube_cache_put(_WORKER_LOBE_BATCHES, key, cube, batch, max_entries=4)
+    return batch
+
+
+def prime_mo_cache(cube: CubeData, isovalue: float, cache: dict) -> None:
+    """Populate compact 3D lobe indices and voxel coordinates once per cube."""
+    if "lobes_3d" not in cache:
+        cube_r = prepare_cube(cube, isovalue)
+        lobes = find_3d_lobes(cube_r.grid_data, isovalue, steps=cube_r.steps)
+        cache["lobes_3d"] = lobes
+        cache["lobe_pos_list"] = [voxel_positions_ang(cube_r, lb.flat_indices) for lb in lobes]
+
+
 def recompute_mo(
     graph: nx.Graph,
     config: RenderConfig,
@@ -488,71 +429,24 @@ def recompute_mo(
     *,
     _pose: RigidTransform | None = None,
 ) -> None:
-    """Recompute MO contours for the current graph orientation (GIF frames).
+    """Recompute MO contours for the current graph orientation (GIF frames)."""
+    prime_mo_cache(cube, params.isovalue, _cache)
+    cube_r = prepare_cube(cube, params.isovalue)
 
-    *_cache* is a mutable dict managed by the caller across frames.  On the
-    first call it is populated with pre-computed 3D lobes, grid positions,
-    and a bounding sphere radius. Subsequent calls reuse these cached values
-    and apply the supplied pose. Direct calls without a pose use the shared
-    initial-registration adapter.
-
-    Parameters
-    ----------
-    graph:
-        Molecular graph at the current GIF frame orientation.
-    config:
-        Render configuration; ``mo_contours`` and ``surface_opacity`` are
-        updated in-place.
-    params:
-        MO surface parameters (isovalue, colors, blur, upsampling).
-    cube:
-        Gaussian cube file data (read-only; cached values stored in ``_cache``).
-    surface_opacity:
-        Opacity to apply to the MO surface.
-    _cache:
-        Mutable dict for inter-frame caching.  Populated on first call.
-    _pose:
-        Resolved cube-to-frame pose with the cube atom centroid as its source
-        center. Rotation workers supply this known pose instead of fitting
-        atom coordinates. Omit only for direct calls with untracked geometry.
-    """
-    from xyzrender.utils import align_cube_to_atoms
-
-    # Cache lobes and positions on first call
-    if "lobes_3d" not in _cache:
-        _cache["lobes_3d"] = find_3d_lobes(cube.grid_data, params.isovalue, steps=cube.steps)
-        _cache["pos_flat_ang"] = compute_grid_positions(cube)
-
-    if _pose is None:
-        rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, graph)
-    else:
-        rot = _pose.rotation
-        atom_centroid = _pose.source_center
-        target_centroid = _pose.target_center
-
-    # Cache bounding sphere: rotation-invariant bounds from cube corners.
-    if "_bounding_radius" not in _cache:
-        corners = cube_corners_ang(cube)
-        r_max = float(np.linalg.norm(corners - atom_centroid, axis=1).max())
-        _cache["_bounding_radius"] = r_max + r_max * 0.01 + 1e-9
-
-    r = _cache["_bounding_radius"]
-    fixed_bounds = (
-        float(target_centroid[0] - r),
-        float(target_centroid[0] + r),
-        float(target_centroid[1] - r),
-        float(target_centroid[1] + r),
-    )
+    rot, atom_centroid, target_centroid, fixed_bounds = cube_frame_bounds(cube_r, graph, _cache, _pose)
 
     config.mo_contours = build_mo_contours(
-        cube,
+        cube_r,
         params,
         rot=rot,
         atom_centroid=atom_centroid,
         target_centroid=target_centroid,
         lobes_3d=_cache["lobes_3d"],
-        pos_flat_ang=_cache["pos_flat_ang"],
+        lobe_pos_list=_cache.get("lobe_pos_list"),
+        lobe_batch=_get_mo_lobe_batch(cube_r, params.isovalue, _cache["lobes_3d"]),
         fixed_bounds=fixed_bounds,
         surface_style=config.surface_style,
+        surface_bands=config.surface_bands,
+        surface_gradient_strength=config.surface_gradient_strength,
     )
     config.surface_opacity = surface_opacity

@@ -8,23 +8,28 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from xyzrender.contours import (
-    MIN_LOOP_PERIMETER,
-    UPSAMPLE_FACTOR,
+    SCHEMATIC_STYLES,
+    SHADED_STYLES,
+    WIREFRAME_STYLES,
+    CropWindow,
     LobeContour2D,
     SurfaceContours,
-    chain_segments,
     combined_path_d,
-    compute_grid_positions,
     crop_nonzero_grid,
-    cube_corners_ang,
-    extract_mesh_geometry,
+    cube_frame_bounds,
+    extract_elevation_contours,
+    extract_schematic_rings,
     gaussian_blur_2d,
-    loop_perimeter,
-    marching_squares,
+    outline_path_svg,
+    pad_and_contour,
+    raycast_cube_isosurface,
+    raycast_effective_z,
+    raycast_to_shaded_lobe,
     render_lobe_svg,
-    resample_loop,
-    voxel_projection_setup,
+    schematic_upper_density,
+    tight_loop_bounds,
 )
+from xyzrender.cube import prepare_cube
 from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
@@ -36,13 +41,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_N_LAYERS = 6  # number of threshold levels for depth-graded rendering
-_PROJ_MULT = 2  # projection grid multiplier to reduce Moiré when tilted
-_DENS_BLUR = 1.8  # larger blur (vs MO 0.8) to fill gaps in tilted projection
+_N_LAYERS = 6  # default contour ring count for schematic density mode
 
 
 # ---------------------------------------------------------------------------
-# Multi-threshold projection: one 2D projection, many contour rings
+# Unified 3D ray-cast density surface builder
 # ---------------------------------------------------------------------------
 
 
@@ -54,112 +57,104 @@ def build_density_contours(
     rot: np.ndarray | None = None,
     atom_centroid: np.ndarray | None = None,
     target_centroid: np.ndarray | None = None,
-    pos_flat_ang: np.ndarray | None = None,
-    flat_indices: np.ndarray | None = None,
+    atom_pos: np.ndarray | None = None,
     fixed_bounds: tuple[float, float, float, float] | None = None,
     n_layers: int = _N_LAYERS,
-    surface_style: str = "solid",
+    surface_style: str = "banded",
+    surface_bands: int | None = None,
+    surface_gradient_strength: float = 1.25,
+    upper_dens: float | None = None,
 ) -> SurfaceContours:
-    """Build density contours from a parsed cube file.
+    """Build density surface contours from a parsed cube file via 3D ray-casting.
 
-    Projects all above-isovalue voxels to a 2D grid (max-intensity), then
-    extracts contours at *n_layers* threshold levels.  Outer rings (at the
-    base isovalue) cover the full surface extent; inner rings (at higher
-    thresholds) are smaller concentric shapes.  Stacking them with per-layer
-    opacity produces a depth-graded appearance.
-
-    In mesh/wire mode, produces a single outer contour + mesh geometry instead
-    of the multi-layer opacity stacking.
+    All styles share the same orthographic 3D trilinear ray-cast so silhouettes
+    stay rotation-invariant and identical across ``banded``, ``smooth``,
+    ``flat``, ``schematic``, ``contour``, and ``dot`` modes. Painter's-algorithm
+    z-depth is resolved directly from ``rc.z_front`` against atom coordinates
+    via :func:`~xyzrender.contours.raycast_effective_z`.
     """
-    n1, n2, n3 = cube.grid_shape
-    base_res = max(n1, n2, n3)
-
-    if pos_flat_ang is None:
-        pos_flat_ang = compute_grid_positions(cube)
-
-    if flat_indices is None:
-        mask = cube.grid_data >= isovalue
-        flat_indices = np.flatnonzero(mask)
-
-    if flat_indices.size == 0:
+    cube = prepare_cube(cube, isovalue)
+    want_shade = surface_style in SHADED_STYLES and surface_gradient_strength > 0
+    rc = raycast_cube_isosurface(
+        cube,
+        isovalue,
+        rot,
+        atom_centroid,
+        target_centroid,
+        negate_normal=True,
+        compute_normals=want_shade,
+        full_max=(surface_style in SCHEMATIC_STYLES),
+        res=120 if fixed_bounds is not None else 135,
+        fixed_bounds=fixed_bounds,
+    )
+    if rc is None or not rc.hit.any():
+        logger.warning("No density contours at isovalue %.4g", isovalue)
         x_min, x_max, y_min, y_max = fixed_bounds if fixed_bounds is not None else (0.0, 0.0, 0.0, 0.0)
         return SurfaceContours(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, pos_color=color, neg_color=color)
 
-    values_flat = cube.grid_data.ravel()
-    lobe_pos = pos_flat_ang[flat_indices].copy()
-    lobe_vals = values_flat[flat_indices]
+    if atom_pos is None and cube.atoms:
+        raw_atoms = np.array([pos for _, pos in cube.atoms], dtype=float)
+        atom_pos = transform_points(raw_atoms, rot, atom_centroid, target_centroid)
+    z_depth = raycast_effective_z(rc, atom_pos)
 
-    # Rotate positions
-    lobe_pos = transform_points(lobe_pos, rot, atom_centroid, target_centroid)
-
-    z_depth = float(lobe_pos[:, 2].mean())
-
-    # Use a finer projection grid to avoid artifacts when the
-    # molecule is tilted relative to the cube grid axes.
-    proj_res = base_res * _PROJ_MULT
-    bounds, xi, yi = voxel_projection_setup(lobe_pos, proj_res, fixed_bounds=fixed_bounds)
-    x_min, x_max, y_min, y_max = bounds
-
-    # Max-intensity projection to 2D (single pass over all voxels)
-    grid_2d = np.zeros((proj_res, proj_res))
-    np.maximum.at(grid_2d, (yi, xi), lobe_vals)
-
-    # Crop to non-zero bounding box + blur padding
-    _up = max(1, UPSAMPLE_FACTOR // _PROJ_MULT + 1)
-    pad = max(3, int(_DENS_BLUR * 4) + 1)
-    crop = crop_nonzero_grid(grid_2d, pad=pad, up=_up)
-    if crop is None:
-        return SurfaceContours(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, pos_color=color, neg_color=color)
-
-    # Blur (on cropped grid — much smaller than full projection)
-    blurred = np.maximum(gaussian_blur_2d(crop.slice_of(grid_2d), _DENS_BLUR), 0.0)
-
-    # Multi-level contour extraction on the blurred grid (before upsample).
-    # Running marching squares on the smaller grid is much faster;
-    # coordinates are scaled by _up to match the final resolution.
-    above = blurred[blurred > isovalue]
-    if above.size == 0:
-        return SurfaceContours(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max, pos_color=color, neg_color=color)
-
-    res = crop.res
-
-    if surface_style in ("mesh", "contour", "dot"):
-        # Single outer contour + mesh geometry instead of multi-layer stacking
-        raw_loops = chain_segments(marching_squares(blurred, float(isovalue)))
-        offset_loops = crop.map_loops(raw_loops)
-        loops = [resample_loop(lp) for lp in offset_loops if loop_perimeter(lp) >= MIN_LOOP_PERIMETER]
-        layers: list[LobeContour2D] = []
-        if loops:
-            lc = LobeContour2D(loops=loops, phase="pos", z_depth=z_depth)
-            # Density mesh falls back to contour — nuclear cusps make
-            # field-based grid warp unusable
-            if surface_style == "mesh":
-                logger.info("Density: mesh style not supported, using contour instead")
-            _n_iso = 15 if surface_style == "dot" else 10
-            iso_loops, _grid = extract_mesh_geometry(
-                blurred,
-                float(isovalue),
-                np.zeros(2),
-                n_iso_levels=_n_iso,
-                n_lines=0,
-            )
-            lc.mesh_iso_loops = crop.map_loops(iso_loops)
-            layers.append(lc)
+    if surface_style in (*SHADED_STYLES, "flat"):
+        lc = raycast_to_shaded_lobe(
+            rc,
+            isovalue,
+            surface_style=surface_style,
+            surface_bands=surface_bands,
+            min_perimeter=8.0,
+            outer_spacing=2.0,
+            fixed_range=(0.24, 0.94),
+            z_depth=z_depth,
+            shaded=want_shade,
+        )
+        layers = [lc] if lc is not None else []
     else:
-        # Solid mode: multi-threshold concentric layers
-        # Use 85th percentile as upper bound to avoid nuclear-peak outliers
-        upper = float(np.percentile(above, 85))
-        upper = max(upper, isovalue * 1.5)  # ensure at least some spread
-        thresholds = np.geomspace(isovalue, upper, n_layers)
-
+        res = rc.resolution
+        crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, res, 0, res, res)
+        hit_c = crop.slice_of(rc.hit)
+        dens_max_sm = gaussian_blur_2d(crop.slice_of(rc.max_val), 1.0)
+        is_wire = surface_style in WIREFRAME_STYLES
+        outer_loops = pad_and_contour(
+            dens_max_sm,
+            isovalue,
+            crop,
+            min_perimeter=8.0,
+            spacing=2.0,
+            adaptive_tol=None if is_wire else 0.20,
+        )
         layers = []
-        for threshold in thresholds:
-            raw_loops = chain_segments(marching_squares(blurred, float(threshold)))
-            # Scale from blurred-grid coords to upsampled-grid coords + crop offset
-            offset_loops = crop.map_loops(raw_loops)
-            loops = [resample_loop(lp) for lp in offset_loops if loop_perimeter(lp) >= MIN_LOOP_PERIMETER]
-            if loops:
-                layers.append(LobeContour2D(loops=loops, phase="pos", z_depth=z_depth))
+        if outer_loops:
+            if is_wire:
+                lc = LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_depth)
+                # Density mesh falls back to contour — nuclear cusps make field-based grid warp unusable
+                if surface_style == "mesh":
+                    logger.info("Density: mesh style not supported, using contour instead")
+                # Topographic 3D front-surface elevation rings (cleanly spaced over atomic domes
+                # instead of bunching tightly around nuclear density cusps).
+                zf_c = crop.slice_of(rc.z_front)
+                outer_mask = hit_c & (dens_max_sm >= isovalue)
+                n_iso = (
+                    max(2, int(surface_bands)) if surface_bands is not None else (12 if surface_style == "dot" else 10)
+                )
+                for lps in extract_elevation_contours(
+                    zf_c, outer_mask, crop, n_levels=n_iso, min_perimeter=6.0, spacing=2.4
+                ):
+                    lc.mesh_iso_loops.extend(lps)
+                layers.append(lc)
+            else:
+                n_rings = max(2, int(surface_bands)) if surface_bands is not None else n_layers
+                layers = extract_schematic_rings(
+                    cube,
+                    dens_max_sm,
+                    outer_loops,
+                    isovalue,
+                    crop,
+                    n_rings,
+                    z_depth=z_depth,
+                    upper_dens=upper_dens,
+                )
 
     total_loops = sum(len(lc.loops) for lc in layers)
     if total_loops == 0:
@@ -167,21 +162,35 @@ def build_density_contours(
     else:
         logger.debug("Density contours: %d layers (%d loops total, isovalue=%.4g)", len(layers), total_loops, isovalue)
 
+    all_loops = [loop for lc in layers for loop in lc.loops]
+    lx0, lx1, ly0, ly1 = tight_loop_bounds(all_loops, rc.resolution, rc.x_min, rc.x_max, rc.y_min, rc.y_max)
+
     return SurfaceContours(
         lobes=layers,
-        resolution=res,
-        x_min=x_min,
-        x_max=x_max,
-        y_min=y_min,
-        y_max=y_max,
+        resolution=rc.resolution,
+        x_min=rc.x_min,
+        x_max=rc.x_max,
+        y_min=rc.y_min,
+        y_max=rc.y_max,
         pos_color=color,
         neg_color=color,
+        lobe_x_min=lx0,
+        lobe_x_max=lx1,
+        lobe_y_min=ly0,
+        lobe_y_max=ly1,
     )
 
 
 # ---------------------------------------------------------------------------
 # Per-frame density recomputation for gif-rot
 # ---------------------------------------------------------------------------
+
+
+def prime_dens_cache(cube: CubeData, isovalue: float, surface_style: str, cache: dict) -> None:
+    """Populate rotation-invariant schematic upper density threshold once per cube."""
+    cube_r = prepare_cube(cube, isovalue)
+    if surface_style in SCHEMATIC_STYLES and "_upper_dens" not in cache:
+        cache["_upper_dens"] = schematic_upper_density(cube_r, isovalue)
 
 
 def recompute_dens(
@@ -194,60 +203,15 @@ def recompute_dens(
     *,
     _pose: RigidTransform | None = None,
 ) -> None:
-    """Recompute density contours for the current graph orientation (GIF frames).
-
-    *_cache* is a mutable dict managed by the caller across frames.  On the
-    first call it is populated with pre-computed flat voxel indices, grid
-    positions, and a bounding sphere radius.
-
-    Parameters
-    ----------
-    graph:
-        Molecular graph at the current GIF frame orientation.
-    config:
-        Render configuration; ``dens_contours`` and ``surface_opacity`` are
-        updated in-place.
-    params:
-        Density surface parameters (isovalue, color).
-    cube:
-        Gaussian cube file data (read-only; cached values stored in ``_cache``).
-    surface_opacity:
-        Opacity to apply to the density surface.
-    _cache:
-        Mutable dict for inter-frame caching.  Populated on first call.
-    _pose:
-        Resolved cube-to-frame pose with the cube atom centroid as its source
-        center. Rotation workers supply this known pose instead of fitting
-        atom coordinates. Omit only for direct calls with untracked geometry.
-    """
-    from xyzrender.utils import align_cube_to_atoms
-
-    # Cache invariants on first call
-    if "flat_indices" not in _cache:
-        mask = cube.grid_data >= params.isovalue
-        _cache["flat_indices"] = np.flatnonzero(mask)
-        _cache["pos_flat_ang"] = compute_grid_positions(cube)
-    if _pose is None:
-        rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, graph)
-    else:
-        rot = _pose.rotation
-        atom_centroid = _pose.source_center
-        target_centroid = _pose.target_center
-    if "_bounding_radius" not in _cache:
-        corners = cube_corners_ang(cube)
-        r_max = float(np.linalg.norm(corners - atom_centroid, axis=1).max())
-        _cache["_bounding_radius"] = r_max + r_max * 0.01 + 1e-9
-
-    r = _cache["_bounding_radius"]
-    fixed_bounds = (
-        float(target_centroid[0] - r),
-        float(target_centroid[0] + r),
-        float(target_centroid[1] - r),
-        float(target_centroid[1] + r),
-    )
-
+    """Recompute density contours for the current graph orientation (GIF frames)."""
     from xyzrender.colors import resolve_color
 
+    rot, atom_centroid, target_centroid, fixed_bounds = cube_frame_bounds(cube, graph, _cache, _pose)
+    prime_dens_cache(cube, params.isovalue, config.surface_style, _cache)
+    atom_pos = np.array(
+        [d["position"] for _, d in graph.nodes(data=True) if d.get("symbol") != "*" and not d.get("image")],
+        dtype=float,
+    )
     config.dens_contours = build_density_contours(
         cube,
         isovalue=params.isovalue,
@@ -255,10 +219,12 @@ def recompute_dens(
         rot=rot,
         atom_centroid=atom_centroid,
         target_centroid=target_centroid,
-        flat_indices=_cache["flat_indices"],
-        pos_flat_ang=_cache["pos_flat_ang"],
+        atom_pos=atom_pos if len(atom_pos) > 0 else None,
         fixed_bounds=fixed_bounds,
         surface_style=config.surface_style,
+        surface_bands=config.surface_bands,
+        surface_gradient_strength=config.surface_gradient_strength,
+        upper_dens=_cache.get("_upper_dens"),
     )
     config.surface_opacity = surface_opacity
 
@@ -266,9 +232,6 @@ def recompute_dens(
 # ---------------------------------------------------------------------------
 # Density SVG rendering
 # ---------------------------------------------------------------------------
-
-
-_DENS_BASE_OPACITY = 0.95  # base opacity for density surface (scaled by surface_opacity)
 
 
 def dens_layers_svg(
@@ -280,9 +243,12 @@ def dens_layers_svg(
     canvas_w: int,
     canvas_h: int,
     *,
-    surface_style: str = "solid",
+    surface_style: str = "banded",
     stroke_width: float = 1.5,
     mesh_inner_width: float = 0.8,
+    outline_width: float = 0.0,
+    outline_color: str = "#000000",
+    config: RenderConfig | None = None,
 ) -> list[str]:
     """Render density threshold layers as stacked semi-transparent paths.
 
@@ -290,8 +256,8 @@ def dens_layers_svg(
     overlap (inner rings at higher thresholds stack on top of outer rings),
     opacity accumulates, creating a depth-graded appearance from edge to center.
 
-    In mesh/wire mode there is only one lobe; it is rendered via
-    :func:`~xyzrender.contours.render_lobe_svg`.
+    In mesh/wire or shaded (banded/smooth) modes there is only one lobe; it
+    is rendered via :func:`~xyzrender.contours.render_lobe_svg`.
     """
     n = len(dens.lobes)
     if n == 0:
@@ -299,12 +265,12 @@ def dens_layers_svg(
 
     color = dens.pos_color
 
-    if surface_style in ("mesh", "contour", "dot"):
+    opacity = min(1.0, surface_opacity)
+    if surface_style in (*SHADED_STYLES, "flat", *WIREFRAME_STYLES):
         # mesh falls back to contour rendering for density
         _style = "contour" if surface_style == "mesh" else surface_style
-        opacity = _DENS_BASE_OPACITY * surface_opacity
         lines: list[str] = []
-        for lobe in dens.lobes:
+        for idx_l, lobe in enumerate(dens.lobes):
             lines.extend(
                 render_lobe_svg(
                     lobe,
@@ -319,17 +285,26 @@ def dens_layers_svg(
                     surface_style=_style,
                     stroke_width=stroke_width,
                     mesh_inner_width=mesh_inner_width,
+                    outline_width=outline_width,
+                    outline_color=outline_color,
+                    config=config,
+                    clip_id=f"dens_clip_{idx_l}",
                 )
             )
         return lines
 
-    # Solid mode: layered opacity stacking
-    per_layer = _DENS_BASE_OPACITY * surface_opacity / n
+    # Schematic mode: layered opacity stacking (optional outer outline only if requested)
+    per_layer = opacity / n
+    out_op = opacity
     lines = []
+    outline_drawn = False
     for lobe in dens.lobes:
         d_all = combined_path_d(lobe.loops, dens, scale, cx, cy, canvas_w, canvas_h)
         if d_all:
             lines.append(f'  <g opacity="{per_layer:.3f}">')
             lines.append(f'    <path d="{d_all}" fill="{color}" fill-rule="evenodd" stroke="none"/>')
             lines.append("  </g>")
+            if not outline_drawn and outline_width > 0:
+                lines.append(outline_path_svg(d_all, outline_width, outline_color, indent="  ", opacity=out_op))
+                outline_drawn = True
     return lines
