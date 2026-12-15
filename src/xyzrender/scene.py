@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     import os
     from collections.abc import Callable, Mapping, Sequence
 
-    from xyzrender.types import CellData, VectorArrow
+    from xyzrender.cube import CubeData
+    from xyzrender.types import CellData, VectorArrow, VoidParams
 
 from xyzrender.align import (
     OVERLAY_VIEW,
@@ -330,6 +331,7 @@ def _finish_scene(
     stereo_style: str = "atom",
     surface_active: bool = False,
     mo: bool = False,
+    rot: str | Sequence[str] | None = None,
     hide_metals: bool = False,
     cell: CellOptions | None = None,
     overlay: OverlayOptions | None = None,
@@ -424,7 +426,16 @@ def _finish_scene(
         rmol = _hide_metals(rmol, cfg)
     if overlay.overlay is None:
         policy = ROTATION_VIEW if animated else SURFACE_VIEW if surface_active else STATIC_VIEW
-        prepare_view(rmol, cfg, policy, tilt_degrees=-30.0 if mo and rmol.cube_data is not None else None)
+        prepare_view(
+            rmol,
+            cfg,
+            policy,
+            tilt_degrees=-30.0 if (mo and rmol.cube_data is not None and rot is None) else None,
+        )
+    if rot is not None:
+        from xyzrender.align import apply_camera_rotation
+
+        apply_camera_rotation(rmol, cfg, rot)
     return PreparedScene(rmol, cfg, legend)
 
 
@@ -753,6 +764,8 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
     )
     cfg.annotations = remap_annotations(cfg.annotations, old_to_new)
     cfg.vectors = remap_vector_hosts(cfg.vectors, old_to_new)
+    if cfg.atom_cmap is not None:
+        cfg.atom_cmap = {old_to_new[k]: v for k, v in cfg.atom_cmap.items() if k in old_to_new}
 
     def _remap_subsets(raw: list[int] | list[list[int]] | None) -> list[list[int]] | None:
         if raw is None:
@@ -945,9 +958,21 @@ def _select_molecule_nodes(
     kept_position_indices = [position_index[nid] for nid in ordered_keep if nid in position_index]
     if not kept_position_indices:
         raise ValueError("only/exclude atom filters removed every atom")
+    from xyzrender.types import _STYLE_SOURCE
+
     filtered, node_map = select_graph(graph, ordered_keep)
     for old, new in node_map.items():
-        filtered.nodes[new].setdefault(_ORIGINAL_INDEX_ATTR, old)
+        old_data = graph.nodes[old]
+        src = old_data.get(_STYLE_SOURCE)
+        if src is not None:
+            if src in node_map:
+                filtered.nodes[new][_STYLE_SOURCE] = node_map[src]
+            else:
+                filtered.nodes[new].pop(_STYLE_SOURCE, None)
+        orig = old_data.get(_ORIGINAL_INDEX_ATTR)
+        if orig is None and src is not None and src in graph:
+            orig = graph.nodes[src].get(_ORIGINAL_INDEX_ATTR, src)
+        filtered.nodes[new][_ORIGINAL_INDEX_ATTR] = old if orig is None else orig
     ensemble = None
     if mol.ensemble is not None:
         original_ensemble = mol.ensemble
@@ -1195,7 +1220,6 @@ def _prepare_source_style(
     glow: str | list[int] | None = None,
     glow_strength: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
-    surface_style: str | None = None,
     surface_modes: tuple[str, ...] = (),
     no_cell: bool = False,
     cell_color: str | None = None,
@@ -1231,10 +1255,6 @@ def _prepare_source_style(
         # Context defaults sit below explicit preset values. Typed configs
         # already describe the caller's choices and receive no soft defaults.
         defaults: dict = {"auto_hide_h": False} if normal_mode or mol.ensemble is not None else {}
-        if mo:
-            from xyzrender.mo import MO_DEFAULT_OPACITY
-
-            defaults["surface_opacity"] = MO_DEFAULT_OPACITY
         config = {**defaults, **load_config(config, merge_defaults=False)}
     if idx is True:
         idx = "sn"
@@ -1267,7 +1287,6 @@ def _prepare_source_style(
         dof_strength=dof_strength,
         glow_strength=glow_strength,
         radius_scale=radius_scale,
-        surface_style=surface_style,
         **preset_style,
     )
     if vector is not None:
@@ -1625,71 +1644,50 @@ def _validate_and_compute_surfaces(
     *,
     mo: bool,
     dens: bool,
-    esp: "str | os.PathLike | None",
-    nci: "str | os.PathLike | None",
+    esp: "str | os.PathLike | CubeData | None",
+    nci: "str | os.PathLike | CubeData | None",
     overrides: SurfaceOverrides,
+    cube: "bool | str | os.PathLike | CubeData | None" = None,
+    cube_map: "str | os.PathLike | CubeData | None" = None,
+    surf: "bool | str | list[int] | None" = None,
+    void: "bool | str | list[int] | VoidParams | None" = None,
 ) -> None:
     """Compute admitted surfaces after checking their physical volume inputs.
 
     Request compatibility belongs to source-style admission. This consumer
-    checks cube availability, builds surface parameters and populates the
-    config with contour data.
+    resolves generic ``cube``/``cube_map`` and chemistry wrappers through
+    :func:`~xyzrender.surfaces.resolve_cube_surface` and populates the config
+    with contour data.
     """
-    from xyzrender.config import build_surface_params
+    from xyzrender.surfaces import compute_bound_cube_surface, resolve_cube_surface
 
     rmol, cfg = scene.model, scene.config
-    iso_was_explicit = overrides.iso is not None
-
-    cube_data = rmol.cube_data
-    if esp is not None and cube_data is None:
-        msg = "esp= requires a density .cube or .cub file loaded via load()"
-        raise ValueError(msg)
-    if nci is not None and cube_data is None:
-        msg = "nci= requires a density .cube or .cub file loaded via load()"
-        raise ValueError(msg)
-    has_mo = bool(mo)
-    has_dens = bool(dens)
-    has_esp = esp is not None
-    has_nci = nci is not None
-
-    if not (has_mo or has_dens or has_esp or has_nci):
-        return
-
-    mo_params, dens_params, esp_params, nci_params = build_surface_params(
+    bound_cube = resolve_cube_surface(
+        rmol,
         cfg,
         overrides,
-        has_mo=has_mo,
-        has_dens=has_dens,
-        has_esp=has_esp,
-        has_nci=has_nci,
+        cube=cube,
+        cube_map=cube_map,
+        mo=mo,
+        dens=dens,
+        esp=esp,
+        nci=nci,
     )
+    if bound_cube is not None:
+        compute_bound_cube_surface(bound_cube, rmol, cfg)
 
-    from xyzrender.cube import parse_cube
-    from xyzrender.surfaces import (
-        _compute_dens_surface,
-        _compute_esp_surface,
-        _compute_mo_surface,
-        _compute_nci_surface,
-    )
+    has_surf = surf is not None and surf is not False
+    has_void = void is not None and void is not False
+    if has_surf or has_void:
+        from xyzrender.surfaces import _compute_surf_surface, _compute_void_surface, build_mol_surface_params
 
-    if mo_params is not None:
-        _compute_mo_surface(rmol, cube_data, cfg, mo_params)
-
-    if dens_params is not None:
-        _compute_dens_surface(rmol, cube_data, cfg, dens_params)
-
-    if esp_params is not None and esp is not None and cube_data is not None:
-        if cfg.cmap_range is not None and cfg.cmap_symm:
-            msg = "--cmap-range and --cmap-symm are mutually exclusive"
-            raise ValueError(msg)
-        if cfg.surface_style != "solid":
-            logger.info("ESP uses raster rendering; --surface-style %s is ignored", cfg.surface_style)
-        esp_cube = parse_cube(str(esp))
-        _compute_esp_surface(rmol, cube_data, esp_cube, cfg, esp_params)
-
-    if nci_params is not None and nci is not None and cube_data is not None:
-        nci_cube = parse_cube(str(nci))
-        _compute_nci_surface(rmol, cube_data, nci_cube, cfg, nci_params, iso_was_explicit=iso_was_explicit)
+        s_params, v_params = build_mol_surface_params(
+            cfg, rmol.graph, surf=surf, void=void, has_cube=bound_cube is not None
+        )
+        if s_params is not None:
+            _compute_surf_surface(rmol.graph, cfg, s_params, legend=scene.legend)
+        if v_params is not None:
+            _compute_void_surface(rmol.graph, cfg, v_params)
 
 
 def _apply_cell_config(

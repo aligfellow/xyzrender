@@ -608,6 +608,72 @@ def prepare_view(
     return pose
 
 
+_ROT_AXES: dict[str, np.ndarray] = {
+    "x": np.array([1.0, 0.0, 0.0]),
+    "y": np.array([0.0, 1.0, 0.0]),
+    "z": np.array([0.0, 0.0, 1.0]),
+}
+
+
+def parse_camera_rotation(spec: str | Sequence[str]) -> np.ndarray:
+    """Parse camera-space rotation spec(s) such as ``"x:-30,y:20"`` into a 3x3 matrix.
+
+    Steps are composed left-to-right in screen/camera coordinates (``x`` right,
+    ``y`` up, ``z`` out of screen): ``"x:-30,y:20"`` tilts ``-30°`` around
+    screen ``x`` first, then turns ``+20°`` around screen ``y``.
+    """
+    raw_items = [spec] if isinstance(spec, str) else list(spec)
+    tokens: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            s = part.strip()
+            if s:
+                tokens.append(s)
+    if not tokens:
+        raise ValueError("rot spec cannot be empty (expected e.g. 'x:-30' or 'x:-30,y:20')")
+
+    rot_mat = np.eye(3, dtype=float)
+    for tok in tokens:
+        if ":" not in tok:
+            msg = f"Invalid rot token {tok!r} (expected AXIS:DEG such as 'x:-30' or 'y:90')"
+            raise ValueError(msg)
+        axis_str, deg_str = tok.split(":", 1)
+        axis = _ROT_AXES.get(axis_str.strip().lower())
+        if axis is None:
+            msg = f"Invalid rot axis {axis_str!r} in {tok!r} (expected x, y, or z)"
+            raise ValueError(msg)
+        try:
+            deg = float(deg_str.strip())
+        except ValueError:
+            msg = f"Invalid rot angle {deg_str!r} in {tok!r} (must be a finite number in degrees)"
+            raise ValueError(msg) from None
+        if not np.isfinite(deg):
+            msg = f"Invalid rot angle {deg_str!r} in {tok!r} (must be finite)"
+            raise ValueError(msg)
+        if deg != 0.0:
+            rot_mat = axis_angle_matrix(axis, deg) @ rot_mat
+    return rot_mat
+
+
+def apply_camera_rotation(
+    mol: Molecule,
+    cfg: RenderConfig,
+    rot: str | Sequence[str],
+    *,
+    pivot: np.ndarray | None = None,
+) -> RigidTransform:
+    """Apply a post-orientation camera-space rotation to *mol* and companion geometry."""
+    rot_mat = parse_camera_rotation(rot)
+    if pivot is not None:
+        center = np.asarray(pivot, dtype=float)
+    else:
+        pts = [d["position"] for _, d in mol.graph.nodes(data=True) if d.get("symbol") != "*"]
+        center = np.mean(pts, axis=0) if pts else np.zeros(3, dtype=float)
+    pose = RigidTransform(rot_mat, center, center)
+    apply_view(mol, cfg, pose)
+    return pose
+
+
 def apply_view(
     mol: Molecule,
     cfg: RenderConfig,

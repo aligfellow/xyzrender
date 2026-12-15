@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from xyzrender.colors import blend_fog
+from xyzrender.export import FONT_SANS
 from xyzrender.types import BondStyle
 from xyzrender.utils import project_point, ring_side
 
@@ -189,7 +190,7 @@ def skeletal_atom_svg(
 
     svg.append(
         f'  <text x="{xi:.1f}" y="{yi:.1f}" '
-        f'font-family="Helvetica,Arial,sans-serif" '
+        f'font-family="{FONT_SANS}" '
         f'font-size="{fs_label:.1f}px" font-weight="bold" '
         f'text-anchor="middle" dominant-baseline="central" '
         f'fill="{fill}">{sym}</text>'

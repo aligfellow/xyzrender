@@ -98,6 +98,7 @@ Display:
 
 Orientation:
   --orient / --no-orient  PCA auto-orientation on/off
+  --rot SPEC              Camera rotation after orient (e.g. x:-30 or x:-30,y:20)
   -I                      Interactive viewer (see --viewer; default backend: vmol)
   --ref [FILE]            Save/load orientation reference
 
@@ -116,13 +117,24 @@ GIF Animation:
   -go FILE / --gif-fps N  GIF output path / frames per second
 
 Surfaces:
-  --mo / --dens           MO lobes / density isosurface (.cube/.cub input)
-  --esp CUBE              ESP colour mapping (density + ESP cubes)
+  --cube [CUBE]           Generic scalar .cube isosurface (loaded .cube or external file)
+  --cube-map CUBE         Map a second scalar .cube property onto a --cube surface
+  --cube-color C [NEG]    Discrete cube colour(s) for --cube/--dens/--mo/--nci-surf
+  --mo / --dens           MO lobes / density isosurface shortcuts (.cube/.cub input)
+  --esp CUBE              ESP colour mapping shortcut (density + ESP cubes)
   --nci-surf CUBE         Interaction surface cube (auto low_field / high_field)
   --iso F                 Isovalue — MO: 0.05, dens: 0.001; tune per cube for interaction surfaces:
                           NCIPLOT RDG: 0.3, IGMH δg_inter: 0.005, IGMH δg_intra: 0.05-0.3
+  --surf [ATOMS]          Smooth external molecular surface (all or selected atoms)
+  --void [ATOMS]          3D enclosed internal void volume (all or host atoms)
   --hull [INDICES]        Convex hull (all / "rings" / "metals" / atom subsets)
-  --surface-style STYLE   solid, mesh, contour, dot
+  --opacity F             Surface / overlay / ensemble opacity 0..1 (also --surf-opacity, --void-opacity)
+  --surface-style STYLE   banded (default), smooth, flat, schematic, mesh, contour, dot
+  --surface-bands N       Shading band count or legacy ring count (>= 2)
+  --surface-gradient-strength F
+                          Surface shading contrast strength (0 = flat, default: 1.25)
+  --surface-outline-width [PX]
+                          Optional outline width across MO/dens/ESP/surf/void/pores/NCI
 
 Overlay / Ensemble:
   --overlay FILE          Overlay molecule (Kabsch/MCS aligned)
@@ -357,20 +369,35 @@ def main() -> None:
         help='VdW spheres (no args=all, or selectors like "1-20,25", "M", "Pt")',
     )
 
-    # --- Surfaces (MO / density / ESP) ---
+    # --- Surfaces (generic cube / cube-map base + MO / density / ESP / NCI shortcuts) ---
     surf_g = p.add_argument_group("surfaces")
-    surf_g.add_argument("--mo", action="store_true", default=False, help="Render MO lobes from .cube/.cub input")
     surf_g.add_argument(
-        "--mo-colors",
-        nargs=2,
+        "--cube",
+        nargs="?",
+        const=True,
         default=None,
-        metavar=("POS", "NEG"),
-        help="MO lobe colors as hex or named color (default: steelblue maroon)",
+        metavar="CUBE",
+        help="Render generic scalar .cube isosurface (bare flag uses input .cube, or pass an external CUBE path)",
     )
+    surf_g.add_argument(
+        "--cube-map",
+        default=None,
+        metavar="CUBE",
+        dest="cube_map",
+        help="Map a second scalar .cube property onto a --cube isosurface (implies --cube)",
+    )
+    surf_g.add_argument(
+        "--cube-color",
+        nargs="+",
+        default=None,
+        metavar="COLOR",
+        dest="cube_color",
+        help="Discrete color(s) for --cube/--dens/--mo/--nci-surf: 1 color (single-sign) or 2 colors (bipolar ±iso)",
+    )
+    surf_g.add_argument("--mo", action="store_true", default=False, help="Render MO lobes from .cube/.cub input")
     surf_g.add_argument(
         "--dens", action="store_true", default=False, help="Render density isosurface from .cube/.cub input"
     )
-    surf_g.add_argument("--dens-color", default=None, help="Density surface color (hex or named, default: steelblue)")
     surf_g.add_argument(
         "--esp", default=None, metavar="CUBE", help="ESP cube file for potential coloring (implies --dens)"
     )
@@ -384,7 +411,10 @@ def main() -> None:
     surf_g.add_argument(
         "--nci-mode",
         default=None,
-        help="NCI surface coloring: avg (default), pixel, uniform, or a colour name/hex for uniform mode",
+        help=(
+            "NCI surface coloring: mapped (default, per-point sign(lambda2)*rho), "
+            "avg (per-patch mean), uniform, or a colour name/hex"
+        ),
     )
     surf_g.add_argument(
         "--iso",
@@ -399,29 +429,91 @@ def main() -> None:
         ),
     )
     surf_g.add_argument(
-        "--flat-mo",
-        action="store_true",
-        default=None,
-        help="Disable depth-fog colour blend on MO lobes (textbook-style flat colours)",
-    )
-    surf_g.add_argument("--mo-blur", type=float, default=None, help="MO Gaussian blur sigma (default: 0.8)")
-    surf_g.add_argument("--mo-upsample", type=int, default=None, help="MO upsample factor (default: 3)")
-    surf_g.add_argument(
-        "--mo-outline-width",
+        "--opacity",
         type=float,
-        nargs="?",
-        const=5.0,
         default=None,
-        help="MO lobe outline width in px (bare flag = 5.0; 0 = off). Solid surface only.",
+        help="Surface / overlay / ensemble opacity (0-1; default: 0.7 cubes/void, 0.9 NCI)",
     )
-    surf_g.add_argument("--mo-outline-color", default=None, help="MO lobe outline color (hex or named)")
-    surf_g.add_argument("--opacity", type=float, default=None, help="Surface opacity (default: 1.0, >1 boosts)")
     surf_g.add_argument(
         "--surface-style",
-        choices=["solid", "mesh", "contour", "dot"],
         default=None,
+        metavar="STYLE",
         dest="surface_style",
-        help="Surface rendering style: solid (default), mesh (wireframe grid), contour, dot",
+        help="Surface style: banded (default), smooth, flat, schematic (fading dens/ESP rings), mesh, contour, dot",
+    )
+    surf_g.add_argument(
+        "--surface-bands",
+        type=int,
+        default=None,
+        dest="surface_bands",
+        help="Number of shading bands (banded/smooth) or contour rings (stylised dens/ESP); must be >= 2",
+    )
+    surf_g.add_argument(
+        "--surface-gradient-strength",
+        type=float,
+        default=None,
+        dest="surface_gradient_strength",
+        help="Shading contrast strength for surfaces (default: 1.25; 0 = flat, higher = deeper contrast)",
+    )
+    surf_g.add_argument(
+        "--surface-outline-width",
+        type=float,
+        nargs="?",
+        const=2.0,
+        default=None,
+        dest="surface_outline_width",
+        help="Outline width in px across MO, density, ESP, surf, void, pores, and NCI (bare flag = 2.0; 0 = off)",
+    )
+    surf_g.add_argument(
+        "--surface-outline-color",
+        default=None,
+        dest="surface_outline_color",
+        help="Surface outline color (hex or named; default: black)",
+    )
+    surf_g.add_argument(
+        "--surf",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="ATOMS",
+        help="Smooth external molecular surface (bare = all atoms, or selector e.g. '1-138', '84-165')",
+    )
+    surf_g.add_argument("--surf-color", default=None, help="External surface color (hex or named; default: steelblue)")
+    surf_g.add_argument(
+        "--surf-probe", type=float, default=None, help="External surface probe radius in Å (default: 1.4)"
+    )
+    surf_g.add_argument(
+        "--surf-layer",
+        choices=["front", "back"],
+        default=None,
+        help="External surface depth layer: front (default) or back",
+    )
+    surf_g.add_argument(
+        "--surf-opacity",
+        type=float,
+        default=None,
+        help="External molecular surface opacity (0-1; decouples --surf from cube/void opacity)",
+    )
+    surf_g.add_argument(
+        "--void",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="ATOMS",
+        help="3D rolling-ball enclosed internal void surface (bare = all atoms, or host selector e.g. '1-138')",
+    )
+    surf_g.add_argument("--void-color", default=None, help="Internal void surface color (hex or named; default: peru)")
+    surf_g.add_argument(
+        "--void-probe",
+        type=float,
+        default=None,
+        help="Inner rolling-ball probe radius in Å for --void (default: auto)",
+    )
+    surf_g.add_argument(
+        "--void-opacity",
+        type=float,
+        default=None,
+        help="Internal void surface opacity (0-1; decouples --void from --surf / cube opacity)",
     )
     surf_g.add_argument(
         "--hull",
@@ -482,7 +574,7 @@ def main() -> None:
         default=False,
         help="Detect pore cavities and draw inscribed sphere(s)",
     )
-    surf_g.add_argument("--pore-color", default=None, help="Pore sphere color (default: yellow)")
+    surf_g.add_argument("--pore-color", default=None, help="Pore sphere color (default: darkgoldenrod)")
     surf_g.add_argument("--pore-opacity", type=float, default=None, help="Pore sphere opacity (default: 0.5)")
 
     # --- Overlay / ensemble ---
@@ -596,6 +688,16 @@ def main() -> None:
     orient_g = p.add_argument_group("orientation")
     orient_g.add_argument(
         "--orient", action=argparse.BooleanOptionalAction, default=None, help="Auto-orientation (default: on)"
+    )
+    orient_g.add_argument(
+        "--rot",
+        action="append",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Post-orientation camera rotation(s) in degrees, e.g. --rot x:-30 or --rot x:-30,y:20 "
+            "(repeatable; overrides --mo default x:-30 tilt)"
+        ),
     )
     orient_g.add_argument(
         "-I", "--interactive", action="store_true", help="Open in interactive viewer for rotation (see --viewer)"
@@ -1006,11 +1108,15 @@ def main() -> None:
 
     args = p.parse_args()
 
-    # ``--nci`` has an optional selector, so argparse may consume an input
-    # path that follows the bare flag. Preserve the original option ordering.
+    # ``--nci`` and ``--cube-color`` take optional/variable args, so argparse may
+    # consume an input path placed after them. Preserve original option ordering.
     if args.input is None and isinstance(args.nci_detect, str) and Path(args.nci_detect).is_file():
         args.input = args.nci_detect
         args.nci_detect = True
+    if args.input is None and args.cube_color and len(args.cube_color) >= 2 and Path(args.cube_color[-1]).is_file():
+        args.input = args.cube_color.pop()
+    if args.interactive and args.rot:
+        p.error("--rot cannot be combined with -I / --interactive")
 
     from_stdin = not args.input and not sys.stdin.isatty()
     if not args.input and not args.smi and not from_stdin:
@@ -1314,6 +1420,7 @@ def main() -> None:
         "no_hy": args.no_hy,
         "bo": args.bo,
         "orient": args.orient,
+        "rot": args.rot,
         "ts_bonds": _ts_bonds,
         "nci_bonds": _nci_bonds,
         "vdw": True if args.vdw == "" else args.vdw,
@@ -1347,18 +1454,29 @@ def main() -> None:
         "cell_width": args.cell_width,
         "ghost_opacity": args.ghost_opacity,
         "unwrap": args.unwrap,
+        "cube": args.cube,
+        "cube_map": args.cube_map,
+        "cube_color": args.cube_color,
         "mo": args.mo,
         "dens": args.dens,
+        "esp": args.esp,
+        "nci": args.nci_surf,
+        "nci_mode": args.nci_mode,
         "iso": args.iso,
-        "mo_pos_color": args.mo_colors[0] if args.mo_colors else None,
-        "mo_neg_color": args.mo_colors[1] if args.mo_colors else None,
-        "mo_blur": args.mo_blur,
-        "mo_upsample": args.mo_upsample,
-        "mo_outline_width": args.mo_outline_width,
-        "mo_outline_color": args.mo_outline_color,
-        "flat_mo": args.flat_mo,
-        "dens_color": args.dens_color,
         "surface_style": args.surface_style,
+        "surface_bands": args.surface_bands,
+        "surface_gradient_strength": args.surface_gradient_strength,
+        "surface_outline_width": args.surface_outline_width,
+        "surface_outline_color": args.surface_outline_color,
+        "surf": True if args.surf == "" else args.surf,
+        "surf_color": args.surf_color,
+        "surf_probe": args.surf_probe,
+        "surf_layer": args.surf_layer,
+        "surf_opacity": args.surf_opacity,
+        "void": True if args.void == "" else args.void,
+        "void_color": args.void_color,
+        "void_probe": args.void_probe,
+        "void_opacity": args.void_opacity,
         "opacity": args.opacity,
         "overlay": args.overlay,
         "overlay_color": args.overlay_color,
@@ -1387,9 +1505,6 @@ def main() -> None:
         render(
             mol,
             **common,
-            esp=args.esp,
-            nci=args.nci_surf,
-            nci_mode=args.nci_mode,
             output=args.output,
         )
     except (ValueError, FileNotFoundError) as e:

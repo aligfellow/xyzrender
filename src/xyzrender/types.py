@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from xyzrender.contours import SurfaceContours
     from xyzrender.cube import CubeData
     from xyzrender.esp import ESPSurface
+    from xyzrender.mol_surface import MolecularSurface
     from xyzrender.nci import NCIContours
     from xyzrender.parsers import MolData
 
@@ -194,6 +195,10 @@ class SourceFrame:
         """
         if not self.volume_compatible:
             raise ValueError("Source-volume pose was invalidated by non-rigid physical preparation")
+        if len(cube.atoms) == 0:
+            source = np.array([position for _, position in self.atoms], dtype=float)
+            centroid = source.mean(axis=0) if len(source) > 0 else np.zeros(3)
+            return RigidTransform(self.pose.rotation, centroid, self.pose.points(centroid))
         if len(cube.atoms) != len(self.atoms) or any(a[0] != b[0] for a, b in zip(cube.atoms, self.atoms, strict=True)):
             raise ValueError("Surface volume and molecular source must have matching atom identities and order")
         original = np.array([position for _, position in cube.atoms], dtype=float)
@@ -538,19 +543,24 @@ class ScalarLegend(_SharedAppearance):
 # Surface parameter defaults — named constants
 # ---------------------------------------------------------------------------
 
+_DEFAULT_SURFACE_OPACITY: float = 0.7
 _DEFAULT_MO_ISOVALUE: float = 0.05
 _DEFAULT_MO_POS_COLOR: str = "steelblue"
 _DEFAULT_MO_NEG_COLOR: str = "maroon"
-_DEFAULT_MO_BLUR_SIGMA: float = 0.8  # Gaussian sigma in 2D grid cells
-_DEFAULT_MO_UPSAMPLE_FACTOR: int = 3  # upsampling multiplier (80→240 grid)
 
 _DEFAULT_DENS_ISOVALUE: float = 0.001
 _DEFAULT_DENS_COLOR: str = "steelblue"
 
 _DEFAULT_ESP_ISOVALUE: float = 0.001
 
+_DEFAULT_SURF_COLOR: str = "steelblue"
+_DEFAULT_SURF_PROBE: float = 1.4
+_DEFAULT_SURF_LAYER: str = "front"
+_DEFAULT_VOID_COLOR: str = "peru"
+
 _DEFAULT_NCI_ISOVALUE: float = 0.3
-_DEFAULT_NCI_MODE: str = "avg"
+_DEFAULT_NCI_MODE: str = "mapped"
+_DEFAULT_NCI_OPACITY: float = 0.9
 
 
 # ---------------------------------------------------------------------------
@@ -570,20 +580,11 @@ class MOParams:
         Color for the positive-phase lobe (hex or CSS4 name).
     neg_color:
         Color for the negative-phase lobe (hex or CSS4 name).
-    blur_sigma:
-        Gaussian blur sigma in 2D grid-cell units; zero disables smoothing.
-    upsample_factor:
-        Integer upsampling multiplier applied to the 2D projection grid.
-    flat:
-        Render lobes as flat-filled shapes (no depth shading).
     """
 
     isovalue: float = _DEFAULT_MO_ISOVALUE
     pos_color: str = _DEFAULT_MO_POS_COLOR
     neg_color: str = _DEFAULT_MO_NEG_COLOR
-    blur_sigma: float = _DEFAULT_MO_BLUR_SIGMA
-    upsample_factor: int = _DEFAULT_MO_UPSAMPLE_FACTOR
-    flat: bool = False
 
 
 @dataclass
@@ -604,15 +605,54 @@ class DensParams:
 
 @dataclass
 class ESPParams:
-    """Parameters for electrostatic potential (ESP) surface rendering.
+    """Parameters for scalar-mapped cube isosurface rendering (``--esp`` / ``--cube-map``).
 
     Parameters
     ----------
     isovalue:
-        Isovalue of the density isosurface onto which ESP is mapped.
+        Isovalue of the surface cube onto which the property cube is mapped.
+    palette:
+        Optional default colormap palette when ``cfg.cmap_palette`` is unset
+        (``None`` falls back to ``DEFAULT_ESP_PALETTE``).
     """
 
     isovalue: float = _DEFAULT_ESP_ISOVALUE
+    palette: str | None = None
+
+
+@dataclass(frozen=True)
+class SurfParams:
+    """Parameters for smooth external molecular surface rendering (``--surf``)."""
+
+    indices: tuple[int, ...] | None = None  # 0-indexed node IDs, or None for all real atoms
+    color: str = _DEFAULT_SURF_COLOR
+    probe: float = _DEFAULT_SURF_PROBE
+    layer: str | None = None  # None = auto ("front" small mol, "back" protein)
+    opacity: float | None = None  # None = inherit surf_opacity / surface_opacity / default
+    outline_width: float | None = None  # None = inherit surface_outline_width; 0.0 = explicit off
+    outline_color: str | None = None  # None = inherit surface_outline_color
+
+
+@dataclass(frozen=True)
+class VoidParams:
+    """Parameters for 3D rolling-ball enclosed void surface rendering (``--void``).
+
+    ``probe`` is always the inner rolling probe radius (Å; ``None`` = auto),
+    ``probe_out`` is always the outer window-sealing probe radius (Å; ``None``
+    = auto minimax bottleneck), and ``trim`` is the open-window frontier trim
+    (Å; ``None`` = auto).
+    """
+
+    indices: tuple[int, ...] | None = None  # 0-indexed host node IDs, or None for all real atoms
+    color: str = _DEFAULT_VOID_COLOR
+    probe: float | None = None  # inner rolling probe radius (Å); None = auto
+    probe_out: float | None = None  # outer window-sealing probe (Å); None = auto minimax
+    trim: float | None = None  # frontier trim at open windows (Å); None = auto
+    min_volume: float = 4.0  # minimum cavity volume noise floor (Å³)
+    grid_n: int = 48  # base grid resolution along longest axis
+    opacity: float | None = None  # None = inherit void_opacity / surface_opacity / default
+    outline_width: float | None = None  # None = inherit surface_outline_width; 0.0 = explicit off
+    outline_color: str | None = None  # None = inherit surface_outline_color
 
 
 @dataclass
@@ -627,8 +667,8 @@ class NCIParams:
         Fallback fill color when ``color_mode`` is ``'uniform'`` (hex or CSS4 name).
     color_mode:
         How to assign colors to each NCI lobe:
-        ``'avg'`` uses the average sign(lambda2)*rho value per lobe,
-        ``'pixel'`` maps per-pixel values (raster PNG),
+        ``'mapped'`` (default) maps per-point sign(lambda2)*rho pure-SVG vector bands,
+        ``'avg'`` uses the mean sign(lambda2)*rho value per lobe,
         ``'uniform'`` uses ``color`` for every lobe.
     dens_cutoff:
         Optional density magnitude cutoff; voxels with density magnitude (abs(rho)) above this are
@@ -638,7 +678,7 @@ class NCIParams:
 
     isovalue: float = _DEFAULT_NCI_ISOVALUE
     color: str = "forestgreen"
-    color_mode: str = "avg"
+    color_mode: str = _DEFAULT_NCI_MODE
     dens_cutoff: float | None = None
 
 
@@ -764,14 +804,25 @@ class RenderConfig:
     fixed_center: tuple[float, float] | None = None  # fixed XY center (disables auto-center)
     color_overrides: dict[str, str] | None = None  # element symbol → hex color
     mol_color: str | None = None  # flat color for all atoms + bonds (overrides CPK; highlight paints on top)
-    # Surface rendering (MO / density / ESP / NCI share one opacity)
+    # Surface rendering (shared styling; per-layer opacities optional when surfaces coexist)
     mo_contours: SurfaceContours | None = None
     dens_contours: SurfaceContours | None = None
     esp_surface: ESPSurface | None = None
     nci_contours: NCIContours | None = None
-    surface_opacity: float = 1.0
-    flat_mo: bool = False
-    surface_style: str = "solid"  # "solid" | "mesh" | "contour" | "dot"
+    mol_surfaces: list[MolecularSurface] = field(default_factory=list)
+    surface_opacity: float | None = None  # None = per-wrapper default (0.7 cubes/void/small-mol surf, nci_opacity NCI)
+    surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "schematic" | "mesh" | "contour" | "dot"
+    surface_bands: int | None = None  # optional override for shaded bands / stylised contour ring count
+    surface_gradient_strength: float = 1.25  # contrast range for shaded surface gradients (0 = flat)
+    surface_outline_width: float = 0.0  # 0 = no outline (MO, density, ESP, pores, NCI, surf, void)
+    surface_outline_color: str = "#000000"
+    surf_color: str = _DEFAULT_SURF_COLOR
+    surf_probe: float = _DEFAULT_SURF_PROBE
+    surf_layer: str | None = None  # None = auto ("front" small mol, "back" protein)
+    surf_opacity: float | None = None  # None = auto (0.3 protein, 0.7 small mol; inherits surface_opacity if sole surf)
+    void_color: str = _DEFAULT_VOID_COLOR
+    void_probe: float | None = None
+    void_opacity: float | None = None  # None = inherits surface_opacity if no cube active, else 0.7
     # Annotations and measurements
     annotations: list[Annotation] = field(default_factory=list)
     show_indices: bool = False
@@ -796,14 +847,11 @@ class RenderConfig:
     mo_isovalue: float = _DEFAULT_MO_ISOVALUE
     mo_pos_color: str = _DEFAULT_MO_POS_COLOR
     mo_neg_color: str = _DEFAULT_MO_NEG_COLOR
-    mo_blur_sigma: float = _DEFAULT_MO_BLUR_SIGMA
-    mo_upsample_factor: int = _DEFAULT_MO_UPSAMPLE_FACTOR
-    mo_outline_width: float = 0.0  # 0 = no outline (solid surface mode only)
-    mo_outline_color: str = "#000000"
     dens_isovalue: float = _DEFAULT_DENS_ISOVALUE
     dens_color: str = _DEFAULT_DENS_COLOR
     nci_isovalue: float = _DEFAULT_NCI_ISOVALUE
     nci_mode: str = _DEFAULT_NCI_MODE
+    nci_opacity: float = _DEFAULT_NCI_OPACITY
     # Highlight (atom group coloring)
     highlight_groups: list[HighlightGroup] = field(default_factory=list)
     highlight_colors: list[str] = field(
@@ -870,7 +918,7 @@ class RenderConfig:
     hull_edge_width_ratio: float = 0.4  # stroke width = bond_width * this
     pore_spheres: bool = False  # draw inscribed sphere at each pore centroid
     pore_sphere_opacity: float = 0.5
-    pore_sphere_color: str = "#f0d060"  # warm yellow default
+    pore_sphere_color: str = "darkgoldenrod"  # warm antique gold default
     # Pore geometry: node-ID lists per pore (for hull drawing).
     pore_node_ids: list[list[int]] | None = None
     # Pore sphere placement: true centroid + radius from coarse-grained detection.
