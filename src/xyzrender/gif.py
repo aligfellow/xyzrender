@@ -36,8 +36,8 @@ from xyzrender.renderer import (
     drawing_scene,
     scene_bounds,
 )
-from xyzrender.surfaces import BoundSurface, bind_surface, recompute_surface, surface_rotation_bounds
-from xyzrender.types import BOND_APPEARANCE, Molecule, PreparedScene
+from xyzrender.surfaces import BoundSurface, bind_surface, prime_surface_rotation_bounds, recompute_surface
+from xyzrender.types import BOND_APPEARANCE, Molecule, PreparedScene, SurfParams, VoidParams
 from xyzrender.utils import RigidTransform
 from xyzrender.utils import axis_angle_matrix as _axis_angle_matrix
 
@@ -149,7 +149,7 @@ def _transform_frames(
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     import networkx as nx
     from xyzgraph.nci import NCIAnalyzer
@@ -263,11 +263,11 @@ def _render_label_header(
     label_color: str,
 ) -> bytes:
     """Rasterize the static frequency header overlay once per unique layout."""
-    import cairosvg
+    from xyzrender.export import FONT_SANS, svg_to_png_exact
 
     text_attrs = (
         f'x="50%" y="{label_top:.1f}" '
-        'font-family="sans-serif" '
+        f'font-family="{FONT_SANS}" '
         f'font-size="{font_size}px" text-anchor="middle" dominant-baseline="hanging"'
     )
     label_text = escape(label)
@@ -277,11 +277,7 @@ def _render_label_header(
         f'stroke-width="{stroke_width}" stroke-linejoin="round">{label_text}</text>'
         f'<text {text_attrs} fill="{label_color}">{label_text}</text></svg>'
     )
-    return cairosvg.svg2png(
-        bytestring=label_svg.encode(),
-        output_width=width,
-        output_height=header_height,
-    )
+    return svg_to_png_exact(label_svg, width, header_height)
 
 
 def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes:
@@ -668,8 +664,8 @@ def _render_rotation_gif(
     # Cube-invariant work remains shared; each worker computes its contours once.
     surface_caches = tuple({} for _ in surfaces)
     for surface, cache in zip(surfaces, surface_caches, strict=True):
-        recompute_surface(surface, graph, copy.copy(config), cache)
-    extra_bounds = surface_rotation_bounds(surfaces, pivot, surface_caches)
+        recompute_surface(surface, graph, config, cache, prime_only=True, legend=scene.legend)
+    extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches)
     worker = partial(
         _render_rot_frame,
         scene=drawing_scene(graph, config, scene.legend),
@@ -985,14 +981,11 @@ def _render_rot_frame(
     surface_caches: tuple[dict, ...],
     spool_dir: str,
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
-    """Prepare one owned rotation task; parent inputs are never restored/reset."""
+    """Prepare one owned rotation task; worker-shared inputs are never mutated."""
     idx, angle = idx_angle
-    frame_cfg = copy.copy(scene.config)
-    frame_cfg.cell_data = copy.deepcopy(scene.config.cell_data)
-    scene = DrawingScene(scene.graph, frame_cfg, scene.legend)
     return _prepare_frame(
         idx,
-        scene,
+        copy.deepcopy(scene),
         spool_dir=spool_dir,
         rotation_axis=rotation_axis,
         angle=angle,
@@ -1003,14 +996,13 @@ def _render_rot_frame(
 
 
 def _collect_jobs(pool, worker, items, total: int):
-    """Collect small indexed results, preserving process or stdin isolation."""
+    """Collect small indexed results, preserving process or inline isolation."""
     from concurrent.futures import as_completed
 
     results: list = [None] * total
     if pool is None:
         for completed, item in enumerate(items, 1):
-            owned_worker, owned_item = copy.deepcopy((worker, item))
-            idx, value = owned_worker(owned_item)
+            idx, value = worker(copy.deepcopy(item))
             results[idx] = value
             _progress(completed, total)
     else:
@@ -1020,6 +1012,20 @@ def _collect_jobs(pool, worker, items, total: int):
             results[idx] = value
             _progress(completed, total)
     return results
+
+
+_POOL_WORKER_FN: Callable | None = None
+
+
+def _init_pool_worker(fn: Callable | None) -> None:
+    """Install the per-pool phase-1 frame worker once so CubeData weakref caches persist across frames."""
+    global _POOL_WORKER_FN  # noqa: PLW0603
+    _POOL_WORKER_FN = fn
+
+
+def _run_pool_worker(item):
+    assert _POOL_WORKER_FN is not None
+    return _POOL_WORKER_FN(item)
 
 
 def _parallel_render(
@@ -1034,24 +1040,37 @@ def _parallel_render(
     """Spool prepared scenes, fit their footprints, then paint with one pool.
 
     Preparation returns only bounds; graph/contour payloads stay in temporary
-    files until their paint task consumes them. Both phases propagate worker
-    failures and complete before the call-owned spool directory is removed.
+    files until their paint task consumes them. Installing *worker* via the pool
+    initializer avoids re-pickling cube grids on every frame and keeps per-worker
+    weakref cube caches warm across frames on both ``fork`` and ``spawn``.
     """
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
+    start_method = multiprocessing.get_start_method()
     main_path = getattr(sys.modules["__main__"], "__file__", None)
-    inline = (
-        multiprocessing.get_start_method() in ("spawn", "forkserver") and main_path and not Path(main_path).is_file()
-    )
+    inline = start_method in ("spawn", "forkserver") and main_path and not Path(main_path).is_file()
+    n_workers = min(total, multiprocessing.cpu_count()) or 1
     with TemporaryDirectory(prefix="xyzrender-frames-") as spool_dir:
-        pool = None if inline else ProcessPoolExecutor(max_workers=min(total, multiprocessing.cpu_count()) or 1)
+        bound_worker = partial(worker, spool_dir=spool_dir)
+        pool = (
+            None
+            if inline
+            else ProcessPoolExecutor(
+                max_workers=n_workers,
+                initializer=_init_pool_worker,
+                initargs=(bound_worker,),
+            )
+        )
+        prev_worker = _POOL_WORKER_FN
+        _init_pool_worker(bound_worker)
         try:
-            bounds = _collect_jobs(pool, partial(worker, spool_dir=spool_dir), items, total)
+            bounds = _collect_jobs(pool, bound_worker if pool is None else _run_pool_worker, items, total)
             span, center_xy = animation_viewport(bounds, center, extra_bounds=extra_bounds)
             painter = partial(_paint_frame, spool_dir=spool_dir, span=span, center=center_xy, frame_label=frame_label)
             return _collect_jobs(pool, painter, range(total), total)
         finally:
+            _init_pool_worker(prev_worker)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
 
@@ -1093,9 +1112,11 @@ def _prepare_frame(
     if rotation_axis is not None and angle is not None:
         pose = RigidTransform(_axis_angle_matrix(rotation_axis, angle), rotation_center, rotation_center)
         apply_frame_pose(scene, pose)
+    if any(isinstance(s.params, (SurfParams, VoidParams)) for s in surfaces):
+        scene.config.mol_surfaces = []
     for surface, cache in zip(surfaces, surface_caches, strict=True):
         moved = surface if pose is None else replace(surface, pose=surface.pose.then(pose))
-        recompute_surface(moved, scene.graph, scene.config, cache)
+        recompute_surface(moved, scene.graph, scene.config, cache, legend=scene.legend)
     bounds = scene_bounds(scene, rotation_axis=rotation_axis, rotation_center=rotation_center)
     with (Path(spool_dir) / f"{idx}.pickle").open("wb") as target:
         pickle.dump(scene, target, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1111,23 +1132,22 @@ def _render_diffuse_frame(
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
     """Move fixed appearance, changing only declared diffuse bond opacity."""
     idx, frame, angle = idx_frame_angle
-    graph, config = scene.graph, scene.config
+    scene = copy.deepcopy(scene)
+    graph, frame_config = scene.graph, scene.config
     positions = np.asarray(frame["positions"], dtype=float)
     for node, position in zip(graph, positions, strict=True):
         graph.nodes[node]["position"] = tuple(position)
-    frame_config = copy.copy(config)
-    frame_config.cell_data = copy.deepcopy(config.cell_data)
     opacities = frame["bond_opacities"]
     for first, second, edge in graph.edges(data=True):
         opacity = opacities.get((first, second))
         if opacity is not None:
             bond = edge[BOND_APPEARANCE]
             edge[BOND_APPEARANCE] = replace(bond, opacity=min(bond.opacity, opacity))
-    if "hull_opacity_factor" in frame and config.show_convex_hull:
-        frame_config.hull_opacity = config.hull_opacity * frame["hull_opacity_factor"]
+    if "hull_opacity_factor" in frame and frame_config.show_convex_hull:
+        frame_config.hull_opacity = frame_config.hull_opacity * frame["hull_opacity_factor"]
     return _prepare_frame(
         idx,
-        DrawingScene(graph, frame_config, scene.legend),
+        scene,
         rotation_axis=rotation_axis,
         spool_dir=spool_dir,
         angle=angle,
@@ -1152,8 +1172,9 @@ def _render_traj_frame(
         from xyzgraph.nci import build_nci_graph
 
     idx, frame, angle = idx_frame_angle
-    # Use per-frame graph when available (trj_bonds mode), otherwise shared graph.
-    graph = frame.get("graph", graph)
+    # Use per-frame graph when available (trj_bonds mode), otherwise an owned copy of shared graph.
+    graph = copy.deepcopy(frame["graph"]) if "graph" in frame else copy.deepcopy(graph)
+    config = copy.deepcopy(config)
     positions = frame["positions"]
     for i, (x, y, z) in enumerate(positions):
         graph.nodes[i]["position"] = (float(x), float(y), float(z))
@@ -1260,7 +1281,23 @@ def _stitch_gif(pngs: list[bytes], output: str, fps: int) -> None:
         msg = "GIF generation requires Pillow"
         raise ImportError(msg) from None
 
-    images = (Image.open(BytesIO(png_data)).convert("RGBA") for png_data in pngs)
+    if not pngs:
+        msg = "Cannot write GIF: no frames were rendered"
+        raise ValueError(msg)
+
     duration = int(1000 / fps)
     logger.debug("Stitching %d frames at %d fps (%d ms/frame)", len(pngs), fps, duration)
-    next(images).save(output, save_all=True, append_images=images, duration=duration, loop=0, disposal=2)
+
+    def _rgba_frame(png_data: bytes):
+        with Image.open(BytesIO(png_data)) as im:
+            return im.convert("RGBA")
+
+    with _rgba_frame(pngs[0]) as first_rgba:
+        first_rgba.save(
+            output,
+            save_all=True,
+            append_images=(_rgba_frame(p) for p in pngs[1:]),
+            duration=duration,
+            loop=0,
+            disposal=2,
+        )
