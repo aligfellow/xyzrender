@@ -151,8 +151,6 @@ class Color:
 # Named color resolution
 # ---------------------------------------------------------------------------
 
-_NAMED_COLORS: dict[str, str] | None = None
-
 
 @lru_cache(maxsize=1024)
 def _parse_color_str(color: str) -> Color:
@@ -160,14 +158,12 @@ def _parse_color_str(color: str) -> Color:
     return Color.from_hex(resolve_color(color))
 
 
+@lru_cache(maxsize=1)
 def _load_named_colors() -> dict[str, str]:
     """Load CSS4 named colors from bundled JSON (cached on first call)."""
-    global _NAMED_COLORS  # noqa: PLW0603
-    if _NAMED_COLORS is None:
-        path = Path(__file__).parent / "presets" / "named_colors.json"
-        with path.open() as f:
-            _NAMED_COLORS = json.load(f)
-    return _NAMED_COLORS
+    path = Path(__file__).parent / "presets" / "named_colors.json"
+    with path.open() as f:
+        return json.load(f)
 
 
 def resolve_color(color: str) -> str:
@@ -394,6 +390,11 @@ PALETTES: dict[str, list[Color]] = {
         Color.from_str("#3c6d56"),
         Color.from_str("#144d62"),
         Color.from_str("#011a59"),
+    ],
+    "nci": [
+        Color.from_str("midnightblue"),  # strong attractive (H-bond)
+        Color.from_str("limegreen"),  # weak / vdW contact
+        Color.from_str("maroon"),  # steric repulsion
     ],
 }
 

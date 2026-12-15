@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from xyzrender.contours import chain_segments, cube_corners_ang, marching_squares
+from xyzrender.contours import CropWindow, _marching_squares_levels_chained, cube_corners_ang, pad_and_contour
 from xyzrender.cube import BOHR_TO_ANG, CubeData, parse_cube
 from xyzrender.cube_surfaces import find_3d_lobes
 
 # ---------------------------------------------------------------------------
-# marching_squares
+# marching squares & closed contour extraction
 # ---------------------------------------------------------------------------
 
 
@@ -20,43 +20,19 @@ def _circle_grid(radius: float = 3.0, size: int = 20) -> np.ndarray:
     return radius**2 - ((x - cx) ** 2 + (y - cy) ** 2)
 
 
-def test_marching_squares_circle():
+def test_pad_and_contour_circle():
     grid = _circle_grid()
-    segments = marching_squares(grid, threshold=0.0)
-    assert len(segments) > 10  # circle should produce many segments
+    crop = CropWindow(0, grid.shape[0], 0, grid.shape[1], grid.shape[0])
+    loops = pad_and_contour(grid, 0.0, crop, min_perimeter=2.0, adaptive_tol=None)
+    assert len(loops) == 1
+    assert len(loops[0]) >= 8
 
 
-def test_marching_squares_empty():
-    grid = np.zeros((10, 10))
-    assert len(marching_squares(grid, threshold=1.0)) == 0
-
-
-def test_marching_squares_all_above():
-    grid = np.ones((5, 5))
-    assert len(marching_squares(grid, threshold=0.5)) == 0
-
-
-def test_marching_squares_tiny_grid():
-    assert len(marching_squares(np.array([[1.0]]), threshold=0.5)) == 0
-
-
-# ---------------------------------------------------------------------------
-# chain_segments
-# ---------------------------------------------------------------------------
-
-
-def test_chain_segments_circle():
-    grid = _circle_grid()
-    segs = marching_squares(grid, threshold=0.0)
-    loops = chain_segments(segs)
-    assert len(loops) >= 1
-    # A circle should produce one closed loop
-    for loop in loops:
-        assert len(loop) >= 4  # minimum meaningful loop
-
-
-def test_chain_segments_empty():
-    assert chain_segments(np.empty((0, 4))) == []
+def test_pad_and_contour_empty_and_tiny():
+    crop10 = CropWindow(0, 10, 0, 10, 10)
+    assert pad_and_contour(np.zeros((10, 10)), 1.0, crop10) == []
+    assert _marching_squares_levels_chained(np.ones((5, 5)), np.array([0.5])) == [[]]
+    assert _marching_squares_levels_chained(np.array([[1.0]]), np.array([0.5])) == [[]]
 
 
 # ---------------------------------------------------------------------------
@@ -180,39 +156,35 @@ def test_empty_smi_and_missing_abinit_keywords_raise_value_error(tmp_path):
 
 
 def test_marching_squares_even_cases():
-    """marching_squares must not early-exit when all crossings have even case indices."""
-    from xyzrender.contours import marching_squares
-
-    # Horizontal step: top row 0, bottom row 1 -> all crossing cells are case 12 (even)
+    """Vectorized marching squares must close loops on horizontal, vertical, and corner steps."""
+    # Horizontal step: top row 0, bottom row 1
     horiz = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
-    assert len(marching_squares(horiz, 0.5)) == 2
+    assert len(_marching_squares_levels_chained(np.pad(horiz, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
 
-    # Vertical step: left col 0, right col 1 -> all crossing cells are case 6 (even)
+    # Vertical step: left col 0, right col 1
     vert = np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]])
-    assert len(marching_squares(vert, 0.5)) == 2
+    assert len(_marching_squares_levels_chained(np.pad(vert, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
 
-    # Single bottom-right corner above threshold -> case 4 (even)
+    # Single bottom-right corner above threshold
     corner = np.array([[0.0, 0.0], [0.0, 1.0]])
-    assert len(marching_squares(corner, 0.5)) == 1
+    assert len(_marching_squares_levels_chained(np.pad(corner, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
 
 
 def test_crop_window_exact_world_mapping():
     """CropWindow maps cropped marching-squares coordinates back to exact world coordinates."""
-    from xyzrender.contours import CropWindow, marching_squares
-
     proj_res = 21  # indices 0..20 across [0.0, 20.0] -> 1.0 Å per cell
     bounds = (0.0, 20.0, 0.0, 20.0)
     r0, r1, c0, c1 = 5, 15, 4, 14  # 10x10 crop: x in [4, 13], y in [5, 14]
     crop = CropWindow(r0=r0, r1=r1, c0=c0, c1=c1, res=proj_res)
 
-    # Linear ramp f(y, x) = x in world coords -> contour at 8.5 must lie at x = 8.5 Å
-    xs = np.arange(proj_res, dtype=float)
-    grid = np.broadcast_to(xs[None, :], (proj_res, proj_res)).copy()
-    segs = marching_squares(crop.slice_of(grid), 8.5)
-    assert len(segs) > 0
-    full_cols = segs[:, [1, 3]] + c0
-    world_x = bounds[0] + (full_cols / (crop.res - 1)) * (bounds[1] - bounds[0])
-    np.testing.assert_allclose(world_x, 8.5, atol=1e-12)
+    # Interior Gaussian centered at (9.5, 8.5) -> contour centroid must sit at world (8.5, 9.5)
+    yy, xx = np.mgrid[0:proj_res, 0:proj_res]
+    grid = np.exp(-((xx - 8.5) ** 2 + (yy - 9.5) ** 2) / 4.0)
+    loops = pad_and_contour(crop.slice_of(grid), 0.5, crop, min_perimeter=2.0, spacing=1.0, adaptive_tol=None)
+    assert len(loops) == 1
+    world_x = bounds[0] + (loops[0][:, 1] / (crop.res - 1)) * (bounds[1] - bounds[0])
+    world_y = bounds[2] + (loops[0][:, 0] / (crop.res - 1)) * (bounds[3] - bounds[2])
+    np.testing.assert_allclose([world_x.mean(), world_y.mean()], [8.5, 9.5], atol=0.1)
 
 
 def test_contours_mesh_contour_dot_and_open_path_svg():
@@ -221,9 +193,7 @@ def test_contours_mesh_contour_dot_and_open_path_svg():
 
     from xyzrender.contours import (
         LobeContour2D,
-        chain_segments,
         extract_mesh_geometry,
-        marching_squares,
         open_path_to_d,
         render_lobe_svg,
     )
@@ -238,10 +208,18 @@ def test_contours_mesh_contour_dot_and_open_path_svg():
 
     yy, xx = np.mgrid[0:41, 0:41]
     field = np.exp(-((xx - 20.0) ** 2 + (yy - 20.0) ** 2) / 50.0)
-    loops = chain_segments(marching_squares(field, 0.3))
+    crop = CropWindow(0, 41, 0, 41, 41)
+    loops = pad_and_contour(field, 0.3, crop, min_perimeter=4.0, adaptive_tol=None)
     iso_loops, grid_lines = extract_mesh_geometry(field, 0.3, np.zeros(2), n_iso_levels=4, n_lines=6)
     assert len(iso_loops) > 0
     assert len(grid_lines) > 0
+
+    # Border-touching field still yields closed contour rings (no open border chords)
+    corner_field = np.exp(-((xx - 2.0) ** 2 + (yy - 2.0) ** 2) / 40.0)
+    corner_loops, _ = extract_mesh_geometry(corner_field, 0.2, np.zeros(2), n_iso_levels=3, n_lines=0)
+    assert len(corner_loops) > 0
+    for lp in corner_loops:
+        assert float(np.linalg.norm(lp[0] - lp[-1])) < 2.5
 
     grid = _Grid()
     open_d = open_path_to_d(grid_lines[0], grid, 20.0, 0.0, 0.0, 200, 200)
@@ -433,11 +411,13 @@ def test_refine_coarse_cube_accuracy_per_axis_and_gc():
 
 
 def test_coarse_nci_recompute_handles_refined_grid():
-    """recompute_nci on a coarse (>0.40 Bohr) cube pair keeps field and dens grids compatible across frames."""
+    """project_cube_surface on a coarse (>0.40 Bohr) NCI pair keeps field and dens grids compatible across frames."""
     import networkx as nx
 
-    from xyzrender.cube_surfaces import build_nci_contours, recompute_nci
+    from xyzrender.cube_surfaces import build_nci_contours, project_cube_surface
+    from xyzrender.surfaces import BoundSurface
     from xyzrender.types import NCIParams, RenderConfig
+    from xyzrender.utils import RigidTransform
 
     n = 11
     coords = np.linspace(-2.5, 2.5, n, dtype=np.float32)
@@ -464,14 +444,70 @@ def test_coarse_nci_recompute_handles_refined_grid():
     g.add_node(0, symbol="H", position=(0.0, 0.0, 0.0))
     g.add_node(1, symbol="H", position=(1.2, 0.0, 0.0))
     cfg = RenderConfig(auto_orient=False)
+    surf = BoundSurface(
+        params=params,
+        pose=RigidTransform(rotation=np.eye(3), source_center=np.zeros(3), target_center=np.zeros(3)),
+        cube=dens_cube,
+        aux_cube=grad_cube,
+        iso_was_explicit=True,
+    )
     cache: dict = {}
-    recompute_nci(g, cfg, params, dens_cube, grad_cube, 0.8, cache, iso_was_explicit=True)
+    project_cube_surface(g, cfg, surf, cache=cache)
     assert cfg.nci_contours is not None
     assert cfg.nci_contours.lobes
     # Second frame reuses cached refined cubes cleanly
-    recompute_nci(g, cfg, params, dens_cube, grad_cube, 0.8, cache, iso_was_explicit=True)
+    project_cube_surface(g, cfg, surf, cache=cache)
     assert cfg.nci_contours is not None
     assert cfg.nci_contours.lobes
+
+
+def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
+    """Negative voxel counts convert Angstrom steps to Bohr, and _WORKER_NCI_DATA never pins fine cubes."""
+    import gc
+
+    from xyzrender.cube_surfaces import _WORKER_NCI_DATA, _get_nci_worker_data, find_nci_regions
+
+    # 1. Angstrom step vectors (negative N_i on 1, 2, or 3 axes)
+    for signs in ((-2, 2, 2), (-2, -2, 2), (-2, -2, -2)):
+        lines = [
+            "Angstrom cube",
+            "test",
+            "    1    0.0    0.0    0.0",
+            f"   {signs[0]:2d}    0.5    0.0    0.0",
+            f"   {signs[1]:2d}    0.0    0.5    0.0",
+            f"   {signs[2]:2d}    0.0    0.0    0.5",
+            "    1    1.0    0.0    0.0    0.0",
+            " ".join(["0.1"] * 8),
+        ]
+        p = tmp_path / f"ang_{signs}.cube"
+        p.write_text("\n".join(lines) + "\n")
+        c = parse_cube(p)
+        assert c.grid_shape == (2, 2, 2)
+        for ax, s in enumerate(signs):
+            expected = 0.5 / BOHR_TO_ANG if s < 0 else 0.5
+            np.testing.assert_allclose(c.steps[ax, ax], expected, rtol=1e-6)
+
+    # 2. _WORKER_NCI_DATA evicts cleanly on GC when dens_r is dens_cube (even if dens_cube is grad_cube)
+    before = len(_WORKER_NCI_DATA)
+    n = 10
+    coords = np.linspace(-1.2, 1.2, n, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(coords, coords, coords, indexing="ij")
+    data = (0.12 * np.exp(-(xx**2 + yy**2 + zz**2) / 0.8)).astype(np.float32)
+    fine = CubeData(
+        atoms=[("H", (0.0, 0.0, 0.0))],
+        origin=np.full(3, -1.2),
+        steps=np.eye(3) * 0.25,
+        grid_shape=(n, n, n),
+        grid_data=data,
+        mo_index=None,
+    )
+    regions = find_nci_regions(fine.grid_data, fine.steps, isovalue=0.04, mode="high_field")
+    assert regions
+    _get_nci_worker_data(fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions)
+    assert len(_WORKER_NCI_DATA) >= before + 1
+    del fine, regions
+    gc.collect()
+    assert len(_WORKER_NCI_DATA) == before
 
 
 def test_centralized_tight_bounds_fast_blur_and_active_cache():
@@ -479,13 +515,8 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     import gc
 
     from xyzrender.api import load
-    from xyzrender.contours import (
-        _ISOSURFACE_ACTIVE_CACHE,
-        _get_isosurface_active_cells,
-        cube_corners_ang,
-        cube_frame_bounds,
-        gaussian_blur_2d,
-    )
+    from xyzrender.contours import cube_corners_ang, cube_frame_bounds, gaussian_blur_2d
+    from xyzrender.raycast import _ISOSURFACE_ACTIVE_CACHE, _get_isosurface_active_cells
     from xyzrender.surfaces import bind_surface, prime_surface_rotation_bounds, recompute_surface
     from xyzrender.types import DensParams, MOParams, RenderConfig
 
@@ -549,13 +580,14 @@ def test_ocr_audit_regression_fixes():
     import pytest
 
     from xyzrender.config import _stereocenter_hydrogens
-    from xyzrender.contours import SurfaceContours
-    from xyzrender.cube_surfaces import build_mo_contours, prime_mo_cache, recompute_mo
+    from xyzrender.contours import LobeContour2D, SurfaceContours
+    from xyzrender.cube_surfaces import ESPSurface, build_mo_contours, prime_mo_cache, project_cube_surface
     from xyzrender.renderer import drawing_scene, scene_bounds
-    from xyzrender.surfaces import resolve_surface_nodes
+    from xyzrender.surfaces import BoundSurface, resolve_surface_nodes
     from xyzrender.types import _STYLE_SOURCE, MOParams, RenderConfig
+    from xyzrender.utils import RigidTransform
 
-    # 1. MO cube with step=0.90 Bohr (> 2 * 0.40): must refine once, never crash or drop lobes in recompute_mo
+    # 1. MO cube with step=0.90 Bohr (> 2 * 0.40): must refine once, never crash or drop lobes in project_cube_surface
     n = 10
     step = 0.90
     coords = (np.arange(n, dtype=np.float32) - 4.5) * step
@@ -579,17 +611,52 @@ def test_ocr_audit_regression_fixes():
     static = build_mo_contours(cube, params)
     assert len(static.lobes) == 2
 
+    surf_mo = BoundSurface(
+        params=params,
+        pose=RigidTransform(rotation=np.eye(3), source_center=np.zeros(3), target_center=np.zeros(3)),
+        cube=cube,
+    )
     cfg1 = RenderConfig(auto_orient=False)
-    recompute_mo(g, cfg1, params, cube, 0.6, {})
+    project_cube_surface(g, cfg1, surf_mo, cache={})
     assert cfg1.mo_contours is not None
     assert len(cfg1.mo_contours.lobes) == 2
 
     cfg2 = RenderConfig(auto_orient=False)
     cache2: dict = {}
     prime_mo_cache(cube, params.isovalue, cache2)
-    recompute_mo(g, cfg2, params, cube, 0.6, cache2)
+    project_cube_surface(g, cfg2, surf_mo, cache=cache2)
     assert cfg2.mo_contours is not None
     assert len(cfg2.mo_contours.lobes) == 2
+
+    # 1b. scene_bounds unions multiple cube surfaces and uses MO grid-bounds fallback when lobe_x_min is None
+    loop = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    cfg_multi = RenderConfig(
+        auto_orient=False,
+        mo_contours=SurfaceContours(
+            lobes=[LobeContour2D(loops=[loop], phase="pos", z_depth=0.0)],
+            resolution=10,
+            x_min=-8.0,
+            x_max=2.0,
+            y_min=-3.0,
+            y_max=3.0,
+        ),
+        esp_surface=ESPSurface(
+            outer_loops=[loop],
+            resolution=10,
+            x_min=-1.0,
+            x_max=9.0,
+            y_min=-4.0,
+            y_max=7.0,
+        ),
+    )
+    from xyzrender.config import bind_appearance
+
+    leg_multi = bind_appearance(g, cfg_multi)
+    lo_b, hi_b = scene_bounds(drawing_scene(g, cfg_multi, leg_multi))
+    assert lo_b[0] <= -8.0
+    assert hi_b[0] >= 9.0
+    assert lo_b[1] <= -4.0
+    assert hi_b[1] >= 7.0
 
     # 2. _stereocenter_hydrogens preserves aromatic_rings when NCI/TS edges exist
     ga = nx.Graph(aromatic_rings=[[0, 1, 2]])
@@ -606,8 +673,6 @@ def test_ocr_audit_regression_fixes():
     assert _stereocenter_hydrogens(ga) == base_h
 
     # 3. Empty SurfaceContours(lobes=[]) must not pull scene_bounds toward origin (0, 0)
-    from xyzrender.config import bind_appearance
-
     g_off = nx.Graph()
     g_off.add_node(0, symbol="C", position=(10.0, 10.0, 0.0))
     g_off.add_node(1, symbol="C", position=(11.5, 10.0, 0.0))

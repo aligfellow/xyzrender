@@ -139,17 +139,6 @@ def _load_cube_input(
     return parse_cube(str(arg))
 
 
-def load_esp_cube(cfg: RenderConfig, dens_cube: CubeData | None, esp: str | os.PathLike | CubeData) -> CubeData:
-    """Validate ESP prerequisites and parse (or accept in-memory) the auxiliary potential cube."""
-    if dens_cube is None:
-        msg = "esp= requires a density .cube or .cub file loaded via load()"
-        raise ValueError(msg)
-    if cfg.cmap_range is not None and cfg.cmap_symm:
-        msg = "--cmap-range and --cmap-symm are mutually exclusive"
-        raise ValueError(msg)
-    return _load_cube_input(None, esp, what="esp")
-
-
 def resolve_cube_surface(
     mol: Molecule,
     cfg: RenderConfig,
@@ -226,7 +215,9 @@ def resolve_cube_surface(
     if dens_p is not None:
         return bind_surface(mol, cube_data, cfg, dens_p)
     if esp_p is not None and esp is not None:
-        esp_cube = load_esp_cube(cfg, cube_data, esp)
+        if cfg.cmap_range is not None and cfg.cmap_symm:
+            raise ValueError("--cmap-range and --cmap-symm are mutually exclusive")
+        esp_cube = _load_cube_input(None, esp, what="esp")
         esp_p.palette = cfg.cmap_palette or DEFAULT_ESP_PALETTE
         return bind_surface(mol, cube_data, cfg, esp_p, aux_cube=esp_cube)
     if nci_p is not None and nci is not None:
@@ -235,24 +226,17 @@ def resolve_cube_surface(
     return None
 
 
-def compute_bound_cube_surface(surface: BoundSurface, mol: Molecule, cfg: RenderConfig) -> None:
+def compute_bound_cube_surface(
+    surface: BoundSurface,
+    mol: Molecule,
+    cfg: RenderConfig,
+    *,
+    surface_mode: str = "auto",
+) -> None:
     """Compute a static cube surface from a resolved :class:`BoundSurface` onto *cfg*."""
-    assert surface.cube is not None
-    if isinstance(surface.params, MOParams):
-        _compute_mo_surface(mol, surface.cube, cfg, surface.params)
-    elif isinstance(surface.params, ESPParams):
-        assert surface.aux_cube is not None
-        _compute_esp_surface(mol, surface.cube, surface.aux_cube, cfg, surface.params)
-    elif isinstance(surface.params, NCIParams):
-        assert surface.aux_cube is not None
-        _compute_nci_surface(
-            mol, surface.cube, surface.aux_cube, cfg, surface.params, iso_was_explicit=surface.iso_was_explicit
-        )
-    else:
-        from xyzrender.types import DensParams
+    from xyzrender.cube_surfaces import project_cube_surface
 
-        assert isinstance(surface.params, DensParams)
-        _compute_dens_surface(mol, surface.cube, cfg, surface.params)
+    project_cube_surface(mol.graph, cfg, surface, surface_mode=surface_mode)
 
 
 def build_mol_surface_params(
@@ -537,70 +521,12 @@ def recompute_surface(
             prime_only=prime_only,
         )
         return
-    if surface.cube is None:
-        raise ValueError("Volume surface recomputation requires a loaded cube")
+    from xyzrender.cube_surfaces import prime_cube_surface, project_cube_surface
+
     if prime_only:
-        from xyzrender.contours import cube_frame_bounds
-        from xyzrender.cube_surfaces import prime_dens_cache, prime_esp_cache, prime_mo_cache, prime_nci_cache
-
-        if isinstance(surface.params, MOParams):
-            prime_mo_cache(surface.cube, surface.params.isovalue, cache)
-        elif isinstance(surface.params, ESPParams):
-            if surface.aux_cube is None:
-                raise ValueError("ESP surface requires an auxiliary potential cube")
-            prime_esp_cache(surface.cube, surface.aux_cube, surface.params, cfg, cache)
-        elif isinstance(surface.params, NCIParams):
-            if surface.aux_cube is None:
-                raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
-            prime_nci_cache(
-                surface.cube,
-                surface.aux_cube,
-                surface.params,
-                cache,
-                iso_was_explicit=surface.iso_was_explicit,
-            )
-        else:
-            prime_dens_cache(surface.cube, surface.params.isovalue, cfg.surface_style, cache)
-        cube_frame_bounds(surface.cube, graph, cache, surface.pose)
-        return
-    from xyzrender.config import effective_surface_opacity
-    from xyzrender.cube_surfaces import recompute_dens, recompute_esp, recompute_mo, recompute_nci
-
-    if isinstance(surface.params, MOParams):
-        recompute_mo(
-            graph, cfg, surface.params, surface.cube, effective_surface_opacity(cfg), cache, _pose=surface.pose
-        )
-    elif isinstance(surface.params, ESPParams):
-        if surface.aux_cube is None:
-            raise ValueError("ESP surface requires an auxiliary potential cube")
-        recompute_esp(
-            graph,
-            cfg,
-            surface.params,
-            surface.cube,
-            surface.aux_cube,
-            effective_surface_opacity(cfg),
-            cache,
-            _pose=surface.pose,
-        )
-    elif isinstance(surface.params, NCIParams):
-        if surface.aux_cube is None:
-            raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
-        recompute_nci(
-            graph,
-            cfg,
-            surface.params,
-            surface.cube,
-            surface.aux_cube,
-            effective_surface_opacity(cfg, default=cfg.nci_opacity),
-            cache,
-            iso_was_explicit=surface.iso_was_explicit,
-            _pose=surface.pose,
-        )
+        prime_cube_surface(graph, cfg, surface, cache)
     else:
-        recompute_dens(
-            graph, cfg, surface.params, surface.cube, effective_surface_opacity(cfg), cache, _pose=surface.pose
-        )
+        project_cube_surface(graph, cfg, surface, cache=cache)
 
 
 def _square_bounds(pivot: np.ndarray, r: float) -> tuple[float, float, float, float]:
@@ -657,13 +583,6 @@ def prime_surface_rotation_bounds(
     return (pivot[:2] - radius, pivot[:2] + radius) if radius else None
 
 
-def surface_rotation_bounds(
-    surfaces: Sequence[BoundSurface], pivot: np.ndarray, caches: Sequence[dict]
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return full-rotation source-volume XY envelope without mutating caller caches."""
-    return prime_surface_rotation_bounds(surfaces, pivot, [dict(c) for c in caches])
-
-
 def _prepare_surface_view(mol: Molecule, cfg: RenderConfig, *, tilt_degrees: float | None = None) -> None:
     """Resolve standalone surface defaults before shared view preparation."""
     from xyzrender.align import SURFACE_VIEW, prepare_view
@@ -679,50 +598,9 @@ def compute_mo_surface(
     cfg: RenderConfig,
     params: MOParams,
 ) -> None:
-    """Build MO contours and store on ``cfg.mo_contours``.
-
-    PCA-orients *mol* (if not already) with a ``-30`` degree x-axis tilt to
-    separate above/below-plane orbital lobes. The volume consumes the retained
-    source pose, including rotations that atom coordinates cannot reconstruct.
-
-    Parameters
-    ----------
-    mol:
-        Molecule.  Orientation is applied via :meth:`Molecule.orient` if
-        ``cfg.auto_orient`` is set and the molecule is not already oriented.
-    cube:
-        Gaussian cube file containing the molecular orbital data.
-    cfg:
-        Render configuration.  ``mo_contours`` is updated in-place.
-    params:
-        MO surface parameters (isovalue, colors).
-    """
+    """Build MO contours and store on ``cfg.mo_contours``."""
     _prepare_surface_view(mol, cfg, tilt_degrees=-30.0)
-    _compute_mo_surface(mol, cube, cfg, params)
-
-
-def _compute_mo_surface(
-    mol: Molecule,
-    cube: CubeData | None,
-    cfg: RenderConfig,
-    params: MOParams,
-) -> None:
-    """Build surface data from an already-resolved model view."""
-    from xyzrender.cube_surfaces import build_mo_contours
-
-    surface = bind_surface(mol, cube, cfg, params)
-    assert surface.cube is not None
-    pose = surface.pose
-    cfg.mo_contours = build_mo_contours(
-        surface.cube,
-        params,
-        rot=pose.rotation,
-        atom_centroid=pose.source_center,
-        target_centroid=pose.target_center,
-        surface_style=cfg.surface_style,
-        surface_bands=cfg.surface_bands,
-        surface_gradient_strength=cfg.surface_gradient_strength,
-    )
+    compute_bound_cube_surface(bind_surface(mol, cube, cfg, params), mol, cfg)
 
 
 def compute_dens_surface(
@@ -731,53 +609,9 @@ def compute_dens_surface(
     cfg: RenderConfig,
     params: DensParams,
 ) -> None:
-    """Build density contours and store on ``cfg.dens_contours``.
-
-    Parameters
-    ----------
-    mol:
-        Molecule.  Orientation is applied via :meth:`Molecule.orient` if
-        ``cfg.auto_orient`` is set.
-    cube:
-        Gaussian cube file containing the electron density data.
-    cfg:
-        Render configuration.  ``dens_contours`` is updated in-place.
-    params:
-        Density surface parameters (isovalue, color).
-    """
+    """Build density contours and store on ``cfg.dens_contours``."""
     _prepare_surface_view(mol, cfg)
-    _compute_dens_surface(mol, cube, cfg, params)
-
-
-def _compute_dens_surface(
-    mol: Molecule,
-    cube: CubeData | None,
-    cfg: RenderConfig,
-    params: DensParams,
-) -> None:
-    """Build surface data from an already-resolved model view."""
-    from xyzrender.colors import resolve_color
-    from xyzrender.cube_surfaces import build_density_contours
-
-    surface = bind_surface(mol, cube, cfg, params)
-    assert surface.cube is not None
-    pose = surface.pose
-    atom_pos = np.array(
-        [d["position"] for _, d in mol.graph.nodes(data=True) if d.get("symbol") != "*" and not d.get("image")],
-        dtype=float,
-    )
-    cfg.dens_contours = build_density_contours(
-        surface.cube,
-        isovalue=params.isovalue,
-        color=resolve_color(params.color),
-        rot=pose.rotation,
-        atom_centroid=pose.source_center,
-        target_centroid=pose.target_center,
-        atom_pos=atom_pos if len(atom_pos) > 0 else None,
-        surface_style=cfg.surface_style,
-        surface_bands=cfg.surface_bands,
-        surface_gradient_strength=cfg.surface_gradient_strength,
-    )
+    compute_bound_cube_surface(bind_surface(mol, cube, cfg, params), mol, cfg)
 
 
 def compute_esp_surface(
@@ -787,63 +621,9 @@ def compute_esp_surface(
     cfg: RenderConfig,
     params: ESPParams,
 ) -> None:
-    """Build an ESP surface and store on ``cfg.esp_surface``.
-
-    Parameters
-    ----------
-    mol:
-        Molecule.  Orientation is applied via :meth:`Molecule.orient` if
-        ``cfg.auto_orient`` is set.
-    dens_cube:
-        Gaussian cube file containing the electron density (used for the
-        isosurface and atom geometry).
-    esp_cube:
-        Gaussian cube file containing the electrostatic potential values
-        mapped onto the density isosurface.
-    cfg:
-        Render configuration.  ``esp_surface`` is updated in-place.
-    params:
-        ESP surface parameters (isovalue of the density isosurface).
-    """
+    """Build an ESP surface and store on ``cfg.esp_surface``."""
     _prepare_surface_view(mol, cfg)
-    _compute_esp_surface(mol, dens_cube, esp_cube, cfg, params)
-
-
-def _compute_esp_surface(
-    mol: Molecule,
-    dens_cube: CubeData,
-    esp_cube: CubeData,
-    cfg: RenderConfig,
-    params: ESPParams,
-) -> None:
-    """Build surface data from an already-resolved model view."""
-    from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
-    from xyzrender.config import effective_surface_opacity
-    from xyzrender.cube_surfaces import build_esp_surface
-
-    pose = mol._surface_pose(dens_cube)
-    atom_pos = np.array(
-        [d["position"] for _, d in mol.graph.nodes(data=True) if d.get("symbol") != "*" and not d.get("image")],
-        dtype=float,
-    )
-    cfg.esp_surface = build_esp_surface(
-        dens_cube,
-        esp_cube,
-        params,
-        palette=cfg.cmap_palette or params.palette or DEFAULT_ESP_PALETTE,
-        rot=pose.rotation,
-        atom_centroid=pose.source_center,
-        target_centroid=pose.target_center,
-        atom_pos=atom_pos if len(atom_pos) > 0 else None,
-        esp_range=cfg.cmap_range,
-        esp_symm=cfg.cmap_symm,
-        fog_strength=cfg.fog_strength if cfg.fog else 0.0,
-        fog_col=fog_target(cfg.background, cfg.fog_color),
-        surface_opacity=effective_surface_opacity(cfg),
-        surface_style=cfg.surface_style,
-        surface_bands=cfg.surface_bands,
-        surface_gradient_strength=cfg.surface_gradient_strength,
-    )
+    compute_bound_cube_surface(bind_surface(mol, dens_cube, cfg, params, aux_cube=esp_cube), mol, cfg)
 
 
 def compute_nci_surface(
@@ -856,58 +636,11 @@ def compute_nci_surface(
     surface_mode: str = "auto",
     iso_was_explicit: bool = False,
 ) -> None:
-    """Build NCI contours and store on ``cfg.nci_contours``.
-
-    Parameters
-    ----------
-    mol:
-        Molecule.  Orientation is applied via :meth:`Molecule.orient` if
-        ``cfg.auto_orient`` is set.
-    dens_cube:
-        Gaussian cube file containing the electron density (sign(lambda2)*rho
-        values for NCI coloring, and atom geometry).
-    grad_cube:
-        Gaussian cube file containing the reduced density gradient (RDG)
-        values used to locate NCI interaction regions.
-    cfg:
-        Render configuration.  ``nci_contours`` is updated in-place.
-    params:
-        NCI surface parameters (isovalue, color, color_mode, dens_cutoff).
-    surface_mode:
-        Surface interpretation mode: ``auto``, ``low_field``, or ``high_field``.
-    iso_was_explicit:
-        Whether the isovalue came from an explicit user override.
-    """
+    """Build NCI contours and store on ``cfg.nci_contours``."""
     _prepare_surface_view(mol, cfg)
-    _compute_nci_surface(
-        mol, dens_cube, grad_cube, cfg, params, surface_mode=surface_mode, iso_was_explicit=iso_was_explicit
-    )
-
-
-def _compute_nci_surface(
-    mol: Molecule,
-    dens_cube: CubeData,
-    grad_cube: CubeData,
-    cfg: RenderConfig,
-    params: NCIParams,
-    *,
-    surface_mode: str = "auto",
-    iso_was_explicit: bool = False,
-) -> None:
-    """Build surface data from an already-resolved model view."""
-    from xyzrender.cube_surfaces import build_nci_contours
-
-    pose = mol._surface_pose(dens_cube)
-    cfg.nci_contours = build_nci_contours(
-        grad_cube,
-        dens_cube,
-        params,
-        rot=pose.rotation,
-        atom_centroid=pose.source_center,
-        target_centroid=pose.target_center,
-        surface_style=cfg.surface_style,
-        surface_bands=cfg.surface_bands,
-        surface_gradient_strength=cfg.surface_gradient_strength,
+    compute_bound_cube_surface(
+        bind_surface(mol, dens_cube, cfg, params, aux_cube=grad_cube, iso_was_explicit=iso_was_explicit),
+        mol,
+        cfg,
         surface_mode=surface_mode,
-        iso_was_explicit=iso_was_explicit,
     )

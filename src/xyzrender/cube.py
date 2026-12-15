@@ -62,13 +62,18 @@ def parse_cube(path: str | Path) -> CubeData:
         natoms = abs(natoms_raw)
         origin = np.array([float(parts[1]), float(parts[2]), float(parts[3])])
 
-        # Lines 4-6: grid dimensions and step vectors
+        # Lines 4-6: grid dimensions and step vectors (negative N_i means step in Angstrom)
         grid_ns = []
         step_vecs = []
         for _ in range(3):
             parts = f.readline().split()
-            grid_ns.append(int(parts[0]))
-            step_vecs.append([float(parts[1]), float(parts[2]), float(parts[3])])
+            n_axis = int(parts[0])
+            vec = [float(parts[1]), float(parts[2]), float(parts[3])]
+            if n_axis < 0:
+                n_axis = abs(n_axis)
+                vec = [v / BOHR_TO_ANG for v in vec]
+            grid_ns.append(n_axis)
+            step_vecs.append(vec)
         grid_shape = tuple(grid_ns)
         steps = np.array(step_vecs)
 

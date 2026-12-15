@@ -33,11 +33,8 @@ from xyzrender.contours import (
     SHADED_STYLES,
     WIREFRAME_STYLES,
     CropWindow,
-    CubeRaycast2D,
     Lobe3D,
     LobeContour2D,
-    MOContours,
-    MOLobeBatch,
     SurfaceContours,
     bilinear_sample,
     boundary_mask_3d,
@@ -48,35 +45,34 @@ from xyzrender.contours import (
     cube_frame_bounds,
     extract_elevation_contours,
     extract_mesh_geometry,
-    extract_neutral_shade_bands,
-    extract_scalar_bands,
+    extract_scalar_and_shade,
     extract_schematic_rings,
     extrapolate_outside_mask,
     fmt_coord,
     gaussian_blur_2d,
     grid_to_svg_coords,
-    half_lambert_field,
     lobe_effective_z,
-    mask_far_outside,
-    neutral_shade_svg,
-    normalize_scalar_field,
     outline_path_svg,
     pad_and_contour,
-    prepare_mo_lobe_batch,
-    raycast_cube_isosurface,
-    raycast_cube_lobes,
     raycast_effective_z,
     raycast_to_shaded_lobe,
-    render_clipped_bands_svg,
     render_lobe_svg,
+    render_scalar_bands_svg,
     resolve_surface_bands,
-    sample_cube_trilinear,
     scalar_bands_svg,
     schematic_upper_density,
     tight_loop_bounds,
     voxel_positions_ang,
 )
 from xyzrender.cube import CubeData, prepare_cube, refine_coarse_cube, weak_cube_cache_get, weak_cube_cache_put
+from xyzrender.raycast import (
+    CubeRaycast2D,
+    MOLobeBatch,
+    prepare_mo_lobe_batch,
+    raycast_cube_isosurface,
+    raycast_cube_lobes,
+    sample_cube_trilinear,
+)
 from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
@@ -84,7 +80,8 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
-    from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams, RenderConfig
+    from xyzrender.surfaces import BoundSurface
+    from xyzrender.types import ESPParams, MOParams, NCIParams, RenderConfig
     from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
@@ -95,9 +92,6 @@ _MO_OUTER_BLUR = 0.7
 _NCI_MIN_REGION_VOLUME_BOHR3 = 0.1
 _NCI_OUTER_BLUR = 0.65
 _NCI_MIN_PERIMETER = 3.5
-
-# Shared occlusion-aware effective z helper (re-exported for callers/tests)
-_lobe_effective_z = lobe_effective_z
 
 
 # ---------------------------------------------------------------------------
@@ -198,66 +192,6 @@ def _attach_lobe_wireframe(
     lc.mesh_grid_lines = grid_lines
 
 
-def _extract_scalar_and_shade(
-    crop: CropWindow,
-    hit_c: np.ndarray,
-    sc_c: np.ndarray,
-    nrm_c: np.ndarray | None,
-    vmin: float,
-    vmax: float,
-    color_fn: Callable[[float], str],
-    *,
-    n_bands: int,
-    surface_style: str,
-    want_shade: bool,
-    surface_gradient_strength: float,
-    scalar_blur: float,
-    shade_blur: float,
-    band_min_perimeter: float,
-    band_spacing: float,
-    band_tol: float | None,
-    shade_min_perimeter: float,
-    shade_spacing: float,
-    extract_bands: bool = True,
-) -> tuple[
-    np.ndarray,
-    bool,
-    str,
-    list[tuple[list[np.ndarray], str]],
-    list[tuple[list[np.ndarray], float]],
-    list[tuple[list[np.ndarray], float]],
-]:
-    """Normalize a 2D ray-cast scalar field and extract colour bands + neutral matte shading."""
-    sc_sm = gaussian_blur_2d(extrapolate_outside_mask(sc_c, hit_c, 1.5, outside_value=vmin), scalar_blur)
-    sc_norm, is_const = normalize_scalar_field(sc_sm, vmin, vmax)
-    base_color = color_fn(0.5 if is_const else 0.0)
-    prop_bands: list[tuple[list[np.ndarray], str]] = []
-    if extract_bands and not is_const:
-        prop_bands = extract_scalar_bands(
-            mask_far_outside(sc_norm, hit_c, fill=-1.0),
-            crop,
-            n_bands,
-            color_fn,
-            min_perimeter=band_min_perimeter,
-            spacing=band_spacing,
-            adaptive_tol=band_tol,
-        )
-    rim_bands: list[tuple[list[np.ndarray], float]] = []
-    spec_bands: list[tuple[list[np.ndarray], float]] = []
-    if want_shade and nrm_c is not None:
-        lf = half_lambert_field(nrm_c, hit_c, extrap_sigma=1.4, blur_sigma=shade_blur)
-        rim_bands, spec_bands = extract_neutral_shade_bands(
-            lf,
-            hit_c,
-            crop,
-            surface_style=surface_style,
-            surface_gradient_strength=surface_gradient_strength,
-            min_perimeter=shade_min_perimeter,
-            spacing=shade_spacing,
-        )
-    return sc_norm, is_const, base_color, prop_bands, rim_bands, spec_bands
-
-
 def _extract_lobe_scalar_and_shade(
     lc: LobeContour2D,
     rc: CubeRaycast2D,
@@ -277,7 +211,7 @@ def _extract_lobe_scalar_and_shade(
     rc_crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, rc.resolution, 0, rc.resolution, rc.resolution)
     hit_c = rc_crop.slice_of(rc.hit)
     n_prop = resolve_surface_bands(surface_style, surface_bands, default_banded=16, default_smooth=22)
-    _, _, base_col, prop_bands, rim_bands, spec_bands = _extract_scalar_and_shade(
+    _, _, base_col, prop_bands, rim_bands, spec_bands = extract_scalar_and_shade(
         rc_crop,
         hit_c,
         rc_crop.slice_of(rc.esp_front),
@@ -440,17 +374,20 @@ def _render_lobe_svg_items(
             d_all = combined_path_d(lobe.loops, contours, scale, cx, cy, canvas_w, canvas_h)
             if not d_all:
                 continue
-            inner = scalar_bands_svg(
-                d_all, lobe.prop_base_color or color_hex, lobe.prop_bands, contours, scale, cx, cy, canvas_w, canvas_h
-            )
-            inner.extend(
-                neutral_shade_svg(lobe.shadow_bands, lobe.highlight_bands, contours, scale, cx, cy, canvas_w, canvas_h)
-            )
-            svg_lines = render_clipped_bands_svg(
+            svg_lines = render_scalar_bands_svg(
                 d_all,
                 f"{mapped_clip_prefix}{idx_l}",
                 surface_opacity,
-                inner,
+                lobe.prop_base_color or color_hex,
+                lobe.prop_bands,
+                lobe.shadow_bands,
+                lobe.highlight_bands,
+                contours,
+                scale,
+                cx,
+                cy,
+                canvas_w,
+                canvas_h,
                 outline_width=outline_width,
                 outline_color=outline_color,
             )
@@ -605,36 +542,6 @@ def prime_dens_cache(cube: CubeData, isovalue: float, surface_style: str, cache:
     cube_r = prepare_cube(cube, isovalue)
     if surface_style in SCHEMATIC_STYLES and "_upper_dens" not in cache:
         cache["_upper_dens"] = schematic_upper_density(cube_r, isovalue)
-
-
-def recompute_dens(
-    graph: nx.Graph,
-    config: RenderConfig,
-    params: DensParams,
-    cube: CubeData,
-    surface_opacity: float,
-    _cache: dict,
-    *,
-    _pose: RigidTransform | None = None,
-) -> None:
-    """Recompute density contours for the current graph orientation (GIF frames)."""
-    rot, atom_centroid, target_centroid, fixed_bounds = cube_frame_bounds(cube, graph, _cache, _pose)
-    prime_dens_cache(cube, params.isovalue, config.surface_style, _cache)
-    config.dens_contours = build_density_contours(
-        cube,
-        isovalue=params.isovalue,
-        color=resolve_color(params.color),
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
-        atom_pos=_graph_real_positions(graph),
-        fixed_bounds=fixed_bounds,
-        surface_style=config.surface_style,
-        surface_bands=config.surface_bands,
-        surface_gradient_strength=config.surface_gradient_strength,
-        upper_dens=_cache.get("_upper_dens"),
-    )
-    config.surface_opacity = surface_opacity
 
 
 def dens_layers_svg(
@@ -929,7 +836,7 @@ def build_esp_surface(
         if surface_style in (*SHADED_STYLES, "flat")
         else 24
     )
-    esp_norm, _, base_color, esp_bands, rim_bands, specular_bands = _extract_scalar_and_shade(
+    esp_norm, _, base_color, esp_bands, rim_bands, specular_bands = extract_scalar_and_shade(
         crop,
         hit_c,
         esp_c,
@@ -977,11 +884,11 @@ def build_esp_surface(
         outer_seg_bins = [_sample_esp_seg_bins(lp, esp_norm, crop, n_esp_bands, closed=True) for lp in outer_loops]
         layers.append(LobeContour2D(loops=outer_loops, phase="pos", z_depth=0.0))
         zf_c = crop.slice_of(rc.z_front)
-        z_above = zf_c[hit_c]
-        z_lo, z_hi = map(float, np.percentile(z_above, [2, 98])) if z_above.size else (0.0, 1.0)
-        zf_sm = gaussian_blur_2d(extrapolate_outside_mask(zf_c, hit_c, 1.4, outside_value=z_lo), 0.9)
-        z_norm = np.clip((zf_sm - z_lo) / max(z_hi - z_lo, 1e-6), 0.0, 1.0)
         if surface_style == "mesh":
+            z_above = zf_c[hit_c]
+            z_lo, z_hi = map(float, np.percentile(z_above, [2, 98])) if z_above.size else (0.0, 1.0)
+            zf_sm = gaussian_blur_2d(extrapolate_outside_mask(zf_c, hit_c, 1.4, outside_value=z_lo), 0.9)
+            z_norm = np.clip((zf_sm - z_lo) / max(z_hi - z_lo, 1e-6), 0.0, 1.0)
             d_ratio = dens_max_sm / max(isovalue, 1e-12)
             dome = np.where(
                 d_ratio >= 1.0,
@@ -1068,46 +975,6 @@ def prime_esp_cache(
         iso_range = esp_isosurface_range(dens_r, esp_r, params.isovalue, symm=config.cmap_symm)
         if iso_range is not None:
             cache["_esp_range"] = iso_range
-
-
-def recompute_esp(
-    graph: nx.Graph,
-    config: RenderConfig,
-    params: ESPParams,
-    dens_cube: CubeData,
-    esp_cube: CubeData,
-    surface_opacity: float,
-    _cache: dict,
-    *,
-    _pose: RigidTransform | None = None,
-) -> None:
-    """Recompute pure-vector ray-cast ESP surface for one GIF rotation frame."""
-    from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
-
-    rot, atom_centroid, target_centroid, fixed_bounds = cube_frame_bounds(dens_cube, graph, _cache, _pose)
-    prime_esp_cache(dens_cube, esp_cube, params, config, _cache)
-    esp_range = config.cmap_range if config.cmap_range is not None else _cache.get("_esp_range")
-    config.esp_surface = build_esp_surface(
-        dens_cube,
-        esp_cube,
-        params,
-        palette=config.cmap_palette or params.palette or DEFAULT_ESP_PALETTE,
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
-        atom_pos=_graph_real_positions(graph),
-        fixed_bounds=fixed_bounds,
-        esp_range=esp_range,
-        esp_symm=config.cmap_symm and esp_range is None,
-        fog_strength=config.fog_strength if config.fog else 0.0,
-        fog_col=fog_target(config.background, config.fog_color),
-        surface_opacity=surface_opacity,
-        surface_style=config.surface_style,
-        surface_bands=config.surface_bands,
-        surface_gradient_strength=config.surface_gradient_strength,
-        upper_dens=_cache.get("_upper_dens"),
-    )
-    config.surface_opacity = surface_opacity
 
 
 def _bucket_colored_curve(
@@ -1255,18 +1122,26 @@ def esp_surface_svg(
         lines.append("  </g>")
         return lines
 
-    field_paths = scalar_bands_svg(d_outer, esp.base_color, esp.esp_bands, esp, scale, cx, cy, canvas_w, canvas_h)
-    shade_paths = neutral_shade_svg(esp.rim_bands, esp.specular_bands, esp, scale, cx, cy, canvas_w, canvas_h)
-
     if esp.surface_style in (*SHADED_STYLES, "flat"):
-        return render_clipped_bands_svg(
+        return render_scalar_bands_svg(
             d_outer,
             f"{cid_base}_outer",
             min(1.0, surface_opacity),
-            [*field_paths, *shade_paths],
+            esp.base_color,
+            esp.esp_bands,
+            esp.rim_bands,
+            esp.specular_bands,
+            esp,
+            scale,
+            cx,
+            cy,
+            canvas_w,
+            canvas_h,
             outline_width=outline_width,
             outline_color=outline_color,
         )
+
+    field_paths = scalar_bands_svg(d_outer, esp.base_color, esp.esp_bands, esp, scale, cx, cy, canvas_w, canvas_h)
 
     if not esp.layers:
         return []
@@ -1350,7 +1225,7 @@ def build_mo_contours(
     if not lobes_3d:
         x_min, x_max, y_min, y_max = fixed_bounds if fixed_bounds is not None else (0.0, 0.0, 0.0, 0.0)
         logger.warning("No MO contours at isovalue %.4g — try a smaller value with --iso", isovalue)
-        return MOContours(
+        return SurfaceContours(
             lobes=[],
             resolution=0,
             x_min=x_min,
@@ -1369,7 +1244,7 @@ def build_mo_contours(
     bounds = _square_lobe_bounds(batch, fixed_bounds, rot, atom_centroid, target_centroid, pad_min=0.4)
     if bounds is None:
         logger.warning("No MO contours at isovalue %.4g — try a smaller value with --iso", isovalue)
-        return MOContours(lobes=[], resolution=0, pos_color=pos_color, neg_color=neg_color)
+        return SurfaceContours(lobes=[], resolution=0, pos_color=pos_color, neg_color=neg_color)
 
     ray_res = resolution if resolution is not None else 120
     lobe_contours, (lx0, lx1, ly0, ly1) = _raycast_and_contour_lobes(
@@ -1398,7 +1273,7 @@ def build_mo_contours(
         logger.warning("No MO contours at isovalue %.4g — try a smaller value with --iso", isovalue)
     logger.debug("MO contours: %d lobes (%d loops total, isovalue=%.4g)", len(lobe_contours), total_loops, isovalue)
     x_min, x_max, y_min, y_max = bounds
-    return MOContours(
+    return SurfaceContours(
         lobes=lobe_contours,
         resolution=ray_res,
         x_min=x_min,
@@ -1484,46 +1359,9 @@ def prime_mo_cache(cube: CubeData, isovalue: float, cache: dict) -> None:
         cache["lobe_pos_list"] = [voxel_positions_ang(cube_r, lb.flat_indices) for lb in lobes]
 
 
-def recompute_mo(
-    graph: nx.Graph,
-    config: RenderConfig,
-    params: MOParams,
-    cube: CubeData,
-    surface_opacity: float,
-    _cache: dict,
-    *,
-    _pose: RigidTransform | None = None,
-) -> None:
-    """Recompute MO contours for the current graph orientation (GIF frames)."""
-    prime_mo_cache(cube, params.isovalue, _cache)
-    cube_r = prepare_cube(cube, params.isovalue)
-    rot, atom_centroid, target_centroid, fixed_bounds = cube_frame_bounds(cube_r, graph, _cache, _pose)
-    config.mo_contours = build_mo_contours(
-        cube_r,
-        params,
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
-        lobes_3d=_cache["lobes_3d"],
-        lobe_pos_list=_cache.get("lobe_pos_list"),
-        lobe_batch=_get_mo_lobe_batch(cube_r, params.isovalue, _cache["lobes_3d"]),
-        fixed_bounds=fixed_bounds,
-        surface_style=config.surface_style,
-        surface_bands=config.surface_bands,
-        surface_gradient_strength=config.surface_gradient_strength,
-    )
-    config.surface_opacity = surface_opacity
-
-
 # ---------------------------------------------------------------------------
 # 4. Non-Covalent Interaction Surfaces (--nci-surf: NCIPLOT RDG & Multiwfn IGMH)
 # ---------------------------------------------------------------------------
-
-NCI_COLORMAP: list[tuple[float, str]] = [
-    (0.00, "midnightblue"),  # strong attractive (H-bond)
-    (0.50, "limegreen"),  # weak / vdW contact
-    (1.00, "maroon"),  # steric repulsion
-]
 
 _NCI_VMIN: float = -0.5
 _NCI_VMAX: float = +0.5
@@ -1535,36 +1373,13 @@ _DEFAULT_HIGH_ISOVALUE = 0.005
 _NEAR_ZERO_FLOOR = 0.01
 
 
-def _build_nci_lut(stops: list[tuple[float, str]]) -> np.ndarray:
-    """Build a 256-entry RGB LUT from NCI's colour-stop definition."""
-    color_stops = [Color.from_str(name) for _, name in stops]
-    lut = np.zeros((256, 3), dtype=np.uint8)
-    for i in range(256):
-        t = i / 255.0
-        for j in range(len(color_stops) - 1):
-            c0, c1 = color_stops[j], color_stops[j + 1]
-            t0, t1 = j / (len(color_stops) - 1), (j + 1) / (len(color_stops) - 1)
-            if t <= t1:
-                s = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
-                lut[i] = (int(c0.r + s * (c1.r - c0.r)), int(c0.g + s * (c1.g - c0.g)), int(c0.b + s * (c1.b - c0.b)))
-                break
-        else:
-            c = color_stops[-1]
-            lut[i] = (c.r, c.g, c.b)
-    return lut
-
-
-_NCI_LUT = _build_nci_lut(NCI_COLORMAP)
-
-
-def _nci_lut_hex_t(t: float) -> str:
-    idx = int(max(0.0, min(1.0, t)) * 255)
-    return f"#{int(_NCI_LUT[idx, 0]):02x}{int(_NCI_LUT[idx, 1]):02x}{int(_NCI_LUT[idx, 2]):02x}"
+def _nci_color_t(t: float) -> str:
+    return palette_color("nci", t).hex
 
 
 def _nci_colormap_hex(value: float, vmin: float = _NCI_VMIN, vmax: float = _NCI_VMAX) -> str:
     span = vmax - vmin
-    return _nci_lut_hex_t(0.5 if span <= 0.0 else (value - vmin) / span)
+    return _nci_color_t(0.5 if span <= 0.0 else (value - vmin) / span)
 
 
 @dataclass
@@ -1801,7 +1616,7 @@ def build_nci_contours(
                 rc,
                 vmin,
                 vmax,
-                _nci_lut_hex_t,
+                _nci_color_t,
                 surface_style=surface_style,
                 surface_bands=surface_bands,
                 want_shade=want_shade,
@@ -1851,7 +1666,7 @@ def build_nci_contours(
 
 _WORKER_NCI_DATA: dict[
     tuple,
-    tuple[weakref.ref[CubeData], tuple[weakref.ref[CubeData], CubeData, CubeData, MOLobeBatch | None]],
+    tuple[weakref.ref[CubeData], tuple[weakref.ref[CubeData], CubeData, CubeData | None, MOLobeBatch | None]],
 ] = {}
 
 
@@ -1876,7 +1691,7 @@ def _get_nci_worker_data(
     )
     entry = weak_cube_cache_get(_WORKER_NCI_DATA, key, grad_cube)
     if entry is not None and entry[0]() is dens_cube:
-        return entry[1], entry[2], entry[3]
+        return entry[1], (entry[2] if entry[2] is not None else dens_cube), entry[3]
     field_cube, dens_r = _prepare_nci_cubes(
         grad_cube, dens_cube, isovalue, surface_mode=surface_mode, dens_cutoff=dens_cutoff
     )
@@ -1885,8 +1700,10 @@ def _get_nci_worker_data(
         if regions
         else None
     )
+    # Never hold a strong reference to dens_cube itself inside the weak-keyed cache entry.
+    cached_dens = None if dens_r is dens_cube else dens_r
     weak_cube_cache_put(
-        _WORKER_NCI_DATA, key, grad_cube, (weakref.ref(dens_cube), field_cube, dens_r, batch), max_entries=4
+        _WORKER_NCI_DATA, key, grad_cube, (weakref.ref(dens_cube), field_cube, cached_dens, batch), max_entries=4
     )
     weakref.finalize(dens_cube, _WORKER_NCI_DATA.pop, key, None)
     return field_cube, dens_r, batch
@@ -1919,56 +1736,6 @@ def prime_nci_cache(
     cache["nci_color_range"] = (
         _auto_nci_color_range(regions, dens_r.grid_data.ravel()) if regions else (_NCI_VMIN, _NCI_VMAX)
     )
-
-
-def recompute_nci(
-    graph: nx.Graph,
-    cfg: RenderConfig,
-    params: NCIParams,
-    dens_cube: CubeData,
-    grad_cube: CubeData,
-    surface_opacity: float,
-    cache: dict,
-    *,
-    iso_was_explicit: bool = False,
-    _pose: RigidTransform | None = None,
-) -> None:
-    """Recompute NCI contours for a rotated GIF frame using the shared run cache."""
-    prime_nci_cache(dens_cube, grad_cube, params, cache, iso_was_explicit=iso_was_explicit)
-    rot, atom_centroid, target_centroid, fixed_bounds = cube_frame_bounds(dens_cube, graph, cache, _pose)
-    regions: list[Lobe3D] = cache["nci_regions"]
-    resolved_params = replace(params, isovalue=cache["nci_iso"])
-    if regions:
-        field_cube, dens_r, batch = _get_nci_worker_data(
-            grad_cube,
-            dens_cube,
-            cache["nci_iso"],
-            surface_mode=cache["nci_mode"],
-            dens_cutoff=params.dens_cutoff,
-            regions=regions,
-        )
-    else:
-        field_cube, dens_r, batch = None, dens_cube, None
-    cfg.nci_contours = build_nci_contours(
-        grad_cube,
-        dens_r,
-        resolved_params,
-        rot=rot,
-        atom_centroid=atom_centroid,
-        target_centroid=target_centroid,
-        fixed_bounds=fixed_bounds,
-        regions_3d=regions,
-        field_cube=field_cube,
-        lobe_batch=batch,
-        lobe_pos_list=cache["nci_lobe_pos_list"],
-        color_range=cache["nci_color_range"],
-        surface_style=cfg.surface_style,
-        surface_bands=cfg.surface_bands,
-        surface_gradient_strength=cfg.surface_gradient_strength,
-        surface_mode=cache["nci_mode"],
-        iso_was_explicit=True,
-    )
-    cfg.surface_opacity = surface_opacity
 
 
 def nci_lobe_svg_items(
@@ -2012,50 +1779,210 @@ def nci_lobe_svg_items(
     )
 
 
-def nci_loops_svg(
-    nci: NCIContours,
-    surface_opacity: float,
-    scale: float,
-    cx: float,
-    cy: float,
-    canvas_w: int,
-    canvas_h: int,
-    *,
-    surface_style: str = "flat",
-    stroke_width: float = 1.5,
-    mesh_inner_width: float = 0.8,
-) -> list[str]:
-    """Render NCI patches as flat closed ``<path>`` elements (or wireframe lines)."""
-    if not nci.lobes:
-        return []
-    if surface_style in WIREFRAME_STYLES:
-        items = nci_lobe_svg_items(
-            nci,
-            surface_opacity,
-            scale,
-            cx,
-            cy,
-            canvas_w,
-            canvas_h,
-            surface_style=surface_style,
-            stroke_width=stroke_width,
-            mesh_inner_width=mesh_inner_width,
+# ---------------------------------------------------------------------------
+# Unified static + GIF projection and renderer overlay hooks
+# ---------------------------------------------------------------------------
+
+
+def _resolve_cube_pose(
+    cube: CubeData,
+    graph: nx.Graph,
+    pose: RigidTransform | None,
+    cache: dict | None,
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, tuple[float, float, float, float] | None]:
+    """Return ``(rot, atom_centroid, target_centroid, fixed_bounds)`` for static or GIF frames."""
+    if cache is not None:
+        return cube_frame_bounds(cube, graph, cache, pose)
+    if pose is not None:
+        return pose.rotation, pose.source_center, pose.target_center, None
+    from xyzrender.utils import align_cube_to_atoms
+
+    rot, src_c, dst_c = align_cube_to_atoms(cube, graph)
+    return rot, src_c, dst_c, None
+
+
+def prime_cube_surface(graph: nx.Graph, cfg: RenderConfig, surface: BoundSurface, cache: dict) -> None:
+    """Populate rotation-invariant 3D cache entries for a cube :class:`BoundSurface`."""
+    from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
+
+    if surface.cube is None:
+        raise ValueError("Volume surface priming requires a loaded cube")
+    if isinstance(surface.params, MOParams):
+        prime_mo_cache(surface.cube, surface.params.isovalue, cache)
+    elif isinstance(surface.params, ESPParams):
+        if surface.aux_cube is None:
+            raise ValueError("ESP surface requires an auxiliary potential cube")
+        prime_esp_cache(surface.cube, surface.aux_cube, surface.params, cfg, cache)
+    elif isinstance(surface.params, NCIParams):
+        if surface.aux_cube is None:
+            raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
+        prime_nci_cache(
+            surface.cube,
+            surface.aux_cube,
+            surface.params,
+            cache,
+            iso_was_explicit=surface.iso_was_explicit,
         )
-        return [line for _, lines in items for line in lines]
-    out: list[str] = []
-    for lobe in nci.lobes:
-        color = lobe.lobe_color if lobe.lobe_color is not None else nci.color
-        d = combined_path_d(lobe.loops, nci, scale, cx, cy, canvas_w, canvas_h)
-        if d:
-            out.append(
-                f'  <path d="{d}" fill="{color}" fill-rule="evenodd" stroke="none" opacity="{surface_opacity:.3f}"/>'
+    else:
+        assert isinstance(surface.params, DensParams)
+        prime_dens_cache(surface.cube, surface.params.isovalue, cfg.surface_style, cache)
+    cube_frame_bounds(surface.cube, graph, cache, surface.pose)
+
+
+def project_cube_surface(
+    graph: nx.Graph,
+    cfg: RenderConfig,
+    surface: BoundSurface,
+    *,
+    cache: dict | None = None,
+    surface_mode: str = _SURFACE_MODE_AUTO,
+) -> None:
+    """Project a volumetric :class:`BoundSurface` onto *cfg* (shared by static renders and GIF frames)."""
+    from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
+    from xyzrender.config import effective_surface_opacity
+    from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
+
+    if surface.cube is None:
+        raise ValueError("Volume surface projection requires a loaded cube")
+    params = surface.params
+    pose = surface.pose
+
+    if isinstance(params, MOParams):
+        if cache is not None:
+            prime_mo_cache(surface.cube, params.isovalue, cache)
+            cube_in = prepare_cube(surface.cube, params.isovalue)
+            lobes_3d = cache["lobes_3d"]
+            lobe_pos_list = cache.get("lobe_pos_list")
+            lobe_batch = _get_mo_lobe_batch(cube_in, params.isovalue, lobes_3d)
+        else:
+            cube_in = surface.cube
+            lobes_3d = lobe_pos_list = lobe_batch = None
+        rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(cube_in, graph, pose, cache)
+        cfg.mo_contours = build_mo_contours(
+            cube_in,
+            params,
+            rot=rot,
+            atom_centroid=atom_c,
+            target_centroid=target_c,
+            lobes_3d=lobes_3d,
+            lobe_pos_list=lobe_pos_list,
+            lobe_batch=lobe_batch,
+            fixed_bounds=fixed_bounds,
+            surface_style=cfg.surface_style,
+            surface_bands=cfg.surface_bands,
+            surface_gradient_strength=cfg.surface_gradient_strength,
+        )
+        if cache is not None:
+            cfg.surface_opacity = effective_surface_opacity(cfg)
+    elif isinstance(params, ESPParams):
+        if surface.aux_cube is None:
+            raise ValueError("ESP surface requires an auxiliary potential cube")
+        rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(surface.cube, graph, pose, cache)
+        if cache is not None:
+            prime_esp_cache(surface.cube, surface.aux_cube, params, cfg, cache)
+        esp_range = cfg.cmap_range if cfg.cmap_range is not None else (cache.get("_esp_range") if cache else None)
+        surf_op = effective_surface_opacity(cfg)
+        cfg.esp_surface = build_esp_surface(
+            surface.cube,
+            surface.aux_cube,
+            params,
+            palette=cfg.cmap_palette or params.palette or DEFAULT_ESP_PALETTE,
+            rot=rot,
+            atom_centroid=atom_c,
+            target_centroid=target_c,
+            atom_pos=_graph_real_positions(graph),
+            fixed_bounds=fixed_bounds,
+            esp_range=esp_range,
+            esp_symm=cfg.cmap_symm and (esp_range is None if cache is not None else True),
+            fog_strength=cfg.fog_strength if cfg.fog else 0.0,
+            fog_col=fog_target(cfg.background, cfg.fog_color),
+            surface_opacity=surf_op,
+            surface_style=cfg.surface_style,
+            surface_bands=cfg.surface_bands,
+            surface_gradient_strength=cfg.surface_gradient_strength,
+            upper_dens=cache.get("_upper_dens") if cache is not None else None,
+        )
+        if cache is not None:
+            cfg.surface_opacity = surf_op
+    elif isinstance(params, NCIParams):
+        if surface.aux_cube is None:
+            raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
+        if cache is not None:
+            prime_nci_cache(
+                surface.cube,
+                surface.aux_cube,
+                params,
+                cache,
+                surface_mode=surface_mode,
+                iso_was_explicit=surface.iso_was_explicit,
             )
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Unified renderer overlay hook (replaces 4 parallel surface blocks in renderer.py)
-# ---------------------------------------------------------------------------
+            rot, atom_c, target_c, fixed_bounds = cube_frame_bounds(surface.cube, graph, cache, pose)
+            regions: list[Lobe3D] | None = cache["nci_regions"]
+            resolved_params = replace(params, isovalue=cache["nci_iso"])
+            if regions:
+                field_cube, dens_in, batch = _get_nci_worker_data(
+                    surface.aux_cube,
+                    surface.cube,
+                    cache["nci_iso"],
+                    surface_mode=cache["nci_mode"],
+                    dens_cutoff=params.dens_cutoff,
+                    regions=regions,
+                )
+            else:
+                field_cube, dens_in, batch = None, surface.cube, None
+            lobe_pos_list = cache["nci_lobe_pos_list"]
+            color_range = cache["nci_color_range"]
+            eff_mode = cache["nci_mode"]
+            eff_iso_explicit = True
+        else:
+            rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(surface.cube, graph, pose, None)
+            resolved_params = params
+            dens_in = surface.cube
+            regions = field_cube = batch = lobe_pos_list = color_range = None
+            eff_mode = surface_mode
+            eff_iso_explicit = surface.iso_was_explicit
+        cfg.nci_contours = build_nci_contours(
+            surface.aux_cube,
+            dens_in,
+            resolved_params,
+            rot=rot,
+            atom_centroid=atom_c,
+            target_centroid=target_c,
+            fixed_bounds=fixed_bounds,
+            regions_3d=regions,
+            field_cube=field_cube,
+            lobe_batch=batch,
+            lobe_pos_list=lobe_pos_list,
+            color_range=color_range,
+            surface_style=cfg.surface_style,
+            surface_bands=cfg.surface_bands,
+            surface_gradient_strength=cfg.surface_gradient_strength,
+            surface_mode=eff_mode,
+            iso_was_explicit=eff_iso_explicit,
+        )
+        if cache is not None:
+            cfg.surface_opacity = effective_surface_opacity(cfg, default=cfg.nci_opacity)
+    else:
+        assert isinstance(params, DensParams)
+        rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(surface.cube, graph, pose, cache)
+        if cache is not None:
+            prime_dens_cache(surface.cube, params.isovalue, cfg.surface_style, cache)
+        cfg.dens_contours = build_density_contours(
+            surface.cube,
+            isovalue=params.isovalue,
+            color=resolve_color(params.color),
+            rot=rot,
+            atom_centroid=atom_c,
+            target_centroid=target_c,
+            atom_pos=_graph_real_positions(graph),
+            fixed_bounds=fixed_bounds,
+            surface_style=cfg.surface_style,
+            surface_bands=cfg.surface_bands,
+            surface_gradient_strength=cfg.surface_gradient_strength,
+            upper_dens=cache.get("_upper_dens") if cache is not None else None,
+        )
+        if cache is not None:
+            cfg.surface_opacity = effective_surface_opacity(cfg)
 
 
 def cube_surface_overlays(

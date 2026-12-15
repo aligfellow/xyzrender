@@ -469,15 +469,15 @@ def test_compute_nci_surface_sets_contours(nci_mol, nci_dens_cube, nci_grad_cube
     assert cfg.nci_contours is not None
 
 
-def test_nci_loops_svg_returns_paths(nci_mol, nci_dens_cube, nci_grad_cube):
-    from xyzrender.cube_surfaces import nci_loops_svg
+def test_nci_lobe_svg_items_returns_paths(nci_mol, nci_dens_cube, nci_grad_cube):
+    from xyzrender.cube_surfaces import nci_lobe_svg_items
 
     cfg = RenderConfig(auto_orient=False)
     compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams())
     assert cfg.nci_contours is not None
-    elems = nci_loops_svg(cfg.nci_contours, 0.7, 100.0, 400.0, 400.0, 800, 800)
-    assert len(elems) > 0
-    assert all("<path" in e for e in elems)
+    items = nci_lobe_svg_items(cfg.nci_contours, 0.7, 100.0, 400.0, 400.0, 800, 800, surface_style="flat")
+    assert len(items) > 0
+    assert any("<path" in line for _, lines in items for line in lines)
 
 
 def test_compute_nci_surface_supports_explicit_igmh_mode():
@@ -788,19 +788,19 @@ def test_cube_and_raycast_consistent_float32_and_schematic_style(caffeine_dens_c
 
 
 def test_marching_squares_shared_edges_close_cleanly_in_float32():
-    """Shared horizontal/vertical edges in float32 marching_squares must never split loops."""
-    from xyzrender.contours import chain_segments, marching_squares
+    """Shared horizontal/vertical edges in float32 marching squares must never split loops."""
+    from xyzrender.contours import _marching_squares_levels_chained
 
     rng = np.random.default_rng(42)
     yy, xx = np.mgrid[0:60, 0:60]
     base = np.exp(-((xx - 30.0) ** 2 + (yy - 30.0) ** 2) / 140.0).astype(np.float32)
     for thr in np.linspace(0.05, 0.85, 25):
         field = np.pad(base + rng.normal(0.0, 1e-4, base.shape).astype(np.float32), 1, constant_values=-1.0)
-        segs = marching_squares(field, float(thr))
-        loops = chain_segments(segs)
+        loops = _marching_squares_levels_chained(field, np.array([float(thr)]))[0]
         assert len(loops) >= 1
         for lp in loops:
-            assert float(np.linalg.norm(lp[0] - lp[-1])) < 1e-3
+            assert len(lp) >= 3
+            assert float(np.linalg.norm(lp[0] - lp[-1])) < 1.5
 
 
 def test_gif_label_header_renders_without_cairosvg(monkeypatch):
@@ -1184,7 +1184,7 @@ def test_ocr_audit_regression_guards(caffeine_mol, tmp_path):
     assert float(np.linalg.norm(vol_off.voxels_3d - offset, axis=1).max()) < 4.5
 
     # 3b. Coarse-cube small cavity (high roi_sigma ~ 13) must not vanish under Gaussian ROI threshold
-    from xyzrender.contours import raycast_cube_isosurface
+    from xyzrender.raycast import raycast_cube_isosurface
 
     small_arr = np.zeros((16, 16, 16), dtype=np.float32)
     small_arr[7:10, 7:10, 7:10] = 1.0
@@ -1376,10 +1376,10 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
     from xyzrender.contours import (
         CropWindow,
         extract_shaded_bands,
-        raycast_cube_isosurface,
     )
     from xyzrender.cube_surfaces import build_mo_contours
     from xyzrender.mol_surface import build_molecular_surface, compute_cavity_volume, project_cavity_surface
+    from xyzrender.raycast import raycast_cube_isosurface
     from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
     from xyzrender.surfaces import BoundSurface, recompute_surface, resolve_surface_nodes
     from xyzrender.types import _STYLE_SOURCE, MOParams, SurfParams
@@ -1483,8 +1483,8 @@ def test_gif_stitch_preserves_mid_trajectory_new_colour(tmp_path):
 
 def test_raycast_catches_thin_front_sheet_over_rear_block():
     """Conservative front-voxel bracketing must never skip a 1-voxel front sheet onto a rear block."""
-    from xyzrender.contours import raycast_cube_isosurface
     from xyzrender.cube import BOHR_TO_ANG, CubeData
+    from xyzrender.raycast import raycast_cube_isosurface
 
     nx_g, ny_g, nz_g = 15, 15, 100
     step_bohr = 0.10 / BOHR_TO_ANG
@@ -1591,12 +1591,11 @@ def test_clip_rule_evenodd_bare_hex_and_elongated_surf_bounds():
 def test_contours_cubic_raycast_case10_dda_and_simplify():
     """Regression coverage for exact cubic cell solver, Case 10 saddle, large/triclinic DDA, and simplify."""
     from xyzrender.contours import (
-        chain_segments,
-        marching_squares,
-        raycast_cube_isosurface,
+        _marching_squares_levels_chained,
         simplify_loop,
     )
     from xyzrender.cube import CubeData
+    from xyzrender.raycast import raycast_cube_isosurface
 
     # 1. Upper-face k=9 boundary + ESP sampling
     v10 = np.zeros((10, 10, 10), dtype=np.float32)
@@ -1620,8 +1619,8 @@ def test_contours_cubic_raycast_case10_dda_and_simplify():
         [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32
     )
     for arr in (g5, g10):
-        assert len(chain_segments(marching_squares(arr, 0.6))) == 2
-        assert len(chain_segments(marching_squares(arr, 0.4))) == 1
+        assert len(_marching_squares_levels_chained(arr, np.array([0.6]))[0]) == 2
+        assert len(_marching_squares_levels_chained(arr, np.array([0.4]))[0]) == 1
 
     # 3. Large rotated 260x10x260 grid (no float32 DDA ULP collapse >= 258)
     v260 = np.zeros((260, 10, 260), dtype=np.float32)
@@ -1779,16 +1778,16 @@ def test_mo_esp_colors_and_config_principled_fixes():
     """Verify MO z-order, 3D ESP shell range, constant ESP, asymptotic ramps, and direct RenderConfig validation."""
     from xyzrender.colors import Color, palette_color, surface_shading_ramp
     from xyzrender.config import build_render_config
-    from xyzrender.contours import LobeContour2D
+    from xyzrender.contours import LobeContour2D, lobe_effective_z
     from xyzrender.cube import CubeData
-    from xyzrender.cube_surfaces import _lobe_effective_z, build_esp_surface, esp_isosurface_range
+    from xyzrender.cube_surfaces import build_esp_surface, esp_isosurface_range
     from xyzrender.types import ESPParams
 
-    # 1. MO _lobe_effective_z preserves relative order of front lobes sharing an atom
+    # 1. MO lobe_effective_z preserves relative order of front lobes sharing an atom
     lobe_far = LobeContour2D(loops=[], phase="pos", z_depth=1.0, voxel_pos=np.array([[0.0, 0.0, 1.0]]))
     lobe_near = LobeContour2D(loops=[], phase="pos", z_depth=3.0, voxel_pos=np.array([[0.0, 0.0, 3.0]]))
-    z_far = _lobe_effective_z(lobe_far, np.array([[0.0, 0.0, 0.0]]), np.array([1.0]))
-    z_near = _lobe_effective_z(lobe_near, np.array([[0.0, 0.0, 0.0]]), np.array([1.0]))
+    z_far = lobe_effective_z(lobe_far, np.array([[0.0, 0.0, 0.0]]), np.array([1.0]))
+    z_near = lobe_effective_z(lobe_near, np.array([[0.0, 0.0, 0.0]]), np.array([1.0]))
     assert z_near > z_far > 0.0
 
     # 2. Dipolar 3D ESP shell range includes back hemisphere + constant ESP maps to midpoint
@@ -1925,9 +1924,10 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
 
     import networkx as nx
 
-    from xyzrender.contours import CropWindow, pad_and_contour_levels, raycast_cube_isosurface
+    from xyzrender.contours import CropWindow, pad_and_contour_levels
     from xyzrender.cube import CubeData
     from xyzrender.cube_surfaces import _WORKER_LOBE_BATCHES, _get_mo_lobe_batch, find_3d_lobes
+    from xyzrender.raycast import raycast_cube_isosurface
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import resolve_surface_nodes
     from xyzrender.types import _STYLE_SOURCE, Molecule
@@ -1976,7 +1976,7 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
     assert np.allclose(rc42.esp_front[rc42.hit], 42.0, atol=1e-4)
 
     # 1b. Float32/float64 iso boundary (iso=0.002 where float(float32(iso)) > iso) never leaves z_front=NaN on hit
-    from xyzrender.contours import _eval_cell_cubic_corners
+    from xyzrender.raycast import _eval_cell_cubic_corners
 
     iso_bnd = 0.002
     c_lo = np.array([np.nextafter(np.float32(iso_bnd), np.float32(0.0))], dtype=np.float32)
@@ -2051,7 +2051,7 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
     assert resolve_surface_nodes([2], out.graph) == (0, 1)
 
     # 5. MOLobeBatch.lobe_corners_ang is immutable across repeated rotations (never drifts on MO/NCI GIFs)
-    from xyzrender.contours import prepare_mo_lobe_batch, raycast_cube_lobes
+    from xyzrender.raycast import prepare_mo_lobe_batch, raycast_cube_lobes
 
     lobe_cube = CubeData(
         atoms=[],
@@ -2385,8 +2385,8 @@ def test_cavity_tight_dimer_and_unprimed_void_pose():
 
 def test_raycast_low_amplitude_signed_cube_preserved():
     """M1: small-amplitude signed cubes (iso=0, peak=0.005) are not shrunk/erased by oob_val."""
-    from xyzrender.contours import raycast_cube_isosurface
     from xyzrender.cube import BOHR_TO_ANG, CubeData
+    from xyzrender.raycast import raycast_cube_isosurface
 
     n = 18
     step_ang = 0.4

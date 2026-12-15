@@ -238,31 +238,26 @@ def scene_bounds(
             groups.append((tip[None, :], padding))
     bounds = [_point_bounds(points, padding, axis, pivot) for points, padding in groups]
 
-    # Static surface precedence is retained; frame contours are prepared once
-    # before fitting, independently of the molecular full-orbit envelope.
-    surface_bounds = None
-    contour = cfg.dens_contours if cfg.dens_contours is not None else cfg.nci_contours
-    if cfg.mo_contours is not None:
-        mo = cfg.mo_contours
-        if mo.lobe_x_min is not None:
-            surface_bounds = np.array([mo.lobe_x_min, mo.lobe_y_min]), np.array([mo.lobe_x_max, mo.lobe_y_max])
-    elif contour is not None and any(lb.loops for lb in contour.lobes):
-        if contour.lobe_x_min is not None:
-            surface_bounds = (
-                np.array([contour.lobe_x_min, contour.lobe_y_min]),
-                np.array([contour.lobe_x_max, contour.lobe_y_max]),
-            )
-        else:
-            surface_bounds = np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])
+    # Union all populated static/frame cube surfaces before fitting, independently
+    # of the molecular full-orbit envelope.
+    for contour in (cfg.mo_contours, cfg.dens_contours, cfg.nci_contours):
+        if contour is not None and any(lb.loops for lb in contour.lobes):
+            if contour.lobe_x_min is not None:
+                bounds.append(
+                    (
+                        np.array([contour.lobe_x_min, contour.lobe_y_min]),
+                        np.array([contour.lobe_x_max, contour.lobe_y_max]),
+                    )
+                )
+            else:
+                bounds.append((np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])))
     if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
         esp = cfg.esp_surface
         if esp.img_bounds is not None:
             ex0, ex1, ey0, ey1 = esp.img_bounds
-            surface_bounds = np.array([ex0, ey0]), np.array([ex1, ey1])
+            bounds.append((np.array([ex0, ey0]), np.array([ex1, ey1])))
         else:
-            surface_bounds = np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])
-    if surface_bounds is not None:
-        bounds.append(surface_bounds)
+            bounds.append((np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])))
     for ms in cfg.mol_surfaces:
         if ms.lobe is not None and ms.lobe.loops:
             x0 = ms.lobe_x_min if ms.lobe_x_min is not None else ms.x_min

@@ -21,26 +21,20 @@ from xyzrender.contours import (
     connected_components_3d_flat,
     crop_nonzero_grid,
     extract_elevation_contours,
-    extract_neutral_shade_bands,
-    extract_scalar_bands,
+    extract_scalar_and_shade,
     extract_shaded_bands,
     extrapolate_outside_mask,
     gaussian_blur_2d,
     half_lambert_field,
-    mask_far_outside,
-    neutral_shade_svg,
-    normalize_scalar_field,
     pad_and_contour,
-    raycast_cube_isosurface,
     raycast_to_shaded_lobe,
-    render_clipped_bands_svg,
     render_lobe_svg,
+    render_scalar_bands_svg,
     resolve_surface_bands,
-    scalar_bands_svg,
-    square_ray_grid,
     tight_loop_bounds,
 )
 from xyzrender.cube import BOHR_TO_ANG, CubeData, edt_3d, gaussian_blur_3d, prepare_cube
+from xyzrender.raycast import raycast_cube_isosurface, square_ray_grid
 
 if TYPE_CHECKING:
     from xyzrender.types import RenderConfig
@@ -333,27 +327,26 @@ def build_molecular_surface(
                 raise ValueError("scalar_range must have finite bounds with vmin <= vmax")
         else:
             vmin, vmax = map(float, np.percentile(sc_vals, [3, 97]))
-        sc_norm_raw, is_const_sc = normalize_scalar_field(sc_c, vmin, vmax)
-        if is_const_sc:
-            prop_base = palette_color(palette, 0.5).hex
-        else:
-            sc_norm = mask_far_outside(sc_norm_raw, mask, fill=-1.0)
-            n_prop = resolve_surface_bands(surface_style, surface_bands, default_banded=16, default_smooth=24)
-            prop_base = palette_color(palette, 0.0).hex
-            prop_bands = extract_scalar_bands(
-                sc_norm, crop, n_prop, lambda t: palette_color(palette, t).hex, min_perimeter=6.0, spacing=3.8
-            )
-
-        if light_field is not None:
-            shadow_bands, highlight_bands = extract_neutral_shade_bands(
-                light_field,
-                mask,
-                crop,
-                surface_style=surface_style,
-                surface_gradient_strength=surface_gradient_strength,
-                min_perimeter=7.0,
-                spacing=3.8,
-            )
+        n_prop = resolve_surface_bands(surface_style, surface_bands, default_banded=16, default_smooth=24)
+        _, _, prop_base, prop_bands, shadow_bands, highlight_bands = extract_scalar_and_shade(
+            crop,
+            mask,
+            sc_c,
+            None,
+            vmin,
+            vmax,
+            lambda t: palette_color(palette, t).hex,
+            n_bands=n_prop,
+            surface_style=surface_style,
+            want_shade=light_field is not None,
+            surface_gradient_strength=surface_gradient_strength,
+            scalar_blur=0.0,
+            band_min_perimeter=6.0,
+            band_spacing=3.8,
+            shade_min_perimeter=7.0,
+            shade_spacing=3.8,
+            light_field=light_field,
+        )
     elif light_field is not None:
         n_bands = resolve_surface_bands(surface_style, surface_bands)
         sp = 4.4 if n_bands >= 12 else 4.0
@@ -922,17 +915,20 @@ def molecular_surface_svg(
             )
             lines.append("  </g>")
             return lines
-        inner_paths = scalar_bands_svg(
-            d_outer, surf.prop_base_color, surf.prop_bands, surf, scale, cx, cy, canvas_w, canvas_h
-        )
-        inner_paths.extend(
-            neutral_shade_svg(surf.shadow_bands, surf.highlight_bands, surf, scale, cx, cy, canvas_w, canvas_h)
-        )
-        return render_clipped_bands_svg(
+        return render_scalar_bands_svg(
             d_outer,
             cid,
             surf.opacity,
-            inner_paths,
+            surf.prop_base_color,
+            surf.prop_bands,
+            surf.shadow_bands,
+            surf.highlight_bands,
+            surf,
+            scale,
+            cx,
+            cy,
+            canvas_w,
+            canvas_h,
             outline_width=out_w,
             outline_color=out_col,
         )
