@@ -24,9 +24,8 @@ if TYPE_CHECKING:
     from xyzrender.colors import Color
     from xyzrender.contours import SurfaceContours
     from xyzrender.cube import CubeData
-    from xyzrender.esp import ESPSurface
+    from xyzrender.cube_surfaces import ESPSurface, NCIContours
     from xyzrender.mol_surface import MolecularSurface
-    from xyzrender.nci import NCIContours
     from xyzrender.parsers import MolData
 
 

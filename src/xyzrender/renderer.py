@@ -29,7 +29,7 @@ from xyzrender.colors import (
     resolve_color,
 )
 from xyzrender.config import bind_appearance, capture_hydrogen_visibility
-from xyzrender.dens import dens_layers_svg
+from xyzrender.cube_surfaces import cube_surface_overlays
 from xyzrender.export import FONT_MONO, FONT_SANS
 from xyzrender.hull import (
     get_convex_hull_edges_silhouette,
@@ -40,7 +40,6 @@ from xyzrender.hull import (
     normalize_hull_subsets,
 )
 from xyzrender.interlock import compute_interlock_polygons
-from xyzrender.mo import mo_lobe_svg_items
 from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
 from xyzrender.types import ATOM_APPEARANCE, BOND_APPEARANCE, BondAppearance, BondStyle, RenderConfig, ScalarLegend
 from xyzrender.utils import project_point, ring_side
@@ -690,30 +689,6 @@ def _build_depth_overlays(
     n = len(ctx.symbols)
     overlays: list[tuple[float, list[str]]] = []
 
-    if cfg.nci_contours is not None:
-        from xyzrender.config import effective_surface_opacity
-        from xyzrender.nci import nci_lobe_svg_items
-
-        overlays.extend(
-            nci_lobe_svg_items(
-                cfg.nci_contours,
-                effective_surface_opacity(cfg, default=cfg.nci_opacity),
-                ctx.scale,
-                ctx.cx,
-                ctx.cy,
-                ctx.canvas_w,
-                ctx.canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=mesh_sw,
-                mesh_inner_width=mesh_inner_sw,
-                outline_width=cfg.surface_outline_width * ctx.scale_ratio,
-                outline_color=cfg.surface_outline_color,
-                atom_pos=ctx.pos,
-                atom_radii=ctx.radii,
-                config=cfg,
-            )
-        )
-
     if cfg.pore_spheres and cfg.pore_node_ids:
         from xyzrender.contours import SCHEMATIC_STYLES, resolve_surface_bands
         from xyzrender.hull import pore_size_colors
@@ -776,77 +751,22 @@ def _build_depth_overlays(
                 )
             )
 
-    if cfg.mo_contours is not None:
-        from xyzrender.config import effective_surface_opacity
-
-        mo_fog_z_front = float(ctx.pos[:, 2].max())
-        mo_fog_z_range = float(max(ctx.pos[:, 2].max() - ctx.pos[:, 2].min(), 1e-6))
-        overlays.extend(
-            mo_lobe_svg_items(
-                cfg.mo_contours,
-                effective_surface_opacity(cfg),
-                ctx.scale,
-                ctx.cx,
-                ctx.cy,
-                ctx.canvas_w,
-                ctx.canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=mesh_sw,
-                mesh_inner_width=mesh_inner_sw,
-                outline_width=cfg.surface_outline_width * ctx.scale_ratio,
-                outline_color=cfg.surface_outline_color,
-                atom_pos=ctx.pos,
-                atom_radii=ctx.radii,
-                fog_enabled=cfg.fog,
-                fog_strength=cfg.fog_strength,
-                fog_col=ctx.fog_col,
-                fog_z_front=mo_fog_z_front,
-                fog_z_range=mo_fog_z_range,
-                config=cfg,
-            )
-        )
-
-    if cfg.dens_contours is not None and cfg.dens_contours.lobes:
-        from xyzrender.config import effective_surface_opacity
-
-        dens_lines = dens_layers_svg(
-            cfg.dens_contours,
-            effective_surface_opacity(cfg),
+    overlays.extend(
+        cube_surface_overlays(
+            cfg,
             ctx.scale,
             ctx.cx,
             ctx.cy,
             ctx.canvas_w,
             ctx.canvas_h,
-            surface_style=cfg.surface_style,
             stroke_width=mesh_sw,
             mesh_inner_width=mesh_inner_sw,
             outline_width=cfg.surface_outline_width * ctx.scale_ratio,
-            outline_color=cfg.surface_outline_color,
-            config=cfg,
+            atom_pos=ctx.pos,
+            atom_radii=ctx.radii,
+            fog_col=ctx.fog_col,
         )
-        if dens_lines:
-            overlays.append((cfg.dens_contours.lobes[0].z_depth, dens_lines))
-
-    if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
-        from xyzrender.config import effective_surface_opacity
-        from xyzrender.esp import esp_surface_svg
-
-        esp_lines = esp_surface_svg(
-            cfg.esp_surface,
-            ctx.scale,
-            ctx.cx,
-            ctx.cy,
-            ctx.canvas_w,
-            ctx.canvas_h,
-            effective_surface_opacity(cfg),
-            stroke_width=mesh_sw,
-            mesh_inner_width=mesh_inner_sw,
-            outline_width=cfg.surface_outline_width * ctx.scale_ratio,
-            outline_color=cfg.surface_outline_color,
-            clip_id="esp",
-        )
-        if esp_lines:
-            overlays.append((cfg.esp_surface.z_depth, esp_lines))
+    )
 
     for i, ms in _iter_mol_surfaces(cfg, "interleaved"):
         ms_lines = _mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}")

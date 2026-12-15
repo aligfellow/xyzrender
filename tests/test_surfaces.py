@@ -171,7 +171,7 @@ def igmh_intra_cube():
 
 
 def test_find_nci_regions_detects_low_rdg_blob():
-    from xyzrender.nci import find_nci_regions
+    from xyzrender.cube_surfaces import find_nci_regions
 
     # 10x10x10 grid with a small low-RDG blob in the centre
     grad = np.ones((10, 10, 10), dtype=float)
@@ -184,7 +184,7 @@ def test_find_nci_regions_detects_low_rdg_blob():
 
 
 def test_find_nci_regions_two_blobs():
-    from xyzrender.nci import find_nci_regions
+    from xyzrender.cube_surfaces import find_nci_regions
 
     grad = np.ones((15, 15, 15), dtype=float)
     grad[2:4, 2:4, 2:4] = 0.1
@@ -196,7 +196,7 @@ def test_find_nci_regions_two_blobs():
 
 
 def test_find_nci_regions_empty_when_all_above():
-    from xyzrender.nci import find_nci_regions
+    from xyzrender.cube_surfaces import find_nci_regions
 
     grad = np.ones((8, 8, 8), dtype=float)
     regions = find_nci_regions(grad, np.eye(3), isovalue=0.3)
@@ -204,7 +204,7 @@ def test_find_nci_regions_empty_when_all_above():
 
 
 def test_find_nci_regions_detects_high_dg_blob_for_igmh():
-    from xyzrender.nci import find_nci_regions
+    from xyzrender.cube_surfaces import find_nci_regions
 
     dg = np.zeros((10, 10, 10), dtype=float)
     dg[4:6, 4:6, 4:6] = 0.4
@@ -216,20 +216,20 @@ def test_find_nci_regions_detects_high_dg_blob_for_igmh():
 
 
 def test_classify_surface_field_identifies_nci_grad_as_low_field(nci_grad_cube):
-    from xyzrender.nci import classify_surface_field
+    from xyzrender.cube_surfaces import classify_surface_field
 
     assert classify_surface_field(nci_grad_cube.grid_data) == "low_field"
 
 
 def test_classify_surface_field_identifies_igmh_cubes_as_high_field(igmh_inter_cube, igmh_intra_cube):
-    from xyzrender.nci import classify_surface_field
+    from xyzrender.cube_surfaces import classify_surface_field
 
     assert classify_surface_field(igmh_inter_cube.grid_data) == "high_field"
     assert classify_surface_field(igmh_intra_cube.grid_data) == "high_field"
 
 
 def test_build_nci_contours_rejects_mismatched_grids():
-    from xyzrender.nci import build_nci_contours
+    from xyzrender.cube_surfaces import build_nci_contours
 
     color_cube = cube_from_array(np.zeros((8, 8, 8), dtype=float))
     surface_cube = cube_from_array(np.zeros((7, 8, 8), dtype=float))
@@ -239,7 +239,7 @@ def test_build_nci_contours_rejects_mismatched_grids():
 
 
 def test_build_nci_contours_supports_igmh_surface_mode():
-    from xyzrender.nci import build_nci_contours
+    from xyzrender.cube_surfaces import build_nci_contours
 
     sl2r = np.zeros((12, 12, 12), dtype=float)
     sl2r[4:8, 4:8, 4:8] = -0.2
@@ -254,7 +254,7 @@ def test_build_nci_contours_supports_igmh_surface_mode():
 
 
 def test_build_nci_contours_uses_igmh_default_isovalue_when_nci_default_would_hide_surface():
-    from xyzrender.nci import build_nci_contours
+    from xyzrender.cube_surfaces import build_nci_contours
 
     sl2r = np.zeros((12, 12, 12), dtype=float)
     sl2r[4:8, 4:8, 4:8] = -0.2
@@ -269,7 +269,7 @@ def test_build_nci_contours_uses_igmh_default_isovalue_when_nci_default_would_hi
 
 
 def test_build_nci_contours_auto_classifies_high_field_surface():
-    from xyzrender.nci import build_nci_contours
+    from xyzrender.cube_surfaces import build_nci_contours
 
     sl2r = np.zeros((12, 12, 12), dtype=float)
     sl2r[4:8, 4:8, 4:8] = -0.2
@@ -301,7 +301,7 @@ def test_compute_dens_surface_sets_contours(caffeine_mol, caffeine_dens_cube):
 
 
 def test_dens_layers_svg_returns_paths(caffeine_mol, caffeine_dens_cube):
-    from xyzrender.dens import dens_layers_svg
+    from xyzrender.cube_surfaces import dens_layers_svg
 
     cfg = RenderConfig(auto_orient=False)
     compute_dens_surface(caffeine_mol, caffeine_dens_cube, cfg, DensParams())
@@ -341,7 +341,7 @@ def test_compute_esp_surface_sets_surface(caffeine_mol, caffeine_dens_cube, caff
 
 
 def test_esp_surface_svg_returns_elements(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
-    from xyzrender.esp import esp_surface_svg
+    from xyzrender.cube_surfaces import esp_surface_svg
 
     cfg = RenderConfig(auto_orient=False)
     compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
@@ -378,7 +378,7 @@ def test_render_svg_esp_palette_changes_colorbar(caffeine_mol, caffeine_dens_cub
 
 
 def test_render_svg_esp_colorbar_uses_actual_range(caffeine_mol):
-    from xyzrender.esp import ESPSurface
+    from xyzrender.cube_surfaces import ESPSurface
     from xyzrender.renderer import render_svg
 
     cfg = RenderConfig(auto_orient=False, cbar=True)
@@ -402,7 +402,7 @@ def test_render_svg_esp_colorbar_uses_actual_range(caffeine_mol):
 
 def test_esp_surface_preserves_shell_potential_scale():
     """A Gaussian density with ESP=x should retain a range comparable to its shell radius."""
-    from xyzrender.esp import build_esp_surface
+    from xyzrender.cube_surfaces import build_esp_surface
 
     n = 28
     step = 0.5
@@ -470,7 +470,7 @@ def test_compute_nci_surface_sets_contours(nci_mol, nci_dens_cube, nci_grad_cube
 
 
 def test_nci_loops_svg_returns_paths(nci_mol, nci_dens_cube, nci_grad_cube):
-    from xyzrender.nci import nci_loops_svg
+    from xyzrender.cube_surfaces import nci_loops_svg
 
     cfg = RenderConfig(auto_orient=False)
     compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams())
@@ -510,7 +510,7 @@ def test_compute_nci_surface_auto_classifies_high_field_surface():
 
 def test_density_contour_inner_rings_match_cropped_bounds():
     """Cropped density contour/dot inner rings must not double-apply scale_offset."""
-    from xyzrender.dens import build_density_contours
+    from xyzrender.cube_surfaces import build_density_contours
 
     n = 20
     step = 0.5
@@ -542,7 +542,7 @@ def test_density_contour_inner_rings_match_cropped_bounds():
 
 def test_esp_pure_vector_has_no_raster_and_maps_cropped_bounds():
     """Pure-SVG ESP emits zero <image> elements and maps cropped contours to world bounds."""
-    from xyzrender.esp import build_esp_surface, esp_surface_svg
+    from xyzrender.cube_surfaces import build_esp_surface, esp_surface_svg
 
     n = 20
     step = 0.5
@@ -574,8 +574,7 @@ def test_esp_pure_vector_has_no_raster_and_maps_cropped_bounds():
 
 def test_density_and_esp_empty_above_isovalue_return_empty():
     """Isovalues above cube maximum return empty surfaces instead of raising ValueError."""
-    from xyzrender.dens import build_density_contours
-    from xyzrender.esp import build_esp_surface
+    from xyzrender.cube_surfaces import build_density_contours, build_esp_surface
 
     arr = np.full((6, 6, 6), 0.01, dtype=float)
     dens_cube = cube_from_array(arr)
@@ -591,7 +590,7 @@ def test_density_and_esp_empty_above_isovalue_return_empty():
 
 def test_nci_dens_cutoff_filters_high_density_voxels():
     """NCIParams.dens_cutoff excludes voxels where abs(rho) > dens_cutoff."""
-    from xyzrender.nci import build_nci_contours
+    from xyzrender.cube_surfaces import build_nci_contours
 
     grad = np.full((12, 12, 12), 1.0, dtype=float)
     grad[4:8, 4:8, 4:8] = 0.1  # low-RDG interaction region
@@ -638,8 +637,7 @@ def test_esp_pure_vector_pdf_preserves_translucency(caffeine_mol, caffeine_dens_
 
 def test_mo_and_dens_shaded_styles_emit_vector_bands(caffeine_mol, caffeine_dens_cube):
     """Banded and gradient surface styles emit clean ray-cast pure-vector shading."""
-    from xyzrender.dens import build_density_contours, dens_layers_svg
-    from xyzrender.mo import build_mo_contours, mo_lobe_svg_items
+    from xyzrender.cube_surfaces import build_density_contours, build_mo_contours, dens_layers_svg, mo_lobe_svg_items
     from xyzrender.types import MOParams
 
     dens_band = build_density_contours(caffeine_dens_cube, isovalue=0.002, color="#4a7fb5", surface_style="banded")
@@ -777,8 +775,7 @@ def test_discrete_palette_and_shading_ramp():
 def test_cube_and_raycast_consistent_float32_and_schematic_style(caffeine_dens_cube, caffeine_esp_cube):
     """Cube grids store float32 consistently; 'schematic' is canonical and removed 'solid' raises ValueError."""
     from xyzrender.config import build_config
-    from xyzrender.dens import build_density_contours
-    from xyzrender.esp import build_esp_surface
+    from xyzrender.cube_surfaces import build_density_contours, build_esp_surface
 
     assert caffeine_dens_cube.grid_data.dtype == np.float32
     dens_s = build_density_contours(caffeine_dens_cube, isovalue=0.002, color="#4f8fd6", surface_style="schematic")
@@ -885,7 +882,7 @@ def test_surface_gradient_strength_controls_contrast(
     """surface_gradient_strength independently controls shading contrast (0=flat, higher=wider range)."""
     from xyzrender.colors import Color, surface_shading_ramp
     from xyzrender.config import build_config
-    from xyzrender.esp import build_esp_surface
+    from xyzrender.cube_surfaces import build_esp_surface
     from xyzrender.mol_surface import build_molecular_surface
 
     # 0.0 -> completely flat ramp AND single unclipped path on single-colour surfaces
@@ -899,8 +896,7 @@ def test_surface_gradient_strength_controls_contrast(
     assert abs(len(svg_s0) - len(svg_flat)) < 200
 
     # Density flat & schematic use exact 3D raycast silhouettes (same resolution/extent as banded)
-    from xyzrender.dens import build_density_contours
-    from xyzrender.mo import build_mo_contours
+    from xyzrender.cube_surfaces import build_density_contours, build_mo_contours
 
     d_band = build_density_contours(caffeine_dens_cube, 0.002, "#4682b4", surface_style="banded")
     d_flat = build_density_contours(caffeine_dens_cube, 0.002, "#4682b4", surface_style="flat")
@@ -1272,7 +1268,7 @@ def test_esp_wireframe_contour_mesh_dot_distinct_and_pdf_safe(caffeine_dens_cube
     """ESP contour, mesh, and dot emit distinct pure SVG 1.0 coloured wireframes (zero <mask>/<image>)."""
     import re
 
-    from xyzrender.esp import build_esp_surface, esp_surface_svg
+    from xyzrender.cube_surfaces import build_esp_surface, esp_surface_svg
 
     svgs: dict[str, str] = {}
     for style in ("contour", "mesh", "dot"):
@@ -1308,7 +1304,7 @@ def test_surface_selectors_occlusion_simplify_and_config_validation(caffeine_mol
     from xyzrender.colors import Color, surface_shading_ramp
     from xyzrender.config import build_config
     from xyzrender.contours import extract_neutral_shade_bands, simplify_loop
-    from xyzrender.dens import build_density_contours, dens_layers_svg
+    from xyzrender.cube_surfaces import build_density_contours, dens_layers_svg
     from xyzrender.mol_surface import _project_25d_spheres
     from xyzrender.surfaces import resolve_surface_nodes
 
@@ -1382,7 +1378,7 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
         extract_shaded_bands,
         raycast_cube_isosurface,
     )
-    from xyzrender.mo import build_mo_contours
+    from xyzrender.cube_surfaces import build_mo_contours
     from xyzrender.mol_surface import build_molecular_surface, compute_cavity_volume, project_cavity_surface
     from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
     from xyzrender.surfaces import BoundSurface, recompute_surface, resolve_surface_nodes
@@ -1785,8 +1781,7 @@ def test_mo_esp_colors_and_config_principled_fixes():
     from xyzrender.config import build_render_config
     from xyzrender.contours import LobeContour2D
     from xyzrender.cube import CubeData
-    from xyzrender.esp import build_esp_surface, esp_isosurface_range
-    from xyzrender.mo import _lobe_effective_z
+    from xyzrender.cube_surfaces import _lobe_effective_z, build_esp_surface, esp_isosurface_range
     from xyzrender.types import ESPParams
 
     # 1. MO _lobe_effective_z preserves relative order of front lobes sharing an atom
@@ -1932,7 +1927,7 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
 
     from xyzrender.contours import CropWindow, pad_and_contour_levels, raycast_cube_isosurface
     from xyzrender.cube import CubeData
-    from xyzrender.mo import _WORKER_LOBE_BATCHES, _get_mo_lobe_batch, find_3d_lobes
+    from xyzrender.cube_surfaces import _WORKER_LOBE_BATCHES, _get_mo_lobe_batch, find_3d_lobes
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import resolve_surface_nodes
     from xyzrender.types import _STYLE_SOURCE, Molecule
@@ -2086,7 +2081,7 @@ def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, nci_mol, nci_den
     """Unified pure-SVG NCI defaults to mapped colouring, interleaves via lobe_effective_z, and rotates in GIFs."""
     from xyzrender.api import render_gif
     from xyzrender.contours import lobe_effective_z
-    from xyzrender.nci import nci_lobe_svg_items
+    from xyzrender.cube_surfaces import nci_lobe_svg_items
     from xyzrender.renderer import render_svg
 
     assert NCIParams().color_mode == "mapped"
@@ -2194,7 +2189,7 @@ def test_pore_cube_binary_and_sdf_spacings_auto_interleaved_dens(tmp_path, caffe
 
     import xyzrender as xr
     from xyzrender.cube import BOHR_TO_ANG, is_binary_grid, parse_cube, smooth_binary_cube
-    from xyzrender.dens import build_density_contours
+    from xyzrender.cube_surfaces import build_density_contours
 
     # Continuous enclosing QM density cube places z_depth strictly in front of all atoms
     assert is_binary_grid(caffeine_dens_cube.grid_data) is False
@@ -2663,7 +2658,7 @@ def test_surf_cmap_matches_legend_under_hide_metals():
 def test_nci_worker_cache_compact_and_paired_axis_refinement():
     """M3/L1: prime_nci_cache omits giant cubes/batches; paired NCI cubes stay shape-aligned across threshold."""
     from xyzrender.cube import BOHR_TO_ANG, CubeData
-    from xyzrender.nci import _prepare_nci_cubes, prime_nci_cache
+    from xyzrender.cube_surfaces import _prepare_nci_cubes, prime_nci_cache
     from xyzrender.types import NCIParams
 
     n = 12

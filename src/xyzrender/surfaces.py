@@ -541,20 +541,15 @@ def recompute_surface(
         raise ValueError("Volume surface recomputation requires a loaded cube")
     if prime_only:
         from xyzrender.contours import cube_frame_bounds
+        from xyzrender.cube_surfaces import prime_dens_cache, prime_esp_cache, prime_mo_cache, prime_nci_cache
 
         if isinstance(surface.params, MOParams):
-            from xyzrender.mo import prime_mo_cache
-
             prime_mo_cache(surface.cube, surface.params.isovalue, cache)
         elif isinstance(surface.params, ESPParams):
-            from xyzrender.esp import prime_esp_cache
-
             if surface.aux_cube is None:
                 raise ValueError("ESP surface requires an auxiliary potential cube")
             prime_esp_cache(surface.cube, surface.aux_cube, surface.params, cfg, cache)
         elif isinstance(surface.params, NCIParams):
-            from xyzrender.nci import prime_nci_cache
-
             if surface.aux_cube is None:
                 raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
             prime_nci_cache(
@@ -565,22 +560,17 @@ def recompute_surface(
                 iso_was_explicit=surface.iso_was_explicit,
             )
         else:
-            from xyzrender.dens import prime_dens_cache
-
             prime_dens_cache(surface.cube, surface.params.isovalue, cfg.surface_style, cache)
         cube_frame_bounds(surface.cube, graph, cache, surface.pose)
         return
     from xyzrender.config import effective_surface_opacity
+    from xyzrender.cube_surfaces import recompute_dens, recompute_esp, recompute_mo, recompute_nci
 
     if isinstance(surface.params, MOParams):
-        from xyzrender.mo import recompute_mo
-
         recompute_mo(
             graph, cfg, surface.params, surface.cube, effective_surface_opacity(cfg), cache, _pose=surface.pose
         )
     elif isinstance(surface.params, ESPParams):
-        from xyzrender.esp import recompute_esp
-
         if surface.aux_cube is None:
             raise ValueError("ESP surface requires an auxiliary potential cube")
         recompute_esp(
@@ -594,8 +584,6 @@ def recompute_surface(
             _pose=surface.pose,
         )
     elif isinstance(surface.params, NCIParams):
-        from xyzrender.nci import recompute_nci
-
         if surface.aux_cube is None:
             raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
         recompute_nci(
@@ -610,8 +598,6 @@ def recompute_surface(
             _pose=surface.pose,
         )
     else:
-        from xyzrender.dens import recompute_dens
-
         recompute_dens(
             graph, cfg, surface.params, surface.cube, effective_surface_opacity(cfg), cache, _pose=surface.pose
         )
@@ -722,7 +708,7 @@ def _compute_mo_surface(
     params: MOParams,
 ) -> None:
     """Build surface data from an already-resolved model view."""
-    from xyzrender.mo import build_mo_contours
+    from xyzrender.cube_surfaces import build_mo_contours
 
     surface = bind_surface(mol, cube, cfg, params)
     assert surface.cube is not None
@@ -771,7 +757,7 @@ def _compute_dens_surface(
 ) -> None:
     """Build surface data from an already-resolved model view."""
     from xyzrender.colors import resolve_color
-    from xyzrender.dens import build_density_contours
+    from xyzrender.cube_surfaces import build_density_contours
 
     surface = bind_surface(mol, cube, cfg, params)
     assert surface.cube is not None
@@ -833,7 +819,7 @@ def _compute_esp_surface(
     """Build surface data from an already-resolved model view."""
     from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
     from xyzrender.config import effective_surface_opacity
-    from xyzrender.esp import build_esp_surface
+    from xyzrender.cube_surfaces import build_esp_surface
 
     pose = mol._surface_pose(dens_cube)
     atom_pos = np.array(
@@ -909,7 +895,7 @@ def _compute_nci_surface(
     iso_was_explicit: bool = False,
 ) -> None:
     """Build surface data from an already-resolved model view."""
-    from xyzrender.nci import build_nci_contours
+    from xyzrender.cube_surfaces import build_nci_contours
 
     pose = mol._surface_pose(dens_cube)
     cfg.nci_contours = build_nci_contours(

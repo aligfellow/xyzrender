@@ -6,7 +6,7 @@ import numpy as np
 
 from xyzrender.contours import chain_segments, cube_corners_ang, marching_squares
 from xyzrender.cube import BOHR_TO_ANG, CubeData, parse_cube
-from xyzrender.mo import find_3d_lobes
+from xyzrender.cube_surfaces import find_3d_lobes
 
 # ---------------------------------------------------------------------------
 # marching_squares
@@ -436,7 +436,7 @@ def test_coarse_nci_recompute_handles_refined_grid():
     """recompute_nci on a coarse (>0.40 Bohr) cube pair keeps field and dens grids compatible across frames."""
     import networkx as nx
 
-    from xyzrender.nci import build_nci_contours, recompute_nci
+    from xyzrender.cube_surfaces import build_nci_contours, recompute_nci
     from xyzrender.types import NCIParams, RenderConfig
 
     n = 11
@@ -550,7 +550,7 @@ def test_ocr_audit_regression_fixes():
 
     from xyzrender.config import _stereocenter_hydrogens
     from xyzrender.contours import SurfaceContours
-    from xyzrender.mo import build_mo_contours, prime_mo_cache, recompute_mo
+    from xyzrender.cube_surfaces import build_mo_contours, prime_mo_cache, recompute_mo
     from xyzrender.renderer import drawing_scene, scene_bounds
     from xyzrender.surfaces import resolve_surface_nodes
     from xyzrender.types import _STYLE_SOURCE, MOParams, RenderConfig

@@ -116,7 +116,7 @@ class LobeContour2D:
 class ContourGrid(Protocol):
     """Protocol for 2D projection grid metadata used by SVG path converters.
 
-    Both :class:`SurfaceContours` and :class:`~xyzrender.nci.NCIContours`
+    Both :class:`SurfaceContours` and :class:`~xyzrender.cube_surfaces.NCIContours`
     satisfy this protocol, allowing :func:`combined_path_d` to accept
     either type without inheritance coupling.
     """
