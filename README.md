@@ -220,6 +220,12 @@ Full usage, the Python API guide, every flag, and runnable examples live in the 
 |-----------------------|------------------------|----------|---------------|
 | ![nci surf](examples/images/base-pair-nci_surf.svg) | ![nci pi](examples/images/phenol_di-nci_surf.svg) | ![nci mesh](examples/images/base-pair-nci_mesh.svg) | ![vectors](examples/images/ethanol_dip.svg) |
 
+### Proteins (PDB & mmCIF)
+
+| Cartoon | Back SES (`--surf`) | Hydrophobicity SES | Focused pocket + NCIs | Crystal + AlphaFold pLDDT |
+|---------|---------------------|--------------------|-----------------------|---------------------------|
+| ![7rpz cartoon](examples/images/7rpz_cartoon.svg) | ![7rpz surf](examples/images/7rpz_surf.svg) | ![7rpz hydro](examples/images/7rpz_hydro.svg) | ![7rpz pocket](examples/images/7rpz_pocket.svg) | ![7rpz overlay af](examples/images/7rpz_overlay_af.svg) |
+
 ### File formats
 
 | PDB | SMILES |

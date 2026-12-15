@@ -122,16 +122,16 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 | `--mo` | MO lobes shortcut from `.cube` or `.cub` input (bipolar ±0.05, default `x:-30` tilt) |
 | `--dens` | Electron density isosurface shortcut from `.cube` or `.cub` input (default `iso=0.001`) |
 | `--esp CUBE` | ESP colour mapping shortcut (density + ESP cubes; 100% pure-vector SVG, default `rainbow`) |
-| `--surf [ATOMS]` | Render fast 2.5D solvent/vdW molecular surface (optional atom selector; inherits `--cmap` if active) |
-| `--surf-color COLOR` | Molecular surface base color (default: `steelblue`) |
+| `--surf [ATOMS]` | Render fast 2.5D solvent/vdW molecular surface (bare = all atoms on molecules, polymer on proteins; accepts `protein`, `ligand`, ligand resname e.g. `6IC`, `all`, `protein,ligand`, or indices; inherits `--cmap` if active) |
+| `--surf-color COLOR` | Molecular surface base color (default: `steelblue` for molecules, `lightgray` for proteins; or `hydrophobicity` on proteins) |
 | `--surf-probe ANG` | Solvent probe radius for `--surf` in Å (default: 1.4) |
-| `--surf-layer LAYER` | Depth placement for `--surf`: `front` (default) or `back` |
-| `--surf-opacity FLOAT` | External molecular surface opacity (0–1; decouples `--surf` from cube/void opacity) |
-| `--void [ATOMS]` | Render automatic rolling-ball percolation internal cavity SDF (supports multi-replica supercells) |
+| `--surf-layer LAYER` | Depth placement for `--surf`: `front` (default for molecules) or `back` (default for proteins) |
+| `--surf-opacity FLOAT` | External molecular surface opacity 0–1 (default: `0.7` for molecules, `0.35` for proteins; decouples `--surf` from cube/void opacity) |
+| `--void [ATOMS]` | Render automatic rolling-ball percolation internal cavity SDF (supports multi-replica supercells and protein selectors) |
 | `--void-color COLOR` | Internal cavity surface color (default: `peru`) |
 | `--void-probe ANG` | Inner rolling-ball probe radius for `--void` in Å (default: auto) |
 | `--void-opacity FLOAT` | Internal void surface opacity (0–1; decouples `--void` from `--surf` / cube opacity) |
-| `--nci-surf CUBE` | Interaction surface cube — auto-classified as `low_field` (NCIPLOT RDG) or `high_field` (Multiwfn IGMH δg) |
+| `--nci-surf CUBE` | Interaction surface cube — uses input `.cube` or `--cube DENS`; auto-classified as `low_field` (NCIPLOT RDG) or `high_field` (Multiwfn IGMH δg) |
 | `--nci-mode MODE` | NCI surface coloring: `mapped` (default, per-point sign(λ₂)·ρ), `avg` (per-patch mean), `uniform`, or a colour name/hex |
 | `--iso` | Isosurface threshold. Defaults: MO `0.05`, density/ESP `0.001`. Interaction surfaces are *starting points* — tune per cube: low-field RDG `0.3`; IGMH `dg_inter` `0.005`, `dg_intra` `0.05`–`0.3` |
 | `--opacity` | Surface / overlay / ensemble opacity (0–1; defaults: `0.7` cubes/void/small-mol surf, `0.9` NCI) |
@@ -162,8 +162,8 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 
 | Flag | Description |
 |------|-------------|
-| `--overlay FILE` | Second structure to overlay (RMSD-aligned onto the primary). Different atom counts handled via shared-scaffold alignment |
-| `--overlay-color COLOR` | Overlay atom colour (bonds auto-darkened 30 %) |
+| `--overlay FILE` | Overlay molecule, protein, or docked ligand poses (repeatable; Cα-aligns proteins, preserves receptor frame for docked poses, auto-expands multi-pose SDF/XYZ on proteins) |
+| `--overlay-color COLOR` | Overlay colour(s), palette, or protein mode (`plddt`, `ss`, `chain`, `rainbow`, …; comma-separated for multiple overlays) |
 | `--opacity FLOAT` | Transparency 0–1. Applied to the overlay when `--overlay` is set, to the ensemble when `--ensemble` is set, else to surfaces |
 | `--overlay-atom-scale FLOAT` | Absolute atom radius scale for the overlay only (mirrors `--atom-scale`) |
 | `--overlay-bond-width FLOAT` | Absolute bond width for the overlay only |
@@ -240,6 +240,23 @@ Available rotation axes: `x`, `y`, `z`, `xy`, `xz`, `yz`, `yx`, `zx`, `zy`. Pref
 Fixed rotation, bounce and diffuse motion also accept exactly 3-digit Miller
 indices (e.g. `111`, `001`) when the prepared scene has a unit cell. Vibration
 and trajectory motion support Cartesian axes only, even when frames retain a cell.
+
+## Protein rendering (PDB / mmCIF)
+
+| Flag | Description |
+|------|-------------|
+| `--protein` / `--no-protein` | Force or disable protein ribbon parsing for PDB/mmCIF inputs (default: auto-detect ≥12 AA residues) |
+| `--protein-style STYLE` | Protein backbone style: `cartoon` (default), `cylinders`, or `tube` |
+| `--protein-color MODE` | Protein colouring: `auto` (default: `ss` for 1 chain, `chain` for ≥2), `ss`, `chain`, `rainbow`, `plddt`, continuous palette (`batlow`, `viridis`, …), single colour, or comma-separated chain colours |
+| `--protein-opacity FLOAT` | Ribbon opacity 0–1 (default: `1.0` full, auto `0.65` under `--focus`) |
+| `--protein-outline-width [PX]` | Ribbon outline width in px (default: `1.5`; `0` = off; independent of `--surface-outline-width`) |
+| `--protein-outline-color COLOR` | Ribbon outline color (hex or named; default: `darkslategray`) |
+| `--focus [LIGAND]` | PCA-orient on ligand/active site, crop viewport, soften ribbons to `0.65`, and centre GIF rotation (bare = all ligands, or resname e.g. `6IC`) |
+| `--pocket [Å]` | Show binding-pocket side chains within cutoff (default: `4.0` Å; combine with `--nci` for dashed contacts) |
+| `--sidechains SPEC` | Explicit side chains rendered atomistically (e.g. `A:12,ASP128,10-15`) |
+| `--sidechain-blend` / `--no-sidechain-blend` | Softly mute pocket/explicit side-chain heteroatoms 50% toward their ribbon colour (default: on) |
+| `--ligand-color COLOR` | Tint focused ligand carbons only while keeping O/N/S/P/halogens CPK (use `--hl ligand COLOR` for all-atom highlight) |
+| `--pocket-labels` / `--no-pocket-labels` | Show/hide haloed residue labels on interacting pocket / explicit side chains (default: off) |
 
 ## Crystal / unit cell
 
