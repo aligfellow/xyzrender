@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import logging
 import re
-import sys
 from dataclasses import replace
 from io import TextIOBase
 from itertools import chain, islice
@@ -144,7 +143,7 @@ def _read_cube_source(
     rebuild: bool = False,
     quick: bool = False,
 ) -> tuple[SourceInput, CubeData]:
-    """Parse cube content, including explicit load_cube calls with any suffix."""
+    """Parse cube content into a SourceInput and CubeData."""
     from xyzrender.cube import parse_cube
 
     cube = parse_cube(path)
@@ -308,44 +307,6 @@ def load_molecule(
     logger.info("Built graph: %d atoms, %d bonds", graph.number_of_nodes(), graph.number_of_edges())
     # extXYZ historically exposes its cell through graph metadata only.
     return graph, None if str(path).lower().endswith(".xyz") else source.cell_data
-
-
-def load_cube(
-    path: str | Path,
-    charge: int = 0,
-    multiplicity: int | None = None,
-    kekule: bool = False,
-    quick: bool = False,
-) -> tuple[nx.Graph, CubeData]:
-    """Load molecular structure and orbital data from a Gaussian cube file.
-
-    Returns both the molecular graph and the CubeData for orbital rendering.
-
-    Parameters
-    ----------
-    path:
-        Path to the ``.cube`` or ``.cub`` file.
-    charge:
-        Formal charge override.
-    multiplicity:
-        Spin multiplicity override.
-    kekule:
-        Convert aromatic bonds to Kekulé form.
-
-    Returns
-    -------
-    graph : networkx.Graph
-        Molecular graph built from the cube atom list.
-    cube : CubeData
-        Parsed cube file data (grid + atoms + metadata).
-    """
-    logger.info("Loading %s", path)
-    source, cube = _read_cube_source(path, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=quick)
-    graph = build_source(source)
-    logger.info(
-        "Cube graph: %d atoms, %d bonds, MO %s", graph.number_of_nodes(), graph.number_of_edges(), cube.mo_index
-    )
-    return graph, cube
 
 
 def build_source(source: SourceInput) -> nx.Graph:
@@ -984,27 +945,6 @@ def load_trajectory_frames(path: str | Path, *, var_atoms: bool = False) -> list
         }
         for source in _read_frame_sources(path, var_atoms=var_atoms)
     ]
-
-
-def load_stdin(charge: int = 0, multiplicity: int | None = None, kekule: bool = False) -> nx.Graph:
-    """Read atoms from stdin — auto-detects XYZ and line-by-line formats.
-
-    Parameters
-    ----------
-    charge:
-        Formal charge.
-    multiplicity:
-        Spin multiplicity.
-    kekule:
-        Convert aromatic bonds to Kekulé form.
-
-    Returns
-    -------
-    networkx.Graph
-        Molecular graph.
-    """
-    source, _ = read_source(cast("TextIOBase", sys.stdin), charge=charge, multiplicity=multiplicity, kekule=kekule)
-    return build_source(source)
 
 
 def _read_text_source(

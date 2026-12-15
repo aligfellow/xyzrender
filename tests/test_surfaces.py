@@ -2634,7 +2634,7 @@ def test_surf_cmap_matches_legend_under_hide_metals():
     """Molecular surface scalar range preserves scene.legend bounds even when hide_metals removes extreme atoms."""
     import networkx as nx
 
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import _resolve_surf_scalars
     from xyzrender.types import Molecule, RenderConfig

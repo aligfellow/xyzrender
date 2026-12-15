@@ -75,7 +75,7 @@ def find_mcs_mapping(
     (g1_node_ids, g2_node_ids) or None
         Paired node IDs from the *original* input graphs.
     """
-    from xyzrender.utils import kabsch_rotation, pca_orient
+    from xyzrender.utils import kabsch_rotation, pca_matrix
 
     nodes1, pos1, sym1 = _extract_atoms(graph1)
     nodes2, pos2, sym2 = _extract_atoms(graph2)
@@ -90,8 +90,8 @@ def find_mcs_mapping(
 
     # PCA-orient heavy atoms of each molecule independently
     hp1, hp2 = pos1[hi1], pos2[hi2]
-    _, rot1 = pca_orient(hp1, return_matrix=True)
-    _, rot2 = pca_orient(hp2, return_matrix=True)
+    rot1 = pca_matrix(hp1)
+    rot2 = pca_matrix(hp2)
     c1, c2 = hp1.mean(axis=0), hp2.mean(axis=0)
     all1 = (pos1 - c1) @ rot1.T
     all2_base = (pos2 - c2) @ rot2.T

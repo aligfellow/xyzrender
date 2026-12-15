@@ -82,132 +82,6 @@ def _convex_hull_2d(points: np.ndarray) -> np.ndarray:
     return order[hull_local]
 
 
-def _convex_hull_3d(points: np.ndarray) -> np.ndarray:
-    """Return (F, 3) simplices for the 3D convex hull of *points* (N, 3)."""
-    n = points.shape[0]
-    _empty = np.empty((0, 3), dtype=np.intp)
-
-    # --- Special case: exactly 3 points → single triangle -----------------
-    if n == 3:
-        return np.array([[0, 1, 2]], dtype=np.intp)
-
-    # --- Dimensionality check: coplanar shortcut --------------------------
-    centered = points - points.mean(axis=0)
-    rank = np.linalg.matrix_rank(centered, tol=0.1)
-    if rank < 3:
-        return _coplanar_hull(points)
-
-    # --- Full 3D incremental hull -----------------------------------------
-    return _incremental_3d(points, _empty)
-
-
-def _coplanar_hull(points: np.ndarray) -> np.ndarray:
-    """Triangulate coplanar points: project to best-fit plane, 2D hull, fan."""
-    centered = points - points.mean(axis=0)
-    _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    # Project onto the two principal axes (rows 0 and 1 of vt).
-    proj = centered @ vt[:2].T  # (N, 2)
-    hull_idx = _convex_hull_2d(proj)
-    if len(hull_idx) < 3:
-        return np.empty((0, 3), dtype=np.intp)
-    # Fan triangulation from hull_idx[0].
-    fan = np.column_stack(
-        [
-            np.full(len(hull_idx) - 2, hull_idx[0], dtype=np.intp),
-            hull_idx[1:-1],
-            hull_idx[2:],
-        ]
-    )
-    return fan
-
-
-def _incremental_3d(points: np.ndarray, _empty: np.ndarray) -> np.ndarray:
-    """Core incremental 3D convex hull algorithm."""
-    n = points.shape[0]
-
-    # --- Initial tetrahedron: 4 well-separated non-coplanar points --------
-    p0 = 0
-    dists = np.linalg.norm(points - points[p0], axis=1)
-    p1 = int(np.argmax(dists))
-    if dists[p1] < 1e-12:
-        return _empty
-
-    edge_dir = points[p1] - points[p0]
-    edge_dir /= np.linalg.norm(edge_dir)
-    vecs = points - points[p0]
-    perp = vecs - np.outer(vecs @ edge_dir, edge_dir)
-    p2 = int(np.argmax(np.linalg.norm(perp, axis=1)))
-    if np.linalg.norm(perp[p2]) < 1e-12:
-        return _empty
-
-    normal = np.cross(points[p1] - points[p0], points[p2] - points[p0])
-    normal /= np.linalg.norm(normal)
-    p3 = int(np.argmax(np.abs(vecs @ normal)))
-    if abs(vecs[p3] @ normal) < 1e-12:
-        return _empty
-
-    tet = [p0, p1, p2, p3]
-    centroid = points[tet].mean(axis=0)
-
-    # 4 faces, oriented so normals point away from centroid.
-    faces: list[list[int]] = [
-        [tet[0], tet[1], tet[2]],
-        [tet[0], tet[1], tet[3]],
-        [tet[0], tet[2], tet[3]],
-        [tet[1], tet[2], tet[3]],
-    ]
-    for f in faces:
-        fn = np.cross(points[f[1]] - points[f[0]], points[f[2]] - points[f[0]])
-        if fn @ (points[f[0]] - centroid) < 0:
-            f[1], f[2] = f[2], f[1]
-
-    live = set(range(4))
-    in_hull = set(tet)
-    scale = max(float(np.linalg.norm(points - centroid, axis=1).max()), 1.0)
-    tol = 1e-9 * scale
-
-    # --- Add remaining points farthest-first so extremal corners precede coplanar points ---
-    remaining = [pi for pi in range(n) if pi not in in_hull]
-    remaining.sort(key=lambda pi: float(np.linalg.norm(points[pi] - centroid)), reverse=True)
-    for pi in remaining:
-        pt = points[pi]
-
-        # Scale-invariant signed perpendicular distance to each live face plane.
-        live_list = sorted(live)
-        face_arr = np.array([faces[fi] for fi in live_list], dtype=np.intp)
-        v0 = points[face_arr[:, 0]]
-        normals = np.cross(points[face_arr[:, 1]] - v0, points[face_arr[:, 2]] - v0)
-        n_lens = np.linalg.norm(normals, axis=1)
-        signed_dist = np.einsum("ij,ij->i", normals, pt - v0) / np.maximum(n_lens, 1e-30)
-        visible = {live_list[i] for i in np.flatnonzero(signed_dist > tol)}
-        if not visible:
-            continue
-
-        # Horizon = edges of visible faces that appear exactly once.
-        edge_counts: Counter[tuple[int, int]] = Counter()
-        for fi in visible:
-            f = faces[fi]
-            for k in range(3):
-                a, b = f[k], f[(k + 1) % 3]
-                edge_counts[(min(a, b), max(a, b))] += 1
-        horizon = [e for e, c in edge_counts.items() if c == 1]
-
-        # Remove visible faces, add new faces from pi to horizon edges.
-        live -= visible
-        for ea, eb in horizon:
-            new_face = [pi, ea, eb]
-            fn = np.cross(points[ea] - points[pi], points[eb] - points[pi])
-            if fn @ (points[pi] - centroid) < 0:
-                new_face = [pi, eb, ea]
-            live.add(len(faces))
-            faces.append(new_face)
-        in_hull.add(pi)
-
-    if not live:
-        return _empty
-    return np.array([faces[fi] for fi in sorted(live)], dtype=np.intp)
-
-
 def hull_indices_to_0indexed(
     hull: list[int] | list[list[int]],
 ) -> list[int] | list[list[int]]:
@@ -236,47 +110,6 @@ def normalize_hull_subsets(
     if isinstance(raw[0], list):
         return cast("list[list[int]]", raw)
     return [cast("list[int]", raw)]
-
-
-def get_convex_hull_facets(
-    pos_3d: np.ndarray,
-    include_mask: np.ndarray | None = None,
-) -> list[tuple[np.ndarray, float]]:
-    """Compute convex hull facets from 3D positions.
-
-    Parameters
-    ----------
-    pos_3d :
-        Shape (N, 3) array of 3D positions (e.g. oriented atom positions).
-    include_mask :
-        Optional boolean array of length N. If provided, only positions where
-        True are used for the hull (e.g. exclude NCI dummy nodes).
-
-    Returns
-    -------
-    list of (face_vertices_3d, centroid_z)
-        Each facet is a triangle: face_vertices_3d has shape (3, 3).
-        centroid_z is the z-coordinate of the facet centroid for back-to-front sorting.
-        Empty list if fewer than 3 points.
-    """
-    if include_mask is not None:
-        points = pos_3d[np.asarray(include_mask, dtype=bool)]
-    else:
-        points = np.asarray(pos_3d, dtype=float)
-
-    if points.shape[0] < 3:
-        return []
-
-    simplices = _convex_hull_3d(points)
-    if simplices.shape[0] == 0:
-        return []
-
-    out: list[tuple[np.ndarray, float]] = []
-    for simplex in simplices:
-        face = points[simplex]  # (3, 3)
-        centroid_z = float(face[:, 2].mean())
-        out.append((face, centroid_z))
-    return out
 
 
 def get_ring_facets(
@@ -400,7 +233,7 @@ def hull_facets_svg(
     Parameters
     ----------
     facets :
-        List of (face_vertices_3d, centroid_z) from get_convex_hull_facets.
+        List of (face_vertices_3d, centroid_z) from :func:`get_silhouette_polygon` or :func:`get_ring_facets`.
     color_hex :
         Default fill color as CSS hex (e.g. '#4682b4').
     opacity :
@@ -475,8 +308,6 @@ def _ring_colors(
     # For "env" mode: precompute atoms shared between rings.
     shared: set[int] | None = None
     if mode == "env":
-        from collections import Counter
-
         atom_counts: Counter[int] = Counter()
         for s in subsets:
             atom_counts.update(s)
@@ -525,21 +356,11 @@ def resolve_hull_rings(graph: nx.Graph) -> list[list[int]]:
     return [list(r) for r in rings]
 
 
-def resolve_hull_metals(graph: nx.Graph) -> list[list[int]]:
-    """Return ligand-shell atom indices for each metal coordination polyhedron.
-
-    For every metal atom (``DATA.metals``) with at least three non-metal,
-    non-dummy bonded neighbours, returns that ligand list as one hull subset.
-    The metal itself is omitted (it lies inside the polyhedron).  Metal-metal
-    neighbours are excluded from the shell.  Subsets are ordered by metal
-    node id for stability.
-
-    If no qualifying metal shells are found, logs a warning and returns an
-    empty list.
-    """
+def _metal_coordination_shells(graph: nx.Graph) -> tuple[list[tuple[str, list[int]]], int]:
+    """Scan *graph* in sorted node order for metal shells with >= 3 non-metal, non-dummy ligands."""
     from xyzgraph import DATA
 
-    subsets: list[list[int]] = []
+    shells: list[tuple[str, list[int]]] = []
     skipped_low_cn = 0
     for nid in sorted(graph.nodes()):
         sym = graph.nodes[nid].get("symbol")
@@ -553,7 +374,24 @@ def resolve_hull_metals(graph: nx.Graph) -> list[list[int]]:
         if len(ligands) < 3:
             skipped_low_cn += 1
             continue
-        subsets.append(sorted(ligands))
+        shells.append((sym, sorted(ligands)))
+    return shells, skipped_low_cn
+
+
+def resolve_hull_metals(graph: nx.Graph) -> list[list[int]]:
+    """Return ligand-shell atom indices for each metal coordination polyhedron.
+
+    For every metal atom (``DATA.metals``) with at least three non-metal,
+    non-dummy bonded neighbours, returns that ligand list as one hull subset.
+    The metal itself is omitted (it lies inside the polyhedron).  Metal-metal
+    neighbours are excluded from the shell.  Subsets are ordered by metal
+    node id for stability.
+
+    If no qualifying metal shells are found, logs a warning and returns an
+    empty list.
+    """
+    shells, skipped_low_cn = _metal_coordination_shells(graph)
+    subsets = [ligands for _, ligands in shells]
 
     if not subsets:
         if skipped_low_cn:
@@ -585,26 +423,18 @@ def _metal_shell_colors(
     from xyzrender.colors import discrete_palette, get_color
 
     pal = discrete_palette(palette, len(subsets))
-    shell_to_sym: dict[frozenset[int], str] = {}
+    shell_to_syms: dict[frozenset[int], list[str]] = {}
     if graph is not None:
-        for nid, data in graph.nodes(data=True):
-            sym = data.get("symbol")
-            if sym not in DATA.metals:
-                continue
-            ligands = frozenset(
-                nb
-                for nb in graph.neighbors(nid)
-                if graph.nodes[nb].get("symbol") not in DATA.metals and graph.nodes[nb].get("symbol") != "*"
-            )
-            if len(ligands) >= 3:
-                shell_to_sym[ligands] = sym
+        shells, _ = _metal_coordination_shells(graph)
+        for sym, ligands in shells:
+            shell_to_syms.setdefault(frozenset(ligands), []).append(sym)
 
     colors: list[str] = []
     for i, subset in enumerate(subsets):
-        sym = shell_to_sym.get(frozenset(subset))
-        if sym is not None:
-            z = DATA.s2n.get(sym, 0)
-            colors.append(get_color(z).hex)
+        syms = shell_to_syms.get(frozenset(subset))
+        if syms:
+            sym = syms.pop(0) if len(syms) > 1 else syms[0]
+            colors.append(get_color(DATA.s2n.get(sym, 0)).hex)
         else:
             colors.append(pal[i])
     return colors

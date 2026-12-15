@@ -17,9 +17,6 @@ if TYPE_CHECKING:
     import networkx as nx
     from vmol import Vmol
 
-    from xyzrender.config import RenderConfig
-    from xyzrender.types import CellData
-
 _Atoms: TypeAlias = list[tuple[str, tuple[float, float, float]]]
 
 
@@ -152,34 +149,6 @@ def rotate_with_viewer(
     return rot, c1, c2
 
 
-def orient_hkl_to_view(graph: nx.Graph, cell_data: "CellData", axis_str: str, cfg: "RenderConfig") -> None:
-    """Rotate *graph* and *cell_data* so that the [hkl] direction points along +z.
-
-    Parameters
-    ----------
-    graph:
-        Molecular graph whose node positions are updated in-place.
-    cell_data:
-        Crystal cell data whose lattice and origin are updated in-place.
-    axis_str:
-        3-digit Miller index string, optionally prefixed with ``-`` (e.g. ``'111'``, ``'-110'``).
-    cfg:
-        Render configuration object.
-
-    Raises
-    ------
-    ValueError
-        If *axis_str* is not a valid 3-digit Miller index or resolves to a zero vector.
-    """
-    from xyzrender.align import hkl_view_pose
-
-    pose = hkl_view_pose(graph, cell_data, axis_str)
-    pose.apply(graph, cell_data)
-    if hasattr(cfg, "vectors"):
-        for vec in cfg.vectors:
-            vec.vector, vec.origin = pose.directions(vec.vector), pose.points(vec.origin)
-
-
 def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
     r"""Open ASE GUI in-process and return vmol-compatible rotation output.
 
@@ -237,11 +206,6 @@ def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
     return "\n".join(lines)
 
 
-def _run_viewer(viewer: Vmol, mol: dict, extra_args: list[str] | None = None) -> str:
-    """Launch v on an input mol and capture stdout."""
-    return viewer.capture(mols=mol, args=(extra_args or []))
-
-
 def _run_viewer_with_atoms(viewer: Vmol, atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
     """Launch v and capture stdout.
 
@@ -272,4 +236,4 @@ def _run_viewer_with_atoms(viewer: Vmol, atoms: _Atoms, lattice: np.ndarray | No
         # v accepts the 3x3 matrix as 9 comma-separated values
         flat = lattice.flatten()
         extra.append("cell:" + ",".join(f"{v:.6f}" for v in flat))
-    return _run_viewer(viewer, mol, extra)
+    return viewer.capture(mols=mol, args=extra)

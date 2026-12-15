@@ -78,11 +78,10 @@ def _fractional_coords(graph) -> np.ndarray:
     return (pos - origin) @ np.linalg.inv(lat)
 
 
-def test_orient_hkl_to_view_co_rotates_cfg_vectors():
-    """The pure HKL pose and public adapter keep atoms, cell and arrows together."""
-    from xyzrender.align import hkl_view_pose
-    from xyzrender.types import CellData, RenderConfig, VectorArrow
-    from xyzrender.viewer import orient_hkl_to_view
+def test_hkl_view_pose_and_apply_view_co_rotate_cfg_vectors():
+    """The pure HKL pose and apply_view keep atoms, cell and arrows together."""
+    from xyzrender.align import apply_view, hkl_view_pose
+    from xyzrender.types import CellData, Molecule, RenderConfig, VectorArrow
 
     g, fractional = _triclinic_graph_with_lattice()
     cell = CellData(lattice=g.graph["lattice"].copy(), cell_origin=g.graph["lattice_origin"].copy())
@@ -101,7 +100,7 @@ def test_orient_hkl_to_view_co_rotates_cfg_vectors():
     hkl_direction = pose.directions(lattice_before[0] + lattice_before[1])
     assert np.allclose(hkl_direction / np.linalg.norm(hkl_direction), [0, 0, 1], atol=1e-9)
 
-    orient_hkl_to_view(g, cell, "110", cfg)
+    apply_view(Molecule(graph=g, cell_data=cell), cfg, pose)
 
     assert np.allclose(_fractional_coords(g), fractional, atol=1e-9)
     assert np.array_equal(g.graph["lattice"], cell.lattice)

@@ -285,7 +285,7 @@ Optional dependencies:
 - [**rdkit**](https://www.rdkit.org/) — SMILES 3D embedding (`pip install 'xyzrender[smi]'`)
 - [**ase**](https://wiki.fysik.dtu.dk/ase/) — CIF parsing, and ASE viewer integration (`pip install 'xyzrender[cif]'`)
 - [**shelxfile**](https://github.com/dkratzert/ShelXFile) — SHELXL `.res`/`.ins` parsing (`pip install 'xyzrender[shelxl]'`)
-- [**v**](https://github.com/briling/v) — interactive molecule orientation (`pip install xyzrender[v]`, Linux only, not included into `[all]`)
+- [**v**](https://github.com/briling/v) — interactive molecule orientation (`pip install 'xyzrender[v]'`, non-Windows only; included in `[all]` on Linux/macOS)
 
 Contributors:
 

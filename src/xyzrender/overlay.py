@@ -39,12 +39,8 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-def _node_list(graph: nx.Graph) -> list:
-    return list(graph.nodes())
-
-
 def _positions(graph: nx.Graph) -> tuple[np.ndarray, list]:
-    nodes = _node_list(graph)
+    nodes = list(graph.nodes())
     pos = np.array([graph.nodes[n]["position"] for n in nodes], dtype=float)
     return pos, nodes
 
@@ -239,14 +235,14 @@ def merge_graphs(
     merged = nx.Graph()
     merged.graph.update(copy.deepcopy(mol1_graph.graph))
 
-    mol1_ids = _node_list(mol1_graph)
+    mol1_ids = list(mol1_graph.nodes())
     mol1_map = {nid: nid for nid in mol1_ids}
     mol1_positions = np.array([mol1_graph.nodes[n]["position"] for n in mol1_ids], dtype=float)
     stamp_structure_nodes(merged, mol1_graph, mol1_map, mol1_positions, molecule_index=0)
     stamp_structure_edges(merged, mol1_graph, mol1_map, molecule_index=0)
 
     next_id = max(mol1_ids) + 1 if mol1_ids else 0
-    mol2_ids = _node_list(mol2_graph)
+    mol2_ids = list(mol2_graph.nodes())
     mol2_map = {old: next_id + k for k, old in enumerate(mol2_ids)}
     stamp_structure_nodes(
         merged,

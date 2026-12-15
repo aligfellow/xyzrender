@@ -33,12 +33,11 @@ from xyzrender.align import (
     apply_view,
     prepare_view,
 )
+from xyzrender.appearance import bind_appearance, capture_hydrogen_visibility
 from xyzrender.cmap import validate_cmap_selection
 from xyzrender.colors import resolve_color
 from xyzrender.config import (
     SurfaceOverrides,
-    bind_appearance,
-    capture_hydrogen_visibility,
     load_config,
     validate_gradient,
 )
@@ -178,13 +177,9 @@ def _tile_vertex_sets(
     m_sc, n_sc, l_sc = supercell
     if not vertex_sets or (m_sc, n_sc, l_sc) == (1, 1, 1):
         return vertex_sets
-    shifts = (
-        np.array(
-            [(a, b, c) for a in range(m_sc) for b in range(n_sc) for c in range(l_sc)],
-            dtype=float,
-        )
-        @ lattice
-    )
+    from xyzrender.pore import _tile_positions
+
+    shifts, _ = _tile_positions(np.zeros((1, 3), dtype=float), lattice, ((0, m_sc), (0, n_sc), (0, l_sc)))
     return [
         [tuple((np.asarray(v, dtype=float) + shift).tolist()) for v in verts]
         for shift in shifts
@@ -1026,13 +1021,10 @@ def _apply_highlight(
     if highlight is None:
         return
 
-    from xyzrender.colors import resolve_color
     from xyzrender.types import HighlightGroup
 
     palette = cfg.highlight_colors
     groups: list[HighlightGroup] = []
-
-    from typing import cast
 
     # Normalise into list of (indices_spec, color_or_None)
     raw_groups: list[tuple[str | list[int], str | None]]
@@ -1111,8 +1103,6 @@ def _apply_style_regions(
     User-defined regions are applied first; preset regions skip atoms
     already claimed.
     """
-    import copy
-
     from xyzrender.config import build_region_config, build_render_config
     from xyzrender.selectors import resolve_atom_indices
     from xyzrender.types import StyleRegion
@@ -1178,19 +1168,12 @@ def _prepare_source_style(
     mol: Molecule,
     *,
     vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
-    vector_scale: float | None = None,
-    vector_color: str | None = None,
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
     vdw: bool | str | list[int] | None = None,
     idx: bool | str | None = None,
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
-    cmap_range: tuple[float, float] | None = None,
-    cmap_palette: str | None = None,
-    cmap_symm: bool | None = None,
-    cbar: bool | None = None,
-    opacity: float | None = None,
     atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
     orient: bool | None = None,
     hy: bool | list[int] | None = None,
@@ -1198,25 +1181,11 @@ def _prepare_source_style(
     bo: bool | None = None,
     normal_mode: bool = False,
     overlay_config: OverlayConfig | None = None,
-    auto_align: bool | None = None,
-    haptic: bool | None = None,
-    mol_color: str | None = None,
     highlight: str | list[int] | list[list[int] | str] | list[tuple] | None = None,
     regions: list[tuple[str | list[int], str | RenderConfig]] | None = None,
-    ts_color: str | None = None,
-    nci_color: str | None = None,
-    bond_color_by_element: bool | None = None,
-    bond_gradient: bool | None = None,
-    dof: bool | None = None,
-    dof_strength: float | None = None,
     glow: str | list[int] | None = None,
-    glow_strength: float | None = None,
-    radius_scale: list[tuple[str | list[int], float]] | None = None,
     surface_modes: tuple[str, ...] = (),
     no_cell: bool = False,
-    cell_color: str | None = None,
-    cell_width: float | None = None,
-    ghost_opacity: float | None = None,
     **preset_style,
 ) -> RenderConfig:
     """Own config and bind source-domain style before display decoration.
@@ -1256,29 +1225,8 @@ def _prepare_source_style(
         hy=hy,
         no_hy=no_hy,
         bo=bo,
-        ts_color=ts_color,
-        nci_color=nci_color,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        cell_color=cell_color,
-        cell_width=cell_width,
-        ghost_opacity=ghost_opacity,
-        auto_align=auto_align,
-        haptic=haptic,
         show_indices=bool(idx) if idx is not None else None,
         idx_format=idx if isinstance(idx, str) else None,
-        cmap_range=cmap_range,
-        cmap_palette=cmap_palette,
-        cmap_symm=cmap_symm,
-        cbar=cbar,
-        opacity=opacity,
-        mol_color=mol_color,
-        bond_color_by_element=bond_color_by_element,
-        bond_gradient=bond_gradient,
-        dof=dof,
-        dof_strength=dof_strength,
-        glow_strength=glow_strength,
-        radius_scale=radius_scale,
         **preset_style,
     )
     if vector is not None:
@@ -1410,8 +1358,6 @@ def _resolve_cmap(
     two-column text file (same format as ``--cmap`` in the CLI).
     """
     if isinstance(cmap, dict):
-        from typing import cast
-
         from xyzrender.annotations import _check_atom
 
         d = cast("dict[int, float]", cmap)
@@ -1430,8 +1376,6 @@ def _resolve_bond_cmap(
 ) -> dict[tuple[int, int], float]:
     """Resolve canonical 0-based pairs without changing topology before merging."""
     if isinstance(bond_cmap, dict):
-        from typing import cast
-
         from xyzrender.annotations import _check_atom
 
         d = cast("dict[tuple[int, int], float]", bond_cmap)
@@ -1541,7 +1485,6 @@ def _apply_overlay(
     style overrides onto ``cfg.overlay``, and returns a new :class:`Molecule`
     with the merged graph.
     """
-    from xyzrender.colors import resolve_color
     from xyzrender.overlay import align, merge_graphs
 
     if mol.cell_data is not None:

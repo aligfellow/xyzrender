@@ -874,18 +874,6 @@ def test_load_trajectory_frames_non_uniform_allowed_with_flag(tmp_path):
 class TestQeSniff:
     """Test QE vs Q-Chem disambiguation for .in files."""
 
-    def test_qe_detected(self):
-        from xyzrender.inputs import is_qe_input
-
-        assert is_qe_input(str(_STRUCTURES / "NV63.in")) is True
-
-    def test_non_qe_not_detected(self, tmp_path):
-        from xyzrender.inputs import is_qe_input
-
-        path = tmp_path / "qchem.in"
-        path.write_text("$molecule\n0 1\nH 0 0 0\n$end\n")
-        assert is_qe_input(str(path)) is False
-
     def test_qe_loads_as_crystal_in_load_molecule(self):
         from xyzrender.readers import load_molecule
         from xyzrender.types import CellData
@@ -907,10 +895,10 @@ class TestPoscar:
         np.testing.assert_allclose(np.diag(lattice), [7.14, 7.14, 7.14], atol=0.01)
 
     def test_load_crystal_vasp(self):
-        from xyzrender.crystal import load_crystal
+        from xyzrender.readers import load_molecule
         from xyzrender.types import CellData
 
-        g, crystal = load_crystal(_STRUCTURES / "NV63.vasp", "vasp")
+        g, crystal = load_molecule(_STRUCTURES / "NV63.vasp")
         assert g.number_of_nodes() == 63
         assert isinstance(crystal, CellData)
         np.testing.assert_allclose(np.diag(crystal.lattice), [7.14, 7.14, 7.14], atol=0.01)
@@ -925,14 +913,15 @@ class TestQeInput:
         atoms, lattice, charge = parse_qe_input(str(_STRUCTURES / "NV63.in"))
         assert len(atoms) == 63
         assert charge == -1
+        assert lattice is not None
         assert lattice.shape == (3, 3)
         np.testing.assert_allclose(np.diag(lattice), [7.14, 7.14, 7.14], atol=0.01)
 
     def test_load_crystal_qe(self):
-        from xyzrender.crystal import load_crystal
+        from xyzrender.readers import load_molecule
         from xyzrender.types import CellData
 
-        g, crystal = load_crystal(_STRUCTURES / "NV63.in", "qe")
+        g, crystal = load_molecule(_STRUCTURES / "NV63.in")
         assert g.number_of_nodes() == 63
         assert isinstance(crystal, CellData)
         np.testing.assert_allclose(np.diag(crystal.lattice), [7.14, 7.14, 7.14], atol=0.01)

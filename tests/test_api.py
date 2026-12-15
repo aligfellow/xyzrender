@@ -13,9 +13,9 @@ from typing import Literal
 import networkx as nx
 import pytest
 
-from xyzrender import build_config, config, load, measure, render, renderer
+from xyzrender import appearance, build_config, load, measure, render, renderer
 from xyzrender.api import Molecule, SVGResult
-from xyzrender.config import _stereocenter_hydrogens
+from xyzrender.appearance import _stereocenter_hydrogens
 from xyzrender.selectors import original_index_map
 from xyzrender.types import ATOM_APPEARANCE, RenderConfig
 
@@ -108,7 +108,7 @@ def test_load_nci_detect_filters_by_group():
 def test_nci_type_groups_and_exact_names_resolve_distinctly():
     from xyzgraph.nci import NCIData
 
-    from xyzrender.nci_filter import filter_ncis, resolve_nci_types
+    from xyzrender.nci_filter import _filter_nci_types, resolve_nci_types
 
     assert resolve_nci_types("hbond") == {"hbond"}
     assert resolve_nci_types("HB") == {"hbond", "hbond_bifurcated", "hb_pi"}
@@ -129,8 +129,8 @@ def test_nci_type_groups_and_exact_names_resolve_distinctly():
     assert resolve_nci_types("all") is None
     assert resolve_nci_types(False) == frozenset()
     ncis = [NCIData("hbond", (0,), (1,), (), {}, 1.0)]
-    assert filter_ncis(ncis, True) is ncis
-    assert filter_ncis(ncis, False) == []
+    assert _filter_nci_types(ncis, resolve_nci_types(True)) is ncis
+    assert _filter_nci_types(ncis, resolve_nci_types(False)) == []
 
 
 def test_nci_type_selection_rejects_unknown_names():
@@ -771,7 +771,7 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
         calls.append(render_graph.copy())
         return {1}
 
-    monkeypatch.setattr(config, "_stereocenter_hydrogens", track_call)
+    monkeypatch.setattr(appearance, "_stereocenter_hydrogens", track_call)
 
     render(Molecule(graph), no_hy=True, orient=False, gradient=False)
 
@@ -1417,7 +1417,7 @@ def test_audit_core_correctness_regressions(ethanol, tmp_path):
     g_m = nx.Graph()
     for n, s in ((0, "Fe"), (1, "Fe"), (2, "Fe"), (3, "C"), (4, "C")):
         g_m.add_node(n, symbol=s, position=(float(n), 0.0, 0.0))
-    cr = _CoarseResult(graph=cg, cluster_atoms={n: [n] for n in range(5)}, edge_atoms={}, coarse_pos={})
+    cr = _CoarseResult(graph=cg, cluster_atoms={n: [n] for n in range(5)}, coarse_pos={})
     net = _build_metal_net(cg, cr, g_m)
     assert net is not None
     assert net.has_edge(0, 1)

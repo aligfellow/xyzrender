@@ -16,6 +16,7 @@ import networkx as nx
 import numpy as np
 
 from xyzrender.align import apply_companion_pose
+from xyzrender.appearance import bind_appearance, capture_hydrogen_visibility
 from xyzrender.cmap import colorbar_extra_width, colorbar_svg, validate_cmap_selection
 from xyzrender.colors import (
     FOG_NEAR,
@@ -28,7 +29,6 @@ from xyzrender.colors import (
     get_gradient_colors,
     resolve_color,
 )
-from xyzrender.config import bind_appearance, capture_hydrogen_visibility
 from xyzrender.cube_surfaces import cube_surface_overlays
 from xyzrender.export import FONT_MONO, FONT_SANS
 from xyzrender.hull import (
@@ -526,6 +526,14 @@ class _PaintContext:
     shade_color_cache: dict[tuple[str, float, float, float, float], tuple[str, str]]
 
 
+def _subset_mask(subset: list[int], n: int) -> np.ndarray:
+    mask = np.zeros(n, dtype=bool)
+    for i in subset:
+        if 0 <= i < n:
+            mask[i] = True
+    return mask
+
+
 def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppearance]]) -> list[str]:
     """Emit convex hull facets and optional non-bond hull edges behind the molecule."""
     cfg = ctx.cfg
@@ -538,43 +546,33 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
     per_color: list[str] | None = None
     subsets = normalize_hull_subsets(cfg.hull_atom_indices) if cfg.hull_atom_indices is not None else None
     vertex_sets = cfg.hull_vertex_sets
+    heavy_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
 
-    if vertex_sets:
+    if vertex_sets or subsets:
         all_facets: list[tuple[np.ndarray, float]] = []
         subset_indices: list[int] = []
-        for idx, verts in enumerate(vertex_sets):
-            pts = np.asarray(verts, dtype=float)
-            sub_facets = get_silhouette_polygon(pts)
-            all_facets.extend(sub_facets)
-            subset_indices.extend([idx] * len(sub_facets))
-        facets = all_facets
-        if subset_indices:
-            with_idx = sorted(zip(all_facets, subset_indices, strict=True), key=lambda x: x[0][1])
-            facets = [f for f, _ in with_idx]
-            per_color = [palette[si % len(palette)] for _, si in with_idx]
-    elif subsets:
-        all_facets = []
-        subset_indices = []
-        for idx, subset in enumerate(subsets):
-            if cfg.hull_ordered:
-                valid = [i for i in subset if 0 <= i < n]
-                sub_facets = get_ring_facets(ctx.pos, valid)
-            else:
-                include_mask = np.zeros(n, dtype=bool)
-                for i in subset:
-                    if 0 <= i < n:
-                        include_mask[i] = True
-                sub_facets = get_silhouette_polygon(ctx.pos, include_mask)
-            all_facets.extend(sub_facets)
-            subset_indices.extend([idx] * len(sub_facets))
+        if vertex_sets:
+            for idx, verts in enumerate(vertex_sets):
+                sub_facets = get_silhouette_polygon(np.asarray(verts, dtype=float))
+                all_facets.extend(sub_facets)
+                subset_indices.extend([idx] * len(sub_facets))
+        else:
+            assert subsets is not None
+            for idx, subset in enumerate(subsets):
+                sub_facets = (
+                    get_ring_facets(ctx.pos, [i for i in subset if 0 <= i < n])
+                    if cfg.hull_ordered
+                    else get_silhouette_polygon(ctx.pos, _subset_mask(subset, n))
+                )
+                all_facets.extend(sub_facets)
+                subset_indices.extend([idx] * len(sub_facets))
         facets = all_facets
         if subset_indices:
             with_idx = sorted(zip(all_facets, subset_indices, strict=True), key=lambda x: x[0][1])
             facets = [f for f, _ in with_idx]
             per_color = [palette[si % len(palette)] for _, si in with_idx]
     elif subsets is None:
-        include_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
-        facets = get_silhouette_polygon(ctx.pos, include_mask)
+        facets = get_silhouette_polygon(ctx.pos, heavy_mask)
     else:
         facets = []
 
@@ -609,29 +607,23 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
     elif subsets:
         for sidx, subset in enumerate(subsets):
             sub_color = _hull_edge_stroke(palette[sidx % len(palette)])
-            if cfg.hull_ordered:
-                edges = get_ring_edges([i for i in subset if 0 <= i < n])
-            else:
-                include_mask = np.zeros(n, dtype=bool)
-                for i in subset:
-                    if 0 <= i < n:
-                        include_mask[i] = True
-                edges = get_convex_hull_edges_silhouette(ctx.pos, include_mask)
-            for ni, nj in edges:
-                if (ni, nj) in bond_pairs:
-                    continue
-                hull_edges_with_z.append(
-                    ((ctx.pos[ni], ctx.pos[nj]), float(ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, sub_color)
-                )
-    elif subsets is None:
-        include_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
-        edge_hex = _hull_edge_stroke(hull_color_hex)
-        for ni, nj in get_convex_hull_edges_silhouette(ctx.pos, include_mask):
-            if (ni, nj) in bond_pairs:
-                continue
-            hull_edges_with_z.append(
-                ((ctx.pos[ni], ctx.pos[nj]), float(ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, edge_hex)
+            edges = (
+                get_ring_edges([i for i in subset if 0 <= i < n])
+                if cfg.hull_ordered
+                else get_convex_hull_edges_silhouette(ctx.pos, _subset_mask(subset, n))
             )
+            for ni, nj in edges:
+                if (ni, nj) not in bond_pairs:
+                    hull_edges_with_z.append(
+                        ((ctx.pos[ni], ctx.pos[nj]), float(ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, sub_color)
+                    )
+    elif subsets is None:
+        edge_hex = _hull_edge_stroke(hull_color_hex)
+        for ni, nj in get_convex_hull_edges_silhouette(ctx.pos, heavy_mask):
+            if (ni, nj) not in bond_pairs:
+                hull_edges_with_z.append(
+                    ((ctx.pos[ni], ctx.pos[nj]), float(ctx.pos[ni][2] + ctx.pos[nj][2]) / 2.0, edge_hex)
+                )
 
     hull_edges_with_z.sort(key=lambda x: x[1])
     hull_lw = max(ctx.bw * cfg.hull_edge_width_ratio, 1.0)
@@ -1000,13 +992,15 @@ def _emit_bond_line(
     if group_translucent:
         svg.append(f"  <g{op_attr}>")
 
+    def _line_tag(x1: float, y1: float, x2: float, y2: float, stroke: str, width: float) -> str:
+        return (
+            f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+            f'stroke="{stroke}" stroke-width="{width:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
+        )
+
     if phase != "fill" and has_outline:
         stroke = _bond_outline_stroke(ctx, svg, lx1, ly1, lx2, ly2, stroke_i, stroke_j)
-        ow = w + 2 * stroke_w
-        line = (
-            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{ow:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
-        )
+        line = _line_tag(lx1, ly1, lx2, ly2, stroke, w + 2 * stroke_w)
         if clip_tube:
             cids = _joint_clip_ids(ctx, svg, ai, aj)
             for cid in cids:
@@ -1021,20 +1015,14 @@ def _emit_bond_line(
 
     if not by_element:
         stroke = _shaded_stroke(ctx, svg, color_hex, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
-        svg.append(
-            f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
-        )
+        svg.append(_line_tag(lx1, ly1, lx2, ly2, stroke, w))
     else:
         avg_fog = (fi + fj) / 2
         c1 = blend_fog(ci_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else ci_hex
         c2 = blend_fog(cj_hex, ctx.fog_col, avg_fog) if ctx.cfg.fog else cj_hex
         if c1 == c2:
             stroke = _shaded_stroke(ctx, svg, c1, lx1, ly1, lx2, ly2, w, lpx, lpy, shade)
-            svg.append(
-                f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                f'stroke="{stroke}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
-            )
+            svg.append(_line_tag(lx1, ly1, lx2, ly2, stroke, w))
         else:
             t = ri_vdw / (ri_vdw + rj_vdw) if (ri_vdw + rj_vdw) > 0 else 0.5
             if dash:
@@ -1050,23 +1038,14 @@ def _emit_bond_line(
                     f'<stop offset="100%" stop-color="{c2}"/>'
                     f"</linearGradient></defs>"
                 )
-                svg.append(
-                    f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                    f'stroke="url(#{sid})" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
-                )
+                svg.append(_line_tag(lx1, ly1, lx2, ly2, f"url(#{sid})", w))
             else:
                 xm = lx1 + (lx2 - lx1) * t
                 ym = ly1 + (ly2 - ly1) * t
                 s1 = _shaded_stroke(ctx, svg, c1, lx1, ly1, xm, ym, w, lpx, lpy, shade)
-                svg.append(
-                    f'  <line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{xm:.1f}" y2="{ym:.1f}" '
-                    f'stroke="{s1}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
-                )
+                svg.append(_line_tag(lx1, ly1, xm, ym, s1, w))
                 s2 = _shaded_stroke(ctx, svg, c2, xm, ym, lx2, ly2, w, lpx, lpy, shade)
-                svg.append(
-                    f'  <line x1="{xm:.1f}" y1="{ym:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
-                    f'stroke="{s2}" stroke-width="{w:.1f}" stroke-linecap="round"{dash}{inner_op}/>'
-                )
+                svg.append(_line_tag(xm, ym, lx2, ly2, s2, w))
 
     if group_translucent:
         svg.append("  </g>")
@@ -1682,31 +1661,34 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             il_radii[list(hidden)] = 0.0
         atom_polys = compute_interlock_polygons(pos, il_radii, samples=cfg.vdw_interlock_samples)
 
+    def _emit_vec(vi: int, *, draw_shaft: bool = True, draw_head: bool = True) -> None:
+        va = cfg.vectors[vi]
+        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
+        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
+        _draw_arrow_svg(
+            svg,
+            vec_tail3d[vi],
+            vec_tip3d[vi],
+            va.color,
+            va.label,
+            lw,
+            fs,
+            scale,
+            cx,
+            cy,
+            canvas_w,
+            canvas_h,
+            draw_shaft=draw_shaft,
+            draw_head=draw_head,
+        )
+
     for ai in z_order:
         # Flush vectors behind this atom even if hidden (preserves depth markers).
         while pv_pos < len(pending_vecs) and vec_origins[pending_vecs[pv_pos]][2] <= pos[ai][2] + vec_depth_tol:
             vi = pending_vecs[pv_pos]
-            va = cfg.vectors[vi]
             pv_pos += 1
-            if va.draw_on_top:
-                continue
-            fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
-            lw = (va.width * scale_ratio) if va.width is not None else vec_lw
-            _draw_arrow_svg(
-                svg,
-                vec_tail3d[vi],
-                vec_tip3d[vi],
-                va.color,
-                va.label,
-                lw,
-                fs,
-                scale,
-                cx,
-                cy,
-                canvas_w,
-                canvas_h,
-                draw_head=not vec_head_front[vi],
-            )
+            if not cfg.vectors[vi].draw_on_top:
+                _emit_vec(vi, draw_head=not vec_head_front[vi])
 
         if ai in hidden:
             continue
@@ -1732,31 +1714,22 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             )
         ) * scale
         # Phase 1 — bond outlines behind atom disc (when disc covers bond width; skeletal stays single-pass).
+        phase2_list: list[str] = []
         for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            split_outline = fill_phase == "fill" or (
+            has_ol = bool(battrs.outline_color) and battrs.outline_width > 0
+            disc_split = (
                 ctx.clip_tube_joints
                 and disc_r_px >= 0.5 * battrs.width * scale_ratio
                 and not battrs.config.skeletal_style
             )
-            if split_outline and battrs.outline_color and battrs.outline_width > 0:
+            if has_ol and (fill_phase == "fill" or disc_split):
                 _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase="outline")
+            phase2_list.append("fill" if (fill_phase == "both" and disc_split and has_ol) else fill_phase)
 
         _paint_atom(ctx, svg, ai, atom_polys, deferred_atom_layers)
 
         # Phase 2 — bond fills on top of atom disc (plus clipped outlines for tube joints).
-        for aj_int, battrs, geometry, fill_phase in outgoing_bonds:
-            p2 = (
-                "fill"
-                if (
-                    fill_phase == "both"
-                    and ctx.clip_tube_joints
-                    and disc_r_px >= 0.5 * battrs.width * scale_ratio
-                    and not battrs.config.skeletal_style
-                    and battrs.outline_color
-                    and battrs.outline_width > 0
-                )
-                else fill_phase
-            )
+        for (aj_int, battrs, geometry, _), p2 in zip(outgoing_bonds, phase2_list, strict=True):
             _paint_bond(ctx, svg, ai, aj_int, battrs, geometry, phase=p2)
 
     if ctx.bond_outline_layer:
@@ -1768,49 +1741,14 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     # Flush vectors in front of all atoms, then deferred atoms, then front-protruding heads.
     while pv_pos < len(pending_vecs):
         vi = pending_vecs[pv_pos]
-        va = cfg.vectors[vi]
         pv_pos += 1
-        if va.draw_on_top:
-            continue
-        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
-        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
-        _draw_arrow_svg(
-            svg,
-            vec_tail3d[vi],
-            vec_tip3d[vi],
-            va.color,
-            va.label,
-            lw,
-            fs,
-            scale,
-            cx,
-            cy,
-            canvas_w,
-            canvas_h,
-            draw_head=not vec_head_front[vi],
-        )
+        if not cfg.vectors[vi].draw_on_top:
+            _emit_vec(vi, draw_head=not vec_head_front[vi])
     if deferred_atom_layers:
         svg.extend(deferred_atom_layers)
     for vi, va in enumerate(cfg.vectors):
-        if va.draw_on_top or not vec_head_front[vi]:
-            continue
-        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
-        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
-        _draw_arrow_svg(
-            svg,
-            vec_tail3d[vi],
-            vec_tip3d[vi],
-            va.color,
-            va.label,
-            lw,
-            fs,
-            scale,
-            cx,
-            cy,
-            canvas_w,
-            canvas_h,
-            draw_shaft=False,
-        )
+        if not va.draw_on_top and vec_head_front[vi]:
+            _emit_vec(vi, draw_shaft=False)
 
     # --- Top layers: molecular surfaces, VdW, annotations, on-top vectors, colorbar ---
     for i, ms, _ in _iter_mol_surfaces(cfg, "front"):
@@ -1821,13 +1759,8 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             _annotations_svg(cfg, pos, hidden, scale, cx, cy, canvas_w, canvas_h, fog_f, fog_col, bw, fs_label, radii)
         )
     for vi, va in enumerate(cfg.vectors):
-        if not va.draw_on_top:
-            continue
-        fs = (va.font_size * scale_ratio) if va.font_size is not None else fs_vec
-        lw = (va.width * scale_ratio) if va.width is not None else vec_lw
-        _draw_arrow_svg(
-            svg, vec_tail3d[vi], vec_tip3d[vi], va.color, va.label, lw, fs, scale, cx, cy, canvas_w, canvas_h
-        )
+        if va.draw_on_top:
+            _emit_vec(vi)
     if cfg.cbar and cbar_vmin is not None and cbar_vmax is not None and cbar_palette is not None:
         svg.extend(
             colorbar_svg(
@@ -1986,6 +1919,16 @@ def _annotations_svg(
     svg: list[str] = []
     col = cfg.label_color
 
+    def _perp_midpoint_label(a: int, b: int, dist: float, sign: float) -> tuple[float, float]:
+        mx, my = project_point((pos[a] + pos[b]) / 2, scale, cx, cy, canvas_w, canvas_h)
+        xa, ya = project_point(pos[a], scale, cx, cy, canvas_w, canvas_h)
+        xb, yb = project_point(pos[b], scale, cx, cy, canvas_w, canvas_h)
+        dx, dy = xb - xa, yb - ya
+        ln = math.hypot(dx, dy)
+        if ln > 1e-3:
+            return mx + sign * dy / ln * dist, my - sign * dx / ln * dist
+        return mx, my + sign * dist
+
     # Separate passes for each annotation type
     dihedral_idx = 0
     for ann in cfg.annotations:
@@ -2003,19 +1946,8 @@ def _annotations_svg(
         elif isinstance(ann, BondLabel):
             if ann.i in hidden or ann.j in hidden:
                 continue
-            mi = (pos[ann.i] + pos[ann.j]) / 2
-            mx, my = project_point(mi, scale, cx, cy, canvas_w, canvas_h)
-            # Perpendicular offset so label doesn't overlap bond line
-            xi, yi = project_point(pos[ann.i], scale, cx, cy, canvas_w, canvas_h)
-            xj, yj = project_point(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
-            dx, dy = xj - xi, yj - yi
-            ln = (dx * dx + dy * dy) ** 0.5
-            bl_off = fs * cfg.label_offset
-            if ln > 1e-3:
-                px_off, py_off = dy / ln * bl_off, -dx / ln * bl_off
-            else:
-                px_off, py_off = 0.0, bl_off
-            svg.append(_text_svg(mx + px_off, my + py_off, ann.text, fs, col))
+            lx, ly = _perp_midpoint_label(ann.i, ann.j, fs * cfg.label_offset, 1.0)
+            svg.append(_text_svg(lx, ly, ann.text, fs, col))
 
         elif isinstance(ann, AngleLabel):
             if ann.i in hidden or ann.j in hidden or ann.k in hidden:
@@ -2085,18 +2017,8 @@ def _annotations_svg(
                 )
 
             # Text near j-k midpoint, perpendicular offset opposite to BondLabel
-            mid_jk = (pos[ann.j] + pos[ann.k]) / 2
-            mx, my = project_point(mid_jk, scale, cx, cy, canvas_w, canvas_h)
-            xj2, yj2 = project_point(pos[ann.j], scale, cx, cy, canvas_w, canvas_h)
-            xk2, yk2 = project_point(pos[ann.k], scale, cx, cy, canvas_w, canvas_h)
-            ddx, ddy = xk2 - xj2, yk2 - yj2
-            dln = (ddx * ddx + ddy * ddy) ** 0.5
-            doff = fs * cfg.label_offset * 0.5
-            if dln > 1e-3:
-                dpx, dpy = -ddy / dln * doff, ddx / dln * doff
-            else:
-                dpx, dpy = 0.0, -doff
-            svg.append(_text_svg(mx + dpx, my + dpy, ann.text, fs, col))
+            lx, ly = _perp_midpoint_label(ann.j, ann.k, fs * cfg.label_offset * 0.5, -1.0)
+            svg.append(_text_svg(lx, ly, ann.text, fs, col))
 
         elif isinstance(ann, CentroidLabel):
             if all(atom in hidden for atom in ann.atoms):

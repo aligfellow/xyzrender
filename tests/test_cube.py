@@ -317,7 +317,8 @@ def test_render_rot_frame_reused_worker_does_not_mutate_scene(tmp_path):
     import pickle
 
     from xyzrender.api import load
-    from xyzrender.config import bind_appearance, build_render_config
+    from xyzrender.appearance import bind_appearance
+    from xyzrender.config import build_render_config
     from xyzrender.gif import _render_rot_frame
     from xyzrender.renderer import drawing_scene
 
@@ -609,7 +610,7 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
     import networkx as nx
     import pytest
 
-    from xyzrender.config import _stereocenter_hydrogens
+    from xyzrender.appearance import _stereocenter_hydrogens
     from xyzrender.contours import LobeContour2D, SurfaceContours
     from xyzrender.cube_surfaces import ESPSurface, build_mo_contours, prime_mo_cache, project_cube_surface
     from xyzrender.renderer import drawing_scene, scene_bounds
@@ -679,7 +680,7 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
             y_max=7.0,
         ),
     )
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
 
     leg_multi = bind_appearance(g, cfg_multi)
     lo_b, hi_b = scene_bounds(drawing_scene(g, cfg_multi, leg_multi))

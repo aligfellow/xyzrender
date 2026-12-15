@@ -18,7 +18,7 @@ from xyzrender.measure import _pos
 from xyzrender.selectors import original_index_map
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     import networkx as nx
 
@@ -331,6 +331,26 @@ def _tokenize(line: str) -> list[str]:
     return line.replace(",", " ").split()
 
 
+def _iter_indexed_tokens(file_path: str, what: str) -> Iterator[tuple[int, int, list[str]]]:
+    """Yield ``(lineno, first_int, tokens)`` for non-comment lines starting with an integer."""
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"{what} file not found: {file_path}")
+    with path.open() as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            tokens = _tokenize(line)
+            if not tokens:
+                continue
+            try:
+                first_int = int(tokens[0])
+            except ValueError:
+                continue
+            yield lineno, first_int, tokens
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -352,23 +372,7 @@ def parse_annotations(
         all_specs.extend(inline_specs)
 
     if file_path:
-        path = Path(file_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Annotation file not found: {file_path}")
-        with path.open() as f:
-            for raw in f:
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-                tokens = _tokenize(line)
-                if not tokens:
-                    continue
-                # Skip lines whose first token is not an integer (CSV headers, etc.)
-                try:
-                    int(tokens[0])
-                except ValueError:
-                    continue
-                all_specs.append(tokens)
+        all_specs.extend(tokens for _, _, tokens in _iter_indexed_tokens(file_path, "Annotation"))
 
     mapping = original_index_map(graph)
     result: list[Annotation] = []
@@ -392,42 +396,24 @@ def load_cmap(file_path: str, graph) -> dict[int, float]:
     tokens are silently skipped (handles CSV headers). Any other malformed line
     is a hard error.
     """
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Colormap file not found: {file_path}")
-
     mapping = original_index_map(graph)
     result: dict[int, float] = {}
 
-    with path.open() as f:
-        for lineno, raw in enumerate(f, 1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            tokens = _tokenize(line)
-            if not tokens:
-                continue
+    for lineno, raw_idx, tokens in _iter_indexed_tokens(file_path, "Colormap"):
+        if len(tokens) < 2:
+            raise ValueError(f"cmap line {lineno}: missing value for atom {raw_idx}")
 
-            # Skip non-integer first tokens (CSV headers)
-            try:
-                raw_idx = int(tokens[0])
-            except ValueError:
-                continue
+        try:
+            val = float(tokens[1])
+        except ValueError:
+            raise ValueError(f"cmap line {lineno}: cannot parse value {tokens[1]!r} as float") from None
 
-            if len(tokens) < 2:
-                raise ValueError(f"cmap line {lineno}: missing value for atom {raw_idx}")
+        try:
+            idx = _check_atom(raw_idx, graph, mapping)
+        except ValueError as exc:
+            raise ValueError(f"cmap line {lineno}: atom index {raw_idx} not found in molecule") from exc
 
-            try:
-                val = float(tokens[1])
-            except ValueError:
-                raise ValueError(f"cmap line {lineno}: cannot parse value {tokens[1]!r} as float") from None
-
-            try:
-                idx = _check_atom(raw_idx, graph, mapping)
-            except ValueError as exc:
-                raise ValueError(f"cmap line {lineno}: atom index {raw_idx} not found in molecule") from exc
-
-            result[idx] = val
+        result[idx] = val
 
     return result
 
@@ -444,50 +430,33 @@ def read_bond_cmap(file_path: str, graph) -> dict[tuple[int, int], float]:
     is a hard error.  Pairs are undirected; duplicate pairs keep the last value.
     Resolves and validates pairs without changing the supplied graph.
     """
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Bond colormap file not found: {file_path}")
-
     mapping = original_index_map(graph)
     result: dict[tuple[int, int], float] = {}
 
-    with path.open() as f:
-        for lineno, raw in enumerate(f, 1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            tokens = _tokenize(line)
-            if not tokens:
-                continue
+    for lineno, raw_i, tokens in _iter_indexed_tokens(file_path, "Bond colormap"):
+        if len(tokens) < 3:
+            raise ValueError(f"bond cmap line {lineno}: expected atom_i atom_j value, got {len(tokens)} token(s)")
 
-            try:
-                raw_i = int(tokens[0])
-            except ValueError:
-                continue
+        try:
+            raw_j = int(tokens[1])
+        except ValueError:
+            raise ValueError(f"bond cmap line {lineno}: atom index {tokens[1]!r} is not an integer") from None
 
-            if len(tokens) < 3:
-                raise ValueError(f"bond cmap line {lineno}: expected atom_i atom_j value, got {len(tokens)} token(s)")
+        try:
+            val = float(tokens[2])
+        except ValueError:
+            raise ValueError(f"bond cmap line {lineno}: cannot parse value {tokens[2]!r} as float") from None
 
-            try:
-                raw_j = int(tokens[1])
-            except ValueError:
-                raise ValueError(f"bond cmap line {lineno}: atom index {tokens[1]!r} is not an integer") from None
+        if raw_i == raw_j:
+            raise ValueError(f"bond cmap line {lineno}: atom indices must differ (got {raw_i} {raw_j})")
 
-            try:
-                val = float(tokens[2])
-            except ValueError:
-                raise ValueError(f"bond cmap line {lineno}: cannot parse value {tokens[2]!r} as float") from None
+        try:
+            i, j = _check_atom(raw_i, graph, mapping), _check_atom(raw_j, graph, mapping)
+        except ValueError as exc:
+            raise ValueError(f"bond cmap line {lineno}: {exc}") from exc
 
-            if raw_i == raw_j:
-                raise ValueError(f"bond cmap line {lineno}: atom indices must differ (got {raw_i} {raw_j})")
-
-            try:
-                i, j = _check_atom(raw_i, graph, mapping), _check_atom(raw_j, graph, mapping)
-            except ValueError as exc:
-                raise ValueError(f"bond cmap line {lineno}: {exc}") from exc
-
-            key = (min(i, j), max(i, j))
-            result[key] = val
+        key = (min(i, j), max(i, j))
+        result[key] = val
 
     return result
 

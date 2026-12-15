@@ -41,7 +41,6 @@ class _CoarseResult:
 
     graph: nx.Graph
     coarse_pos: dict[int, np.ndarray]
-    edge_atoms: dict[tuple[int, int], list[int]]
     cluster_atoms: dict[int, list[int]]
 
 
@@ -53,15 +52,11 @@ def _coarse_grain(
     """Prune leaves → contract degree-2 chains → merge spatial clusters."""
     cg = graph.copy()
 
-    edge_atoms: dict[tuple[int, int], list[int]] = {(min(u, v), max(u, v)): [] for u, v in cg.edges()}
-
     # Phase 1: iterative leaf pruning + chain contraction.
     changed = True
     while changed:
         changed = False
         for n in [n for n in cg.nodes() if cg.degree(n) <= 1]:
-            for nb in list(cg.neighbors(n)):
-                edge_atoms.pop((min(n, nb), max(n, nb)), None)
             cg.remove_node(n)
             changed = True
         for n in [n for n in cg.nodes() if cg.degree(n) == 2]:
@@ -69,15 +64,13 @@ def _coarse_grain(
             if len(nbs) != 2:
                 continue
             a, b = nbs
-            merged = [*edge_atoms.pop((min(a, n), max(a, n)), []), n, *edge_atoms.pop((min(n, b), max(n, b)), [])]
             if not cg.has_edge(a, b):
                 cg.add_edge(a, b)
-            edge_atoms.setdefault((min(a, b), max(a, b)), []).extend(merged)
             cg.remove_node(n)
             changed = True
 
     if cg.number_of_nodes() == 0:
-        return _CoarseResult(cg, {}, {}, {})
+        return _CoarseResult(cg, {}, {})
 
     # Phase 2: merge high-degree (≥4) spatially close nodes within 2 hops.
     node_pos = {n: positions[n] for n in cg.nodes()}
@@ -93,7 +86,7 @@ def _coarse_grain(
 
     clusters = list(nx.connected_components(prox))
     if len(clusters) == len(list(cg.nodes())):
-        return _CoarseResult(cg, dict(node_pos), edge_atoms, {n: [n] for n in cg.nodes()})
+        return _CoarseResult(cg, dict(node_pos), {n: [n] for n in cg.nodes()})
 
     merged_g = nx.Graph()
     coarse_pos: dict[int, np.ndarray] = {}
@@ -107,17 +100,12 @@ def _coarse_grain(
         for n in cl:
             node_to_rep[n] = rep
 
-    merged_ea: dict[tuple[int, int], list[int]] = {}
     for u, v in cg.edges():
         ru, rv = node_to_rep[u], node_to_rep[v]
-        if ru == rv:
-            continue
-        if not merged_g.has_edge(ru, rv):
+        if ru != rv and not merged_g.has_edge(ru, rv):
             merged_g.add_edge(ru, rv)
-        key_new = (min(ru, rv), max(ru, rv))
-        merged_ea.setdefault(key_new, []).extend(edge_atoms.get((min(u, v), max(u, v)), []))
 
-    return _CoarseResult(merged_g, coarse_pos, merged_ea, cluster_map)
+    return _CoarseResult(merged_g, coarse_pos, cluster_map)
 
 
 # ---------------------------------------------------------------------------

@@ -91,7 +91,7 @@ def test_gif_worker_exit_propagates(tmp_path):
 
 def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
     from xyzrender import load, render_gif
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
     from xyzrender.readers import load_trajectory_frames
     from xyzrender.types import ATOM_APPEARANCE, RenderConfig
 
@@ -211,7 +211,7 @@ def test_raw_gif_owns_input_and_emits_requested_orientation(tmp_path, motion):
     import networkx as nx
     from PIL import Image
 
-    from xyzrender.gif import render_diffuse_gif, render_rotation_gif
+    from xyzrender import Molecule, render_gif
     from xyzrender.types import CellData, RenderConfig
 
     graph = nx.Graph()
@@ -228,11 +228,21 @@ def test_raw_gif_owns_input_and_emits_requested_orientation(tmp_path, motion):
         cell_data=CellData(lattice=lattice.copy(), cell_origin=origin.copy()),
         show_cell=False,
     )
+    mol = Molecule(graph=graph, cell_data=None)
     out = tmp_path / f"{motion}.gif"
     if motion == "rotation":
-        render_rotation_gif(graph, cfg, str(out), n_frames=4, fps=5)
+        render_gif(mol, config=cfg, gif_rot="y", rot_frames=4, gif_fps=5, output=out)
     else:
-        render_diffuse_gif(graph, cfg, str(out), n_frames=4, fps=5, noise=0, reverse=False)
+        render_gif(
+            mol,
+            config=cfg,
+            gif_diffuse=True,
+            diffuse_frames=4,
+            gif_fps=5,
+            diffuse_noise=0,
+            diffuse_reverse=False,
+            output=out,
+        )
     # The input bond is vertical; the actual first rendered frame must be horizontal after PCA.
     with Image.open(out) as image:
         foreground = np.any(np.asarray(image.convert("RGB")) < 200, axis=2)
@@ -531,7 +541,7 @@ def test_render_gif_normal_mode_keeps_shared_camera_center(tmp_path, normal_mode
 def test_vibration_viewport_contains_asymmetric_displacements(axis):
     import networkx as nx
 
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
     from xyzrender.renderer import animation_viewport, drawing_scene, scene_bounds
     from xyzrender.types import RenderConfig
 
@@ -584,31 +594,6 @@ def test_vibration_dispatch_preserves_loaded_electronic_state(tmp_path, monkeypa
     generation.assert_called_once()
     assert mol.graph.graph["total_charge"] == 1
     assert mol.graph.graph["multiplicity"] == 2
-
-
-@pytest.mark.parametrize(
-    ("mode", "auto_detect_ts", "manual_bonds", "analyse"),
-    [
-        (None, None, [], True),
-        (None, None, [(0, 1)], False),
-        (0, True, [], True),
-        (None, False, [], False),
-    ],
-)
-def test_raw_vibration_ts_analysis_policy(tmp_path, mode, auto_detect_ts, manual_bonds, analyse):
-    from unittest.mock import patch
-
-    from xyzrender.gif import render_vibration_gif
-
-    with patch("xyzrender.readers.load_vibration_source") as load, patch("xyzrender.gif._render_vibration_gif"):
-        render_vibration_gif(
-            "mode.out",
-            RenderConfig(ts_bonds=manual_bonds),
-            str(tmp_path / "mode.gif"),
-            gif_vib=mode,
-            auto_detect_ts=auto_detect_ts,
-        )
-    assert load.call_args.kwargs["analyse"] is analyse
 
 
 def test_diffusion_keeps_atom_rows_and_anchors_independent_of_source_insertion_order(tmp_path):
@@ -737,7 +722,6 @@ def test_render_gif_rejects_invalid_options(tmp_path, monkeypatch, kwargs, match
     from unittest.mock import Mock
 
     from xyzrender import load, render_gif
-    from xyzrender.gif import render_vibration_gif
 
     unread = Mock(side_effect=AssertionError("source read before request validation"))
     monkeypatch.setattr("xyzrender.readers.read_source", unread)
@@ -750,10 +734,6 @@ def test_render_gif_rejects_invalid_options(tmp_path, monkeypatch, kwargs, match
     if "vib_frames" in kwargs:
         with pytest.raises(ValueError, match=match):
             load("unused.xyz", vibration_mode=0, vibration_frames=kwargs["vib_frames"])
-        with pytest.raises(ValueError, match=match):
-            render_vibration_gif(
-                "unused.xyz", RenderConfig(), str(tmp_path / "raw.gif"), vib_frames=kwargs["vib_frames"]
-            )
     unread.assert_not_called()
 
 
@@ -1518,7 +1498,8 @@ def test_normal_mode_transforms_preserve_stationary_atom(monkeypatch, tmp_path, 
 
     import networkx as nx
 
-    from xyzrender.gif import render_vibration_gif
+    from xyzrender import render_gif
+    from xyzrender.readers import load_vibration_source
     from xyzrender.types import RenderConfig
 
     equilibrium = np.array([[2.0, 3.0, 0.0], [3.4, 3.0, 0.0], [2.0, 4.4, 0.0]])
@@ -1547,14 +1528,15 @@ def test_normal_mode_transforms_preserve_stationary_atom(monkeypatch, tmp_path, 
         patch("xyzrender.gif.svg_to_png_bytes", return_value=b"png"),
         patch("xyzrender.gif._stitch_gif"),
     ):
-        render_vibration_gif(
-            "mode.out",
-            RenderConfig(auto_orient=orientation != "none"),
-            str(tmp_path / "mode.gif"),
+        mol = load_vibration_source("mode.out", mode=0, analyse=False)
+        render_gif(
+            mol,
+            config=RenderConfig(auto_orient=orientation != "none"),
+            output=str(tmp_path / "mode.gif"),
             gif_vib=0,
             reference_graph=reference,
-            axis=axis,
-            n_frames=4 if axis else None,
+            gif_rot=axis,
+            rot_frames=4 if axis else 120,
         )
     center = equilibrium.mean(axis=0) if orientation == "none" else np.zeros(3)
     stationary = rendered[0][0]
@@ -1622,7 +1604,7 @@ def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
 
     import networkx as nx
 
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
     from xyzrender.gif import _axis_angle_matrix, _frame_center, _rotation_axis
     from xyzrender.renderer import animation_viewport, drawing_scene, fit_scene, scene_bounds
     from xyzrender.types import CellData, RenderConfig

@@ -871,8 +871,6 @@ class RenderConfig:
     glow_strength: float = 5.0
     # Overlay (nested sub-config so new per-overlay knobs slot in without churn)
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
-    # Ensemble
-    ensemble_colors: list[str] | None = None  # resolved hex per conformer (None = CPK)
     # Skeletal formula line rendering
     skeletal_style: bool = False
     skeletal_label_color: str | None = None  # override all element labels (None = per-element CPK)

@@ -413,25 +413,6 @@ def parse_qm_input(path: str, *, bohr: bool | None = None) -> tuple[_Atoms, int,
     return atoms, charge, mult
 
 
-# ---------------------------------------------------------------------------
-# QE input detection
-# ---------------------------------------------------------------------------
-
-_QE_MARKERS = {"&system", "&control", "cell_parameters", "atomic_positions"}
-
-
-def is_qe_input(path: str) -> bool:
-    """Detect whether a ``.in`` file is Quantum ESPRESSO (vs Q-Chem etc.)."""
-    with open(path) as f:
-        for i, line in enumerate(f):
-            if i >= 50:
-                break
-            first_token = line.strip().lower().split()[0] if line.strip() else ""
-            if first_token in _QE_MARKERS:
-                return True
-    return False
-
-
 def parse_cp2k_cell(path: str) -> np.ndarray | None:
     """Extract the unit cell from a CP2K input file.
 

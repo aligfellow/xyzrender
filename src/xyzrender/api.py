@@ -171,6 +171,170 @@ def _admit_overlay_mol(
 # ---------------------------------------------------------------------------
 
 
+_SOURCE_STYLE_KEYS: tuple[str, ...] = (
+    "vector",
+    "vector_scale",
+    "vector_color",
+    "no_cell",
+    "cell_color",
+    "cell_width",
+    "ghost_opacity",
+    "canvas_size",
+    "atom_scale",
+    "bond_width",
+    "atom_stroke_width",
+    "bond_color",
+    "bond_outline_color",
+    "bond_outline_width",
+    "ts_color",
+    "ts_element",
+    "ts_dash",
+    "ts_width",
+    "nci_color",
+    "nci_element",
+    "nci_dash",
+    "nci_width",
+    "background",
+    "transparent",
+    "gradient",
+    "gradient_bands",
+    "hue_shift_factor",
+    "light_shift_factor",
+    "saturation_shift_factor",
+    "fog",
+    "fog_strength",
+    "fog_color",
+    "label_font_size",
+    "vdw_opacity",
+    "vdw_scale",
+    "atom_gradient_strength",
+    "bond_gradient_strength",
+    "vdw_gradient_strength",
+    "hide_bonds",
+    "unbond",
+    "bond",
+    "ts_bonds",
+    "nci_bonds",
+    "vdw",
+    "idx",
+    "atom_opacity",
+    "cmap",
+    "bond_cmap",
+    "cmap_range",
+    "cmap_palette",
+    "cmap_symm",
+    "cbar",
+    "mol_color",
+    "highlight",
+    "regions",
+    "bond_color_by_element",
+    "bond_gradient",
+    "dof",
+    "dof_strength",
+    "glow",
+    "glow_strength",
+    "radius_scale",
+    "surface_style",
+    "surface_bands",
+    "surface_gradient_strength",
+    "surface_outline_width",
+    "surface_outline_color",
+    "surf_color",
+    "surf_probe",
+    "surf_layer",
+    "surf_opacity",
+    "void_color",
+    "void_probe",
+    "void_opacity",
+    "haptic",
+    "hy",
+    "no_hy",
+    "bo",
+    "orient",
+    "overlay_config",
+    "auto_align",
+)
+
+
+def _prepare_render_style(
+    config: str | Mapping[str, Any] | RenderConfig,
+    mol: Molecule,
+    raw_args: Mapping[str, Any],
+    *,
+    surface_modes: tuple[str, ...],
+    overlay: Any,
+    normal_mode: bool = False,
+) -> RenderConfig:
+    """Forward shared render()/render_gif() style kwargs to :func:`_prepare_source_style`."""
+    style_kwargs = {k: raw_args[k] for k in _SOURCE_STYLE_KEYS}
+    return _prepare_source_style(
+        config,
+        mol,
+        **style_kwargs,
+        surface_modes=surface_modes,
+        opacity=None if (overlay is not None or mol.ensemble is not None) else raw_args["opacity"],
+        normal_mode=normal_mode,
+    )
+
+
+def _finish_fixed_scene(
+    mol: Molecule,
+    cfg: RenderConfig,
+    raw_args: Mapping[str, Any],
+    *,
+    animated: bool,
+    has_surface: bool,
+) -> Any:
+    """Admit reference/overlay inputs and run :func:`_finish_scene` for static and fixed-scene GIF renders."""
+    ref = raw_args["ref"]
+    ref_mol = _admit_reference_mol(mol, ref)
+    overlay_mol = _admit_overlay_mol(mol, raw_args["overlay"], has_surfaces=has_surface)
+    return _finish_scene(
+        mol,
+        cfg,
+        animated=animated,
+        detect_nci=raw_args["detect_nci"],
+        ref=ref,
+        ref_mol=ref_mol,
+        labels=raw_args["labels"],
+        label_file=raw_args["label_file"],
+        stereo=raw_args["stereo"],
+        stereo_style=raw_args["stereo_style"],
+        surface_active=has_surface,
+        mo=raw_args["mo"],
+        rot=raw_args["rot"],
+        hide_metals=raw_args["hide_metals"],
+        cell=CellOptions(
+            no_cell=raw_args["no_cell"],
+            axes=raw_args["axes"],
+            axis=raw_args["axis"],
+            supercell=raw_args["supercell"],
+            ghosts=raw_args["ghosts"],
+            unwrap=raw_args["unwrap"],
+        ),
+        overlay=OverlayOptions(
+            overlay=overlay_mol,
+            color=raw_args["overlay_color"],
+            opacity=raw_args["opacity"],
+            align_atoms=raw_args["align_atoms"],
+        ),
+        hull=HullOptions(
+            hull=raw_args["hull"],
+            color=raw_args["hull_color"],
+            opacity=raw_args["hull_opacity"],
+            edge=raw_args["hull_edge"],
+            edge_width_ratio=raw_args["hull_edge_width_ratio"],
+            color_type=raw_args["hull_color_type"],
+            pore=raw_args["pore"],
+            pore_color=raw_args["pore_color"],
+            pore_opacity=raw_args["pore_opacity"],
+            ring_max_size=raw_args["ring_max_size"],
+            ring_min_size=raw_args["ring_min_size"],
+            face_planarity=raw_args["face_planarity"],
+        ),
+    )
+
+
 def _warn_ignored_surface_params(
     *,
     has_cube_any: bool,
@@ -817,7 +981,7 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
 
 def measure(
     molecule: str | os.PathLike | Molecule,
-    modes: list[str] | None = None,
+    modes: str | list[str] | None = None,
 ) -> dict:
     """Return geometry measurements as a dict.
 
@@ -1236,6 +1400,7 @@ def render(
     SVGResult
         Wrapper around the SVG string.  Displays inline in Jupyter.
     """
+    raw_args = dict(locals())
     from xyzrender.renderer import _paint_svg, drawing_scene
 
     output_path = Path(output) if output is not None else None
@@ -1254,139 +1419,9 @@ def render(
         )
         if active
     )
-    cfg = _prepare_source_style(
-        config,
-        mol,
-        vector=vector,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        surface_modes=active_surfaces,
-        no_cell=no_cell,
-        cell_color=cell_color,
-        cell_width=cell_width,
-        ghost_opacity=ghost_opacity,
-        canvas_size=canvas_size,
-        atom_scale=atom_scale,
-        bond_width=bond_width,
-        atom_stroke_width=atom_stroke_width,
-        bond_color=bond_color,
-        bond_outline_color=bond_outline_color,
-        bond_outline_width=bond_outline_width,
-        ts_element=ts_element,
-        ts_dash=ts_dash,
-        ts_width=ts_width,
-        nci_element=nci_element,
-        nci_dash=nci_dash,
-        nci_width=nci_width,
-        background=background,
-        transparent=transparent,
-        gradient=gradient,
-        gradient_bands=gradient_bands,
-        hue_shift_factor=hue_shift_factor,
-        light_shift_factor=light_shift_factor,
-        saturation_shift_factor=saturation_shift_factor,
-        fog=fog,
-        fog_strength=fog_strength,
-        fog_color=fog_color,
-        label_font_size=label_font_size,
-        vdw_opacity=vdw_opacity,
-        vdw_scale=vdw_scale,
-        atom_gradient_strength=atom_gradient_strength,
-        bond_gradient_strength=bond_gradient_strength,
-        vdw_gradient_strength=vdw_gradient_strength,
-        hide_bonds=hide_bonds,
-        unbond=unbond,
-        bond=bond,
-        ts_bonds=ts_bonds,
-        cmap=cmap,
-        bond_cmap=bond_cmap,
-        cmap_range=cmap_range,
-        cmap_palette=cmap_palette,
-        cmap_symm=cmap_symm,
-        cbar=cbar,
-        mol_color=mol_color,
-        highlight=highlight,
-        regions=regions,
-        ts_color=ts_color,
-        nci_color=nci_color,
-        bond_color_by_element=bond_color_by_element,
-        bond_gradient=bond_gradient,
-        dof=dof,
-        dof_strength=dof_strength,
-        glow=glow,
-        glow_strength=glow_strength,
-        radius_scale=radius_scale,
-        surface_style=surface_style,
-        surface_bands=surface_bands,
-        surface_gradient_strength=surface_gradient_strength,
-        surface_outline_width=surface_outline_width,
-        surface_outline_color=surface_outline_color,
-        surf_color=surf_color,
-        surf_probe=surf_probe,
-        surf_layer=surf_layer,
-        surf_opacity=surf_opacity,
-        void_color=void_color,
-        void_probe=void_probe,
-        void_opacity=void_opacity,
-        haptic=haptic,
-        hy=hy,
-        no_hy=no_hy,
-        bo=bo,
-        nci_bonds=nci_bonds,
-        vdw=vdw,
-        idx=idx,
-        atom_opacity=atom_opacity,
-        orient=orient,
-        overlay_config=overlay_config,
-        auto_align=auto_align,
-        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
-    )
+    cfg = _prepare_render_style(config, mol, raw_args, surface_modes=active_surfaces, overlay=overlay)
     has_surface = bool(active_surfaces)
-    ref_mol = _admit_reference_mol(mol, ref)
-    overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=has_surface)
-    scene = _finish_scene(
-        mol,
-        cfg,
-        detect_nci=detect_nci,
-        ref=ref,
-        ref_mol=ref_mol,
-        labels=labels,
-        label_file=label_file,
-        stereo=stereo,
-        stereo_style=stereo_style,
-        surface_active=has_surface,
-        mo=mo,
-        rot=rot,
-        hide_metals=hide_metals,
-        cell=CellOptions(
-            no_cell=no_cell,
-            axes=axes,
-            axis=axis,
-            supercell=supercell,
-            ghosts=ghosts,
-            unwrap=unwrap,
-        ),
-        overlay=OverlayOptions(
-            overlay=overlay_mol,
-            color=overlay_color,
-            opacity=opacity,
-            align_atoms=align_atoms,
-        ),
-        hull=HullOptions(
-            hull=hull,
-            color=hull_color,
-            opacity=hull_opacity,
-            edge=hull_edge,
-            edge_width_ratio=hull_edge_width_ratio,
-            color_type=hull_color_type,
-            pore=pore,
-            pore_color=pore_color,
-            pore_opacity=pore_opacity,
-            ring_max_size=ring_max_size,
-            ring_min_size=ring_min_size,
-            face_planarity=face_planarity,
-        ),
-    )
+    scene = _finish_fixed_scene(mol, cfg, raw_args, animated=False, has_surface=has_surface)
 
     # --- Warn about ignored surface-specific params ---
     _warn_ignored_surface_params(
@@ -1716,6 +1751,7 @@ def render_gif(
     GIFResult
         Wrapper with path to the written GIF file.
     """
+    raw_args = dict(locals())
     from xyzrender.gif import (
         _render_diffuse_gif,
         _render_rotation_gif,
@@ -1906,97 +1942,18 @@ def render_gif(
     else:
         mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
 
-    cfg = _prepare_source_style(
+    active_surfaces = tuple(
+        name
+        for name, active in (("cube", has_cube), ("mo", mo), ("dens", dens), ("esp", has_esp), ("nci", has_nci))
+        if active
+    )
+    cfg = _prepare_render_style(
         config,
         mol,
-        vector=vector,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        surface_modes=tuple(
-            name
-            for name, active in (("cube", has_cube), ("mo", mo), ("dens", dens), ("esp", has_esp), ("nci", has_nci))
-            if active
-        ),
-        nci_bonds=nci_bonds,
-        vdw=vdw,
-        idx=idx,
-        atom_opacity=atom_opacity,
-        no_cell=no_cell,
-        cell_color=cell_color,
-        cell_width=cell_width,
-        ghost_opacity=ghost_opacity,
-        canvas_size=canvas_size,
-        atom_scale=atom_scale,
-        bond_width=bond_width,
-        atom_stroke_width=atom_stroke_width,
-        bond_color=bond_color,
-        bond_outline_color=bond_outline_color,
-        bond_outline_width=bond_outline_width,
-        ts_element=ts_element,
-        ts_dash=ts_dash,
-        ts_width=ts_width,
-        nci_element=nci_element,
-        nci_dash=nci_dash,
-        nci_width=nci_width,
-        background=background,
-        transparent=transparent,
-        gradient=gradient,
-        gradient_bands=gradient_bands,
-        hue_shift_factor=hue_shift_factor,
-        light_shift_factor=light_shift_factor,
-        saturation_shift_factor=saturation_shift_factor,
-        fog=fog,
-        fog_strength=fog_strength,
-        fog_color=fog_color,
-        label_font_size=label_font_size,
-        vdw_opacity=vdw_opacity,
-        vdw_scale=vdw_scale,
-        atom_gradient_strength=atom_gradient_strength,
-        bond_gradient_strength=bond_gradient_strength,
-        vdw_gradient_strength=vdw_gradient_strength,
-        hide_bonds=hide_bonds,
-        unbond=unbond,
-        bond=bond,
-        ts_bonds=ts_bonds,
-        cmap=cmap,
-        bond_cmap=bond_cmap,
-        cmap_range=cmap_range,
-        cmap_palette=cmap_palette,
-        cmap_symm=cmap_symm,
-        cbar=cbar,
-        mol_color=mol_color,
-        highlight=highlight,
-        regions=regions,
-        ts_color=ts_color,
-        nci_color=nci_color,
-        bond_color_by_element=bond_color_by_element,
-        bond_gradient=bond_gradient,
-        dof=dof,
-        dof_strength=dof_strength,
-        glow=glow,
-        glow_strength=glow_strength,
-        radius_scale=radius_scale,
-        surface_style=surface_style,
-        surface_bands=surface_bands,
-        surface_gradient_strength=surface_gradient_strength,
-        surface_outline_width=surface_outline_width,
-        surface_outline_color=surface_outline_color,
-        surf_color=surf_color,
-        surf_probe=surf_probe,
-        surf_layer=surf_layer,
-        surf_opacity=surf_opacity,
-        void_color=void_color,
-        void_probe=void_probe,
-        void_opacity=void_opacity,
-        haptic=haptic,
-        hy=hy,
-        no_hy=no_hy,
-        bo=bo,
-        orient=orient,
-        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
+        raw_args,
+        surface_modes=active_surfaces,
+        overlay=overlay,
         normal_mode=gif_vib is not None,
-        overlay_config=overlay_config,
-        auto_align=auto_align,
     )
 
     if cfg.skeletal_style:
@@ -2109,53 +2066,8 @@ def render_gif(
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
-    gif_has_surface = bool(has_cube or mo or dens or has_esp or has_nci)
-    ref_mol = _admit_reference_mol(mol, ref)
-    overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=gif_has_surface)
-    scene = _finish_scene(
-        mol,
-        cfg,
-        animated=True,
-        detect_nci=detect_nci,
-        ref=ref,
-        ref_mol=ref_mol,
-        labels=labels,
-        label_file=label_file,
-        stereo=stereo,
-        stereo_style=stereo_style,
-        surface_active=gif_has_surface,
-        mo=mo,
-        rot=rot,
-        hide_metals=hide_metals,
-        cell=CellOptions(
-            no_cell=no_cell,
-            axes=axes,
-            axis=axis,
-            supercell=supercell,
-            ghosts=ghosts,
-            unwrap=unwrap,
-        ),
-        overlay=OverlayOptions(
-            overlay=overlay_mol,
-            color=overlay_color,
-            opacity=opacity,
-            align_atoms=align_atoms,
-        ),
-        hull=HullOptions(
-            hull=hull,
-            color=hull_color,
-            opacity=hull_opacity,
-            edge=hull_edge,
-            edge_width_ratio=hull_edge_width_ratio,
-            color_type=hull_color_type,
-            pore=pore,
-            pore_color=pore_color,
-            pore_opacity=pore_opacity,
-            ring_max_size=ring_max_size,
-            ring_min_size=ring_min_size,
-            face_planarity=face_planarity,
-        ),
-    )
+    gif_has_surface = bool(active_surfaces)
+    scene = _finish_fixed_scene(mol, cfg, raw_args, animated=True, has_surface=gif_has_surface)
 
     if gif_diffuse:
         from xyzrender.scene import _resolve_source_indices

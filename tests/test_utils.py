@@ -140,16 +140,17 @@ def _frac_of(graph):
     ],
 )
 @pytest.mark.parametrize("center", [None, np.array([3.0, -2.0, 1.0])])
-def test_apply_axis_angle_rotation_preserves_atom_lattice_fractional_coords(axis, angle, center):
-    """apply_axis_angle_rotation rotates atoms AND lattice — fractional coords
-    must be invariant (utils.py:264 → _apply_rot_to_vecs at utils.py:291)."""
-    from xyzrender.utils import apply_axis_angle_rotation
+def test_rigid_transform_axis_angle_preserves_atom_lattice_fractional_coords(axis, angle, center):
+    """RigidTransform(axis_angle_matrix(...)) rotates atoms AND lattice — fractional coords must be invariant."""
+    from xyzrender.utils import RigidTransform, axis_angle_matrix
 
     g, frac_before = _frac_pair_with_lattice()
-    apply_axis_angle_rotation(g, axis, angle, center=center)
+    pos = np.array([g.nodes[n]["position"] for n in g.nodes()], dtype=float)
+    pivot = pos.mean(axis=0) if center is None else np.asarray(center, dtype=float)
+    RigidTransform(axis_angle_matrix(axis, angle), pivot, pivot).apply(g, positions=pos)
     frac_after = _frac_of(g)
 
     assert np.allclose(frac_after, frac_before, atol=1e-9), (
-        f"apply_axis_angle_rotation(axis={axis.tolist()}, angle={angle}) drifted atoms "
+        f"RigidTransform(axis={axis.tolist()}, angle={angle}) drifted atoms "
         f"relative to lattice. before={frac_before.tolist()}, after={frac_after.tolist()}"
     )

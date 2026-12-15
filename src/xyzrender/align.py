@@ -23,7 +23,14 @@ from xyzgraph import DATA
 
 from xyzrender.selectors import _STATIC_CATEGORIES
 from xyzrender.types import ViewPolicy
-from xyzrender.utils import RigidTransform, axis_angle_matrix, kabsch_rotation, pca_matrix, pca_transform
+from xyzrender.utils import (
+    RigidTransform,
+    axis_angle_matrix,
+    kabsch_rotation,
+    pca_matrix,
+    pca_transform,
+    rotation_to_align,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -173,10 +180,7 @@ def _icp(
             t_r = (wn[:, None] * sub_r).sum(axis=0)
             t_m = (wn[:, None] * sub_m).sum(axis=0)
             sw = np.sqrt(w)[:, None]
-            h = ((sub_m - t_m) * sw).T @ ((sub_r - t_r) * sw)
-            u, _, vt = np.linalg.svd(h)
-            d = np.linalg.det(vt.T @ u.T)
-            rot = vt.T @ np.diag([1.0, 1.0, np.sign(d)]) @ u.T
+            rot = kabsch_rotation((sub_m - t_m) * sw, (sub_r - t_r) * sw, center=False)
         else:
             t_r = sub_r.mean(axis=0)
             t_m = sub_m.mean(axis=0)
@@ -535,18 +539,7 @@ def hkl_view_pose(graph: nx.Graph, cell_data: CellData, axis_str: str) -> RigidT
         msg = f"axis [{hkl}] has zero length (h={h}, k={k_idx}, l={l_idx})"
         raise ValueError(msg)
     v = v / v_norm
-    z = np.array([0.0, 0.0, 1.0])
-    cos_a = float(np.clip(np.dot(v, z), -1.0, 1.0))
-    if abs(cos_a - 1.0) < 1e-9:
-        rot_view: np.ndarray = np.eye(3)
-    elif abs(cos_a + 1.0) < 1e-9:
-        rot_view = np.diag([1.0, -1.0, -1.0])
-    else:
-        ax = np.cross(v, z)
-        ax = ax / np.linalg.norm(ax)
-        s_a = float(np.sqrt(max(0.0, 1.0 - cos_a**2)))
-        ax_cross = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
-        rot_view = cos_a * np.eye(3) + s_a * ax_cross + (1 - cos_a) * np.outer(ax, ax)
+    rot_view = rotation_to_align(v, np.array([0.0, 0.0, 1.0]))
     node_ids = list(graph.nodes())
     pos = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
     centroid = pos.mean(axis=0)

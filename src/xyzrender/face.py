@@ -19,12 +19,13 @@ import logging
 import math
 from typing import TYPE_CHECKING
 
+import networkx as nx
 import numpy as np
+
+from xyzrender.utils import rotation_to_align
 
 if TYPE_CHECKING:
     import collections.abc
-
-    import networkx as nx
 
 logger = logging.getLogger(__name__)
 
@@ -115,16 +116,6 @@ def _project_2d_plane(positions: np.ndarray) -> np.ndarray:
     return centred @ vt.T
 
 
-def _prune_dangling(graph: nx.Graph) -> nx.Graph:
-    """Return the 2-core subgraph by iteratively pruning degree < 2 leaves."""
-    core = graph.copy()
-    leaves = [n for n, deg in core.degree() if deg < 2]
-    while leaves:
-        core.remove_nodes_from(leaves)
-        leaves = [n for n, deg in core.degree() if deg < 2]
-    return core
-
-
 # 6 icosahedron-vertex normals — uniform sphere coverage.
 _phi = (1 + math.sqrt(5)) / 2
 _ICO_NORMALS = np.array(
@@ -138,21 +129,7 @@ _ICO_NORMALS = np.array(
     ]
 )
 _ICO_NORMALS = _ICO_NORMALS / np.linalg.norm(_ICO_NORMALS, axis=1, keepdims=True)
-
-
-def _rotation_to_align_z(normal: np.ndarray) -> np.ndarray:
-    """3x3 rotation mapping *normal* onto the z-axis (Rodrigues)."""
-    n = normal / np.linalg.norm(normal)
-    z = np.array([0.0, 0.0, 1.0])
-    if np.allclose(n, z):
-        return np.eye(3)
-    if np.allclose(n, -z):
-        return np.diag([1.0, -1.0, -1.0])
-    v = np.cross(z, n)
-    s = np.linalg.norm(v)
-    c = float(np.dot(z, n))
-    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-    return np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
+_Z_AXIS = np.array([0.0, 0.0, 1.0])
 
 
 def _run_multi_projection(
@@ -161,7 +138,7 @@ def _run_multi_projection(
 ) -> None:
     """Run face traversal from 6 icosahedron-vertex projections."""
     for normal in _ICO_NORMALS:
-        rot = _rotation_to_align_z(normal)
+        rot = rotation_to_align(normal, _Z_AXIS)
         collector(positions @ rot.T)
 
 
@@ -201,7 +178,7 @@ def find_2d_faces(
     heavy = [n for n in work_graph.nodes() if work_graph.nodes[n].get("symbol", "C") != "H"]
     if len(heavy) < 3:
         return []
-    sub = _prune_dangling(work_graph.subgraph(heavy))
+    sub = nx.k_core(work_graph.subgraph(heavy), k=2)
     if sub.number_of_nodes() < 3 or sub.number_of_edges() == 0:
         return []
 
@@ -212,12 +189,6 @@ def find_2d_faces(
 
     seen: set[frozenset[int]] = set()
     result: list[list[int]] = []
-
-    def _planar(ids: list[int]) -> bool:
-        pts = np.array([work_graph.nodes[n]["position"] for n in ids])
-        c = pts - pts.mean(axis=0)
-        sv = np.linalg.svd(c, compute_uv=False)
-        return sv[0] < 1e-10 or float(sv[2] / sv[0]) < face_planarity
 
     def _collect(proj: np.ndarray) -> None:
         adj, adj_rev = _build_ccw_adjacency(sub, proj, node_list, node_to_idx)
@@ -230,7 +201,7 @@ def find_2d_faces(
             key = frozenset(ids)
             if key in seen:
                 continue
-            if not is_2d and not _planar(ids):
+            if not is_2d and not _is_effectively_2d(positions[face], tol=face_planarity):
                 continue
             seen.add(key)
             result.append(ids)
