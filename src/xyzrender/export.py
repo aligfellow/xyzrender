@@ -13,6 +13,11 @@ from functools import lru_cache
 _SVG_BASE_DPI = 96  # CSS/SVG spec: 1px = 1/96 inch
 _VIEWBOX_RE = re.compile(r'viewBox="\s*0\s+0\s+([0-9.]+)\s+([0-9.]+)\s*"')
 
+# Cross-platform CSS fallback stacks so resvg-py resolves installed fonts on
+# Linux, macOS, and Windows with zero external fontconfig subprocesses.
+FONT_SANS = "Arial,Liberation Sans,DejaVu Sans,Noto Sans,Helvetica,sans-serif"
+FONT_MONO = "Courier New,Liberation Mono,DejaVu Sans Mono,Noto Sans Mono,monospace"
+
 
 @lru_cache(maxsize=1)
 def _has_resvg() -> bool:
@@ -21,6 +26,21 @@ def _has_resvg() -> bool:
     except ImportError:
         return False
     return True
+
+
+def svg_to_png_exact(svg: str, width: int, height: int) -> bytes:
+    """Convert an SVG string to PNG bytes at exact ``width x height`` pixels.
+
+    Prefers ``resvg-py`` and falls back to ``cairosvg`` only when unavailable.
+    """
+    if _has_resvg():
+        from resvg_py import svg_to_bytes
+
+        return svg_to_bytes(svg_string=svg, width=width, height=height)
+
+    import cairosvg
+
+    return cairosvg.svg2png(bytestring=svg.encode(), output_width=width, output_height=height)
 
 
 def svg_raster_dimensions(svg: str, *, size: int = 800) -> tuple[int, int]:
@@ -54,32 +74,21 @@ def svg_to_png_bytes(svg: str, *, size: int = 800, fit_viewbox: bool = False) ->
         out_w, out_h = svg_raster_dimensions(svg, size=size)
     else:
         out_w, out_h = size, size
-    if _has_resvg():
-        from resvg_py import svg_to_bytes
-
-        return svg_to_bytes(svg_string=svg, width=out_w, height=out_h)
-
-    import cairosvg
-
-    return cairosvg.svg2png(bytestring=svg.encode(), output_width=out_w, output_height=out_h)
+    return svg_to_png_exact(svg, out_w, out_h)
 
 
 def _rasterize_svg_png(svg: str, *, size: int = 800, dpi: int = 300, fit_viewbox: bool = False) -> bytes:
     """Rasterize an SVG string to PNG bytes, preserving aspect ratio."""
+    if fit_viewbox:
+        return svg_to_png_bytes(svg, size=size, fit_viewbox=True)
     zoom = max(1, round(dpi / _SVG_BASE_DPI))
     if _has_resvg():
         from resvg_py import svg_to_bytes
 
-        if fit_viewbox:
-            out_w, out_h = svg_raster_dimensions(svg, size=size)
-            return svg_to_bytes(svg_string=svg, width=out_w, height=out_h)
         return svg_to_bytes(svg_string=svg, zoom=zoom)
 
     import cairosvg
 
-    if fit_viewbox:
-        out_w, out_h = svg_raster_dimensions(svg, size=size)
-        return cairosvg.svg2png(bytestring=svg.encode(), output_width=out_w, output_height=out_h)
     return cairosvg.svg2png(bytestring=svg.encode(), scale=zoom, dpi=dpi)
 
 
