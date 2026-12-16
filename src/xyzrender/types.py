@@ -536,11 +536,64 @@ class _SharedAppearance:
         return self
 
 
+@dataclass(frozen=True)
+class ElementStyle(_SharedAppearance):
+    """Lightweight immutable atom/bond drawing style shared across appearance records.
+
+    Decouples graph node and edge appearance from the full :class:`RenderConfig` so
+    copying or pickling a :class:`DrawingScene` never carries scene-level assets
+    through graph attributes.
+    """
+
+    gradient: bool | Literal["smooth", "bands"]
+    gradient_bands: int
+    atom_gradient_strength: float
+    bond_gradient: bool
+    bond_gradient_strength: float
+    hue_shift_factor: float
+    light_shift_factor: float
+    saturation_shift_factor: float
+    atom_wash: float
+    atoms_above_bonds: bool
+    skeletal_style: bool
+    skeletal_label_color: str | None
+    bond_gap: float
+    bond_color: str
+    ts_dash: tuple[float, float]
+    ts_width: float
+    nci_dash: tuple[float, float]
+    nci_width: float
+
+    @classmethod
+    def from_config(cls, cfg: RenderConfig) -> ElementStyle:
+        """Extract immutable element drawing fields from *cfg*."""
+        return cls(
+            gradient=cfg.gradient,
+            gradient_bands=cfg.gradient_bands,
+            atom_gradient_strength=cfg.atom_gradient_strength,
+            bond_gradient=cfg.bond_gradient,
+            bond_gradient_strength=cfg.bond_gradient_strength,
+            hue_shift_factor=cfg.hue_shift_factor,
+            light_shift_factor=cfg.light_shift_factor,
+            saturation_shift_factor=cfg.saturation_shift_factor,
+            atom_wash=cfg.atom_wash,
+            atoms_above_bonds=cfg.atoms_above_bonds,
+            skeletal_style=cfg.skeletal_style,
+            skeletal_label_color=cfg.skeletal_label_color,
+            bond_gap=cfg.bond_gap,
+            bond_color=cfg.bond_color,
+            ts_dash=cfg.ts_dash,
+            ts_width=cfg.ts_width,
+            nci_dash=cfg.nci_dash,
+            nci_width=cfg.nci_width,
+        )
+
+
 @dataclass(frozen=True, eq=False)
 class AtomAppearance(_SharedAppearance):
     """Concrete atom presentation; lengths remain unprojected."""
 
-    style: RenderConfig
+    style: ElementStyle
     color: Color
     endpoint_hex: str
     atom_scale: float
@@ -566,7 +619,7 @@ class BondAppearance(_SharedAppearance):
 
     order: float
     style: BondStyle
-    config: RenderConfig
+    config: ElementStyle
     color: str | None
     width: float
     outline_width: float

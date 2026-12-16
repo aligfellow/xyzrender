@@ -41,7 +41,15 @@ from xyzrender.hull import (
 )
 from xyzrender.interlock import compute_interlock_polygons
 from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
-from xyzrender.types import ATOM_APPEARANCE, BOND_APPEARANCE, BondAppearance, BondStyle, RenderConfig, ScalarLegend
+from xyzrender.types import (
+    ATOM_APPEARANCE,
+    BOND_APPEARANCE,
+    BondAppearance,
+    BondStyle,
+    ElementStyle,
+    RenderConfig,
+    ScalarLegend,
+)
 from xyzrender.utils import project_point, ring_side
 
 if TYPE_CHECKING:
@@ -338,7 +346,7 @@ def _hull_edge_stroke(fill_hex: str) -> str:
 
 def _sphere_gradient_stops(
     color: Color,
-    cfg: RenderConfig,
+    cfg: RenderConfig | ElementStyle,
     strength: float,
     *,
     vdw: bool = False,
@@ -876,7 +884,7 @@ def _shaded_stroke(
     w: float,
     lpx: float,
     lpy: float,
-    shade_cfg: RenderConfig | None,
+    shade_cfg: ElementStyle | None,
 ) -> str:
     """Return an SVG stroke value — flat colour or perpendicular cylinder-shading gradient."""
     if shade_cfg is None:
@@ -1008,7 +1016,7 @@ def _emit_bond_line(
     *,
     ai: int,
     aj: int,
-    shade: RenderConfig | None,
+    shade: ElementStyle | None,
     op_attr: str,
     dash: str,
     by_element: bool,
@@ -1162,7 +1170,7 @@ def _paint_bond(
     si = blend_fog(stroke_color, ctx.fog_col, fi) if stroke_color and ctx.cfg.fog else stroke_color
     sj = blend_fog(stroke_color, ctx.fog_col, fj) if stroke_color and ctx.cfg.fog else stroke_color
 
-    segments: list[tuple[float, float, float, float, float, RenderConfig | None, str]] = []
+    segments: list[tuple[float, float, float, float, float, ElementStyle | None, str]] = []
     if style == BondStyle.DASHED:
         dm, gm = bcfg.ts_dash
         dash = f' stroke-dasharray="{bw * dm:.1f},{bw * gm:.1f}"'

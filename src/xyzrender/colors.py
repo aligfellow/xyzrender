@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, overload
 
 import numpy as np
 
-from xyzrender.types import RenderConfig
+from xyzrender.types import ElementStyle, RenderConfig
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -235,7 +235,11 @@ def get_color(atomic_number: int, overrides: dict[str, str] | None = None) -> Co
 
 
 def get_gradient_colors(
-    color: Color, config: RenderConfig | None = None, strength: float = 1.0, *, chroma_weight: float = 1.0
+    color: Color,
+    config: RenderConfig | ElementStyle | None = None,
+    strength: float = 1.0,
+    *,
+    chroma_weight: float = 1.0,
 ) -> tuple[Color, Color, Color]:
     """Compute gradient triplet from a base color: (lighter center, base, darker edge).
 
@@ -260,7 +264,9 @@ _BAND_MAX_BASE_LIGHTNESS = 0.88  # leave room for highlights on near-white atoms
 _BAND_MAX_HIGHLIGHT_LIGHTNESS = 0.98
 
 
-def get_band_colors(color: Color, cfg: RenderConfig, strength: float, *, bands: int | None = None) -> list[Color]:
+def get_band_colors(
+    color: Color, cfg: RenderConfig | ElementStyle, strength: float, *, bands: int | None = None
+) -> list[Color]:
     """Sample a light-focused profile using the shared warm/cool colour shifts."""
     n_bands = cfg.gradient_bands if bands is None else bands
     if strength == 0:
