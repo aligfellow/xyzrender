@@ -398,13 +398,61 @@ def _ring_seeds(
                 # pca_matrix's least-variance axis = plane normal for a planar ring
                 yield len(ring), rp.mean(axis=0), pca_matrix(rp)[-1]
 
-    f1 = list(frames(graph1, pos1, nodes1))
-    f2 = list(frames(graph2, pos2, nodes2))
-    pairs = [(c1, n1, c2, n2) for size1, c1, n1 in f1 for size2, c2, n2 in f2 if size1 == size2]
+    by_size1: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {5: [], 6: []}
+    by_size2: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {5: [], 6: []}
+    for size, c, n in frames(graph1, pos1, nodes1):
+        by_size1[size].append((c, n))
+    for size, c, n in frames(graph2, pos2, nodes2):
+        by_size2[size].append((c, n))
+
     max_ring_pairs = 64
-    if len(pairs) > max_ring_pairs:
-        step = len(pairs) / max_ring_pairs
-        pairs = [pairs[int(i * step)] for i in range(max_ring_pairs)]
+    active_sizes = [s for s in (5, 6) if by_size1[s] and by_size2[s]]
+    total_pairs = sum(len(by_size1[s]) * len(by_size2[s]) for s in active_sizes)
+    if total_pairs == 0:
+        return []
+
+    def _evenly_sample(items: list[tuple[np.ndarray, np.ndarray]], limit: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        if len(items) <= limit:
+            return items
+        if limit <= 1:
+            return [items[0]]
+        return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
+
+    pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    if total_pairs <= max_ring_pairs:
+        for s in active_sizes:
+            for c1, n1 in by_size1[s]:
+                for c2, n2 in by_size2[s]:
+                    pairs.append((c1, n1, c2, n2))
+    else:
+        # Allocate budget across active ring sizes and sample both structures *before*
+        # pairing so memory stays O(max_ring_pairs) with uniform coverage of both sides.
+        remaining = max_ring_pairs
+        for idx_s, s in enumerate(active_sizes):
+            if idx_s == len(active_sizes) - 1:
+                budget = remaining
+            else:
+                share = max(1, round(max_ring_pairs * (len(by_size1[s]) * len(by_size2[s])) / total_pairs))
+                budget = min(share, remaining - (len(active_sizes) - 1 - idx_s))
+            remaining -= budget
+            r1, r2 = by_size1[s], by_size2[s]
+            n1, n2 = len(r1), len(r2)
+            if n1 * n2 <= budget:
+                s1, s2 = r1, r2
+            else:
+                root = max(1, int(np.sqrt(budget)))
+                if n1 <= n2:
+                    k1 = min(n1, root)
+                    k2 = min(n2, max(1, budget // k1))
+                else:
+                    k2 = min(n2, root)
+                    k1 = min(n1, max(1, budget // k2))
+                s1 = _evenly_sample(r1, k1)
+                s2 = _evenly_sample(r2, k2)
+            for c1, n1_vec in s1:
+                for c2, n2_vec in s2:
+                    pairs.append((c1, n1_vec, c2, n2_vec))
+
     return [(pos2 - c2) @ rotation_to_align(n2, sign * n1).T + c1 for c1, n1, c2, n2 in pairs for sign in (1.0, -1.0)]
 
 

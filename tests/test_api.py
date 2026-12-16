@@ -1345,8 +1345,8 @@ def test_render_rejects_nonfinite_colormap_values(ethanol, target):
         render(ethanol, **kwargs)
 
 
-def test_audit_core_correctness_regressions(ethanol, tmp_path):
-    """Regressions for hy=False, named color_overrides/cmap_unlabeled, atom bounds, NCI dummies, crystal/pore, GIF."""
+def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
+    """Edge cases for hy=False, named colors, atom bounds, NCI dummies, crystal/pore, and GIF helpers."""
     from xml.etree import ElementTree as ET
 
     import networkx as nx
@@ -1485,3 +1485,106 @@ def test_pr208_p0_edge_cases(ethanol, tmp_path):
         resolve_source_indices("999", ethanol.graph, what="anchor", mapping=None)
     with pytest.raises(ValueError, match="Atom index 999"):
         render_gif(ethanol, gif_diffuse=True, anchor="999", output=tmp_path / "bad.gif")
+
+
+def test_ring_seeds_samples_both_structures_uniformly_with_bounded_memory():
+    """_ring_seeds samples both molecules before pairing so 64x64 rings cover both sides in O(1) memory."""
+    import tracemalloc
+
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.mcs import _ring_seeds
+
+    def _grid_rings(n_rings: int, z_shift: float) -> tuple[nx.Graph, np.ndarray, list[int]]:
+        g = nx.Graph()
+        pts: list[list[float]] = []
+        rings: list[list[int]] = []
+        idx = 0
+        angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+        for r in range(n_rings):
+            cx, cy = (r % 8) * 5.0, (r // 8) * 5.0
+            ring_nodes = []
+            for a in angles:
+                g.add_node(idx, symbol="C")
+                pts.append([cx + 1.4 * float(np.cos(a)), cy + 1.4 * float(np.sin(a)), z_shift])
+                ring_nodes.append(idx)
+                idx += 1
+            rings.append(ring_nodes)
+        g.graph["rings"] = rings
+        return g, np.asarray(pts, dtype=float), list(range(idx))
+
+    # 64 x 64 rings: previously stride=4096/64=64 hit (f1[i], f2[0]) for every pair!
+    g1, p1, n1 = _grid_rings(64, 0.0)
+    g2, p2, n2 = _grid_rings(64, 10.0)
+    seeds = _ring_seeds(g1, g2, p1, p2, n1, n2)
+    assert len(seeds) == 128  # 64 pairs * 2 normal signs
+    # Every seed maps pos2's centroid to (c1 - c2) + pos2.mean(); distinct offsets prove 2D coverage of BOTH sides.
+    offsets = {tuple(np.round(s.mean(axis=0), 2)) for s in seeds[::2]}
+    # If all pairs used f2[0], every offset would just be c1_i - c2_0 (same spacing as f1).
+    # With 8x8 sampling of both grids, many distinct (c1 - c2) vectors span negative & positive axes.
+    xs = {o[0] for o in offsets}
+    ys = {o[1] for o in offsets}
+    assert min(xs) < -10.0
+    assert max(xs) > 10.0
+    assert min(ys) < -10.0
+    assert max(ys) > 10.0
+
+    # Peak traced memory must stay tiny even at 256 x 256 rings (65,536 raw combinations never built).
+    g1_big, p1_big, n1_big = _grid_rings(256, 0.0)
+    g2_big, p2_big, n2_big = _grid_rings(256, 10.0)
+    tracemalloc.start()
+    try:
+        seeds_big = _ring_seeds(g1_big, g2_big, p1_big, p2_big, n1_big, n2_big)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(seeds_big) == 128
+    assert peak_bytes < 10_000_000  # <10 MB (vs >32 MB for Cartesian allocation)
+
+
+def test_greedy_nn_exact_parity_and_subcubic_on_translated_clouds():
+    """_greedy_nn matches brute-force greedy pairing and avoids cubic slowdown on translated point sets."""
+    import numpy as np
+
+    from xyzrender.align import _greedy_nn
+
+    rng = np.random.default_rng(7)
+    ref = rng.normal(size=(30, 3))
+    mob = ref + np.array([50.0, 0.0, 0.0])
+
+    # Brute-force oracle for exact pairing and RMSD parity (including tiered matching).
+    ref_tier = np.array(["O" if i < 6 else "C" for i in range(len(ref))])
+    mob_tier = np.array(["O" if i < 6 else "C" for i in range(len(mob))])
+    pr, pm, rmsd = _greedy_nn(ref, mob, tiers=[(ref_tier, mob_tier)])
+
+    dist = np.linalg.norm(ref[:, None, :] - mob[None, :, :], axis=-1)
+    exp_pr: list[int] = []
+    exp_pm: list[int] = []
+    exp_sq = 0.0
+    for mask in (ref_tier[:, None] == mob_tier[None, :], np.ones_like(dist, dtype=bool)):
+        elig = np.where(mask, dist, np.inf)
+        while len(exp_pr) < len(ref):
+            idx = int(np.argmin(elig))
+            i, j = divmod(idx, len(mob))
+            d = elig[i, j]
+            if not np.isfinite(d):
+                break
+            exp_pr.append(i)
+            exp_pm.append(j)
+            exp_sq += float(d) ** 2
+            dist[i, :] = np.inf
+            dist[:, j] = np.inf
+            elig[i, :] = np.inf
+            elig[:, j] = np.inf
+    assert pr == exp_pr
+    assert pm == exp_pm
+    assert rmsd == pytest.approx(float(np.sqrt(exp_sq / len(exp_pr))), rel=1e-12)
+
+    # Larger translated point cloud (N=400): O(N^2 log N) finishes cleanly in well under a second.
+    ref_big = rng.normal(size=(400, 3))
+    mob_big = ref_big + np.array([80.0, 0.0, 0.0])
+    pr_big, pm_big, rmsd_big = _greedy_nn(ref_big, mob_big)
+    assert len(pr_big) == 400
+    assert len(set(pm_big)) == 400
+    assert np.isfinite(rmsd_big)

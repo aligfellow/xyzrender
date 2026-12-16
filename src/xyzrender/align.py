@@ -74,11 +74,12 @@ def _greedy_nn(
     mob_pos: np.ndarray,
     tiers: list[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[list[int], list[int], float]:
-    """Greedy nearest-neighbour pairing. Returns (ref_idx, mob_idx, rmsd).
+    """Greedy nearest-neighbour pairing in O(N² log N) worst-case time.
 
-    *tiers* is an ordered list of (ref_key, mob_key) arrays.  Pairs whose
-    keys match in tier 1 lock first; tier 2 fills remaining slots; a final
-    element-blind pass mops up leftovers.
+    Returns ``(ref_idx, mob_idx, rmsd)``.  *tiers* is an ordered list of
+    ``(ref_key, mob_key)`` arrays: pairs whose keys match in tier 1 lock first,
+    tier 2 fills remaining slots, and a final element-blind pass mops up
+    leftovers.
     """
     n_ref, n_mob = len(ref_pos), len(mob_pos)
     if n_ref == 0 or n_mob == 0:
@@ -89,31 +90,64 @@ def _greedy_nn(
     pm: list[int] = []
     total_sq = 0.0
 
-    row_ids = np.arange(n_ref)
-
     def _drain(eligible: np.ndarray) -> None:
         nonlocal total_sq
-        row_min_col = np.argmin(eligible, axis=1)
-        row_min_val = eligible[row_ids, row_min_col]
+        active_r = np.nonzero(np.isfinite(eligible).any(axis=1))[0]
+        active_c = np.nonzero(np.isfinite(eligible).any(axis=0))[0]
+        if active_r.size == 0 or active_c.size == 0:
+            return
+        sub = eligible[np.ix_(active_r, active_c)]
+        nr, nc = sub.shape
+        sub_rows = np.arange(nr)
+        # Pre-sort each row once with stable tie-breaking so every (row, col) entry is
+        # inspected at most once across the entire drain (O(N² log N) worst case even on
+        # translated point clouds where all rows initially point to the same nearest column).
+        order = np.argsort(sub, axis=1, kind="stable")
+        ptr = np.zeros(nr, dtype=np.intp)
+        used_col = np.zeros(nc, dtype=bool)
+        row_min_col = order[:, 0].copy()
+        row_min_val = sub[sub_rows, row_min_col]
         while len(pr) < k:
-            i = int(np.argmin(row_min_val))
-            d = row_min_val[i]
+            ri = int(np.argmin(row_min_val))
+            d = row_min_val[ri]
             if not np.isfinite(d):
                 return
-            j = int(row_min_col[i])
-            pr.append(i)
-            pm.append(j)
+            cj = int(row_min_col[ri])
+            orig_i = int(active_r[ri])
+            orig_j = int(active_c[cj])
+            pr.append(orig_i)
+            pm.append(orig_j)
             total_sq += float(d) ** 2
-            eligible[i, :] = np.inf
-            eligible[:, j] = np.inf
-            work[i, :] = np.inf
-            work[:, j] = np.inf
-            row_min_val[i] = np.inf
-            stale = np.nonzero((row_min_col == j) & np.isfinite(row_min_val))[0]
-            if stale.size:
-                new_cols = np.argmin(eligible[stale], axis=1)
-                row_min_col[stale] = new_cols
-                row_min_val[stale] = eligible[stale, new_cols]
+            work[orig_i, :] = np.inf
+            work[:, orig_j] = np.inf
+            used_col[cj] = True
+            row_min_val[ri] = np.inf
+            stale = np.nonzero((row_min_col == cj) & np.isfinite(row_min_val))[0]
+            while stale.size:
+                ptr[stale] += 1
+                exhausted = ptr[stale] >= nc
+                if exhausted.any():
+                    row_min_val[stale[exhausted]] = np.inf
+                    stale = stale[~exhausted]
+                    if not stale.size:
+                        break
+                cand_cols = order[stale, ptr[stale]]
+                cand_vals = sub[stale, cand_cols]
+                dead = ~np.isfinite(cand_vals)
+                if dead.any():
+                    row_min_val[stale[dead]] = np.inf
+                    stale = stale[~dead]
+                    cand_cols = cand_cols[~dead]
+                    cand_vals = cand_vals[~dead]
+                    if not stale.size:
+                        break
+                still_used = used_col[cand_cols]
+                ready = ~still_used
+                if ready.any():
+                    r_ready = stale[ready]
+                    row_min_col[r_ready] = cand_cols[ready]
+                    row_min_val[r_ready] = cand_vals[ready]
+                stale = stale[still_used]
 
     for ref_key, mob_key in tiers or ():
         if len(pr) == k:
