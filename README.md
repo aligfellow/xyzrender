@@ -4,7 +4,7 @@
 
 # xyzrender: Publication-quality molecular graphics.
 
-Render molecular structures as publication-quality SVG, PNG, PDF, TIFF, and animated GIF from XYZ, mol/SDF, MOL2, PDB, CJSON, SMILES, CIF, SHELXL, cube files, quantum chemistry input or output — from the command line or from Python/Jupyter.
+Render molecular structures as publication-quality SVG, PNG, PDF, TIFF, and animated GIF from XYZ, mol/SDF, MOL2, PDB/mmCIF, CJSON, SMILES, CIF, SHELXL, cube files, quantum chemistry input or output — from the command line or from Python/Jupyter.
 
 [![PyPI Downloads](https://static.pepy.tech/badge/xyzrender)](https://pepy.tech/projects/xyzrender)
 [![License](https://img.shields.io/github/license/aligfellow/xyzrender)](https://github.com/aligfellow/xyzrender/blob/main/LICENSE)
@@ -16,7 +16,7 @@ Render molecular structures as publication-quality SVG, PNG, PDF, TIFF, and anim
 [![Documentation](https://readthedocs.org/projects/xyzrender/badge/?version=latest)](https://xyzrender.readthedocs.io/en/latest/)
 [![Docs](https://img.shields.io/badge/docs-readthedocs-blue?logo=readthedocs)](https://xyzrender.readthedocs.io)
 
-xyzrender turns molecular structures into clean vector SVG graphics — plus PNG, PDF, TIFF, and animated GIF — ready for papers, presentations, and supporting information. It reads XYZ, mol/SDF, MOL2, PDB, CJSON, SMILES, CIF, SHELXL, cube files, and QM input/output files from Gaussian, ORCA, NWChem, Q-Chem, Psi4, MOPAC, GAMESS, Turbomole, and periodic codes (VASP, Quantum ESPRESSO, SIESTA, ABINIT, CP2K). The SVG rendering approach is built on and inspired by [**xyz2svg**](https://github.com/briling/xyz2svg) by [Ksenia Briling **@briling**](https://github.com/briling).
+xyzrender turns molecular structures into clean vector SVG graphics — plus PNG, PDF, TIFF, and animated GIF — ready for papers, presentations, and supporting information. It reads XYZ, mol/SDF, MOL2, PDB/mmCIF, CJSON, SMILES, CIF, SHELXL, cube files, and QM input/output files from Gaussian, ORCA, NWChem, Q-Chem, Psi4, MOPAC, GAMESS, Turbomole, and periodic codes (VASP, Quantum ESPRESSO, SIESTA, ABINIT, CP2K). The SVG rendering approach is built on and inspired by [**xyz2svg**](https://github.com/briling/xyz2svg) by [Ksenia Briling **@briling**](https://github.com/briling).
 
 Most molecular visualisation tools require manual setup: loading files into a GUI, tweaking camera angles, exporting at the right resolution and adding specific TS or NCI bonds. `xyzrender` skips this. One command gives you a (mostly) oriented, depth-cued structure with correct bond orders, aromatic ring rendering, automatic bond connectivity, with automatic TS / NCI bond detection. Orientation control is available through an interface to [**v**](https://github.com/briling/v) by [Ksenia Briling **@briling**](https://github.com/briling).
 
@@ -30,13 +30,14 @@ Most molecular visualisation tools require manual setup: loading files into a GU
 - **Non-covalent interactions** — hydrogen bonds and other weak interactions shown as dotted lines, detected automatically via [`xyzgraph`](https://github.com/aligfellow/xyzgraph)
 - **Bond display rules** — selectively hide or add bonds using element categories (`M`, `sbm`, `L`, `het`), element pairs (`M-L`, `Fe-het`), pi-coordination (`M-pi`), or atom indices; haptic mode replaces pi-coordination fans with single centroid bonds
 - **Surfaces** — pure-vector molecular orbitals, electron density, ESP colormapping, generic `--cube` / `--cube-map`, NCI surfaces, molecular envelopes (`--surf`), internal cavities (`--void`), and interlocked vdW spheres ([CineMol](https://github.com/moltools/CineMol)-style); `banded` (default), `smooth`, `flat`, `creased`, `schematic`, `mesh`, `contour`, and `dot` styles with opt-in outlines and `--rot` camera rotation
+- **Proteins (PDB & mmCIF)** — zero-BioPython pure-SVG ribbons (`cartoon`, `cylinders`, `tube`), active-site `--focus` / `--pocket` / `--sidechains` with NCIs and labels, `plddt`/`bfactor` colouring, residue `--hl`, `--surf-color hydrophobicity|chain`, and protein or docked-ligand overlays
 - **Styling** — highlight & molecule color, radius scaling (by element, category, or index), per-atom fill opacity (bond-agnostic), style regions, atom property colormaps with colorbar, and depth-of-field / depth-fog effects
 - **Annotations** — distances, angles, dihedrals, custom labels, atom indices, and 3D vector arrows (dipoles, forces, fields)
 - **Structural overlay** — overlay two structures in contrasting colours; auto-aligned by best-fit (centres on the metals when present, falls back to fuzzy substructure matching that tolerates atom substitutions, then geometric best-fit). Override with `--align-atoms`. Per-overlay style knobs; `--no-align` keeps raw coords
 - **Conformer ensemble** — overlay all frames from a multi-frame XYZ trajectory, with palette colouring and opacity control
 - **Convex hull, metal polyhedra, hull faces & pores** — semi-transparent facets over selected atoms, rings, or metal coordination shells; exposed faces of molecular cages; and pore rendering
 - **GIF animations** — rotation, TS vibration, vibrational transitions, trajectories, diffuse/assembly and depth-of-field animations
-- **Input formats** — XYZ, mol/SDF, MOL2, PDB, CJSON, SMILES, CIF, SHELXL, cube files, and QM input/output from Gaussian, ORCA, NWChem, Q-Chem, Psi4, MOPAC, GAMESS, Turbomole, CP2K, VASP, Quantum ESPRESSO, SIESTA, and ABINIT
+- **Input formats** — XYZ, mol/SDF, MOL2, PDB, mmCIF, CJSON, SMILES, CIF, SHELXL, cube files, and QM input/output from Gaussian, ORCA, NWChem, Q-Chem, Psi4, MOPAC, GAMESS, Turbomole, CP2K, VASP, Quantum ESPRESSO, SIESTA, and ABINIT
 - **Crystal / periodic structures** — unit cell box, ghost atoms, supercells, and crystallographic axis arrows; auto-detected from VASP POSCAR, QE pw.in, SIESTA FDF, ABINIT, CP2K, SHELXL `.res`/`.ins`, CIF, CJSON, PDB `CRYST1`, and extXYZ `Lattice=` headers
 - **Multiple output formats** — vector SVG (default), PNG, PDF, TIFF, and GIF — all from the same command
 
@@ -64,10 +65,11 @@ Optional extras (`[smi]`, `[cif]`, `[shelxl]`, `[v]`, `[all]`) and full setup in
 ## Quick start
 
 ```bash
-xyzrender caffeine.xyz                            # XYZ → SVG, auto-oriented
-xyzrender calc.out --ts                           # QM output with TS bonds
-xyzrender caffeine.xyz --config pmol --hy         # preset + hydrogens
-xyzrender caffeine.xyz --gif-rot -go caffeine.gif # rotation GIF
+xyzrender caffeine.xyz                                    # XYZ → SVG, auto-oriented
+xyzrender calc.out --ts                                   # QM output with TS bonds
+xyzrender caffeine.xyz --config pmol --hy                 # preset + hydrogens
+xyzrender 7rpz.pdb --focus 6IC --pocket --nci --surf      # protein active site
+xyzrender caffeine.xyz --gif-rot -go caffeine.gif         # rotation GIF
 ```
 
 ```python

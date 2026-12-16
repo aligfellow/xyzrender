@@ -64,7 +64,7 @@ xyzrender molecule.mol2      # MOL2 — Tripos aromatic bonds
 xyzrender structure.pdb      # PDB — ATOM/HETATM + CONECT records
 ```
 
-**PDB details:** multi-model PDB files read the first `MODEL` only, and disordered sites select one `altLoc` per atom (preferring blank/`A`/`1`, otherwise keeping the first alternate conformation present). If the PDB contains a `CRYST1` record, the unit cell is parsed and crystal rendering is used automatically.
+**PDB details:** structures with ≥12 amino-acid residues auto-render as pure-SVG protein ribbons with zero extra dependencies (use `--no-protein` for atomistic view; see [Protein Rendering](examples/protein.md)). Multi-model PDB files read the first `MODEL` only, and disordered sites select one `altLoc` per atom (preferring blank/`A`/`1`, otherwise keeping the first alternate conformation present). For small-molecule PDBs containing a `CRYST1` record, the unit cell is parsed and crystal rendering is used automatically.
 
 **Multi-record SDF:** use `--mol-frame N` to select a record (default: 0):
 
@@ -100,12 +100,13 @@ Beyond atoms and bond orders, three things carry over from Avogadro:
 
 Multi-conformer files (`atoms.coords.3dSets`) are selected with `--mol-frame N`.
 
-## CIF
+## CIF & mmCIF
 
-Requires `pip install 'xyzrender[cif]'` (ase):
+Small-molecule crystallographic `.cif` files require `pip install 'xyzrender[cif]'` (ase). Macromolecular `.cif` / `.mmcif` structures (≥12 amino-acid residues) are parsed natively with zero extra dependencies — see [Protein Rendering](examples/protein.md).
 
 ```bash
 xyzrender structure.cif
+xyzrender protein.mmcif
 ```
 
 ## SHELXL
