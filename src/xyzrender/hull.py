@@ -21,7 +21,7 @@ import numpy as np
 if TYPE_CHECKING:
     import networkx as nx
 
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import CellData, RenderConfig
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +184,7 @@ def get_convex_hull_edges_silhouette(
     pos_3d :
         Shape (N, 3) array of 3D positions (viewing axis is z).
     include_mask :
-        Optional boolean array of length N; same as :func:`get_convex_hull_edges`.
+        Optional boolean array of length N selecting which atoms participate.
 
     Returns
     -------
@@ -446,7 +446,7 @@ def resolve_hull_pores(
     *,
     max_size: int = 100,
     min_size: int = 0,
-    cell_data: object | None = None,
+    cell_data: CellData | None = None,
     set_hull_vertices: bool = False,
 ) -> list[list[int]]:
     """Detect 3D pores and return real atom node IDs for hull drawing.
@@ -456,16 +456,14 @@ def resolve_hull_pores(
     """
     from xyzrender.pore import find_pores
 
-    _lat_arr = getattr(cell_data, "lattice", None) if cell_data else None
-    _orig_arr = getattr(cell_data, "cell_origin", None) if cell_data else None
-    pore_data = find_pores(graph, max_size=max_size, min_size=min_size, lattice=_lat_arr, cell_origin=_orig_arr)
+    lat_arr = cell_data.lattice if cell_data is not None else None
+    orig_arr = cell_data.cell_origin if cell_data is not None else None
+    pore_data = find_pores(graph, max_size=max_size, min_size=min_size, lattice=lat_arr, cell_origin=orig_arr)
     if not pore_data:
         return []
 
     # Map pore vertex positions to nearest real graph nodes (for hull drawing).
     # Store true centroids + radii separately (for accurate sphere placement).
-    import numpy as np
-
     all_nodes = list(graph.nodes())
     all_pos = np.array([graph.nodes[n]["position"] for n in all_nodes])
 
@@ -503,7 +501,7 @@ def resolve_hull_faces(
     *,
     max_size: int = 100,
     min_size: int = 0,
-    cell_data: object | None = None,
+    cell_data: CellData | None = None,
     face_planarity: float = 0.25,
 ) -> list[list[int]]:
     """Return structural face indices via geometric face traversal.
@@ -556,13 +554,12 @@ def resolve_hull_flag_and_indices(
             from xyzrender.types import RenderConfig
 
             _cfg = cfg if cfg is not None else RenderConfig()
-            _cd = getattr(_cfg, "cell_data", None)
             pore_indices = resolve_hull_pores(
                 graph,
                 _cfg,
                 max_size=ring_max_size,
                 min_size=ring_min_size,
-                cell_data=_cd,
+                cell_data=_cfg.cell_data,
                 set_hull_vertices=True,
             )
             if not pore_indices:
@@ -571,12 +568,11 @@ def resolve_hull_flag_and_indices(
         if hull in {"faces", "face"}:
             if graph is None:
                 return None, None
-            _cd = getattr(cfg, "cell_data", None) if cfg is not None else None
             face_indices = resolve_hull_faces(
                 graph,
                 max_size=ring_max_size,
                 min_size=ring_min_size,
-                cell_data=_cd,
+                cell_data=cfg.cell_data if cfg is not None else None,
                 face_planarity=face_planarity,
             )
             if not face_indices:

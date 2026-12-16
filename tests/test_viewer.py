@@ -1,9 +1,8 @@
 """Tests for viewer integration.
 
 Includes orientation invariants — atom/lattice fractional coords must stay
-co-registered through every rotation path. If a `orient_hkl_to_view` or
-`rotate_with_viewer` test fails, the cell box has drifted relative to the atoms
-(a class of bug that's been seen in earlier versions and is now pinned down).
+co-registered through every rotation path. If a `rotate_with_viewer` test
+fails, the cell box has drifted relative to the atoms.
 """
 
 import numpy as np

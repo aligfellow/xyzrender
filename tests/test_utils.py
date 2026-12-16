@@ -95,8 +95,7 @@ def test_kabsch_identity():
 
 # ---------------------------------------------------------------------------
 # apply_axis_angle_rotation — atom AND lattice must rotate together so that
-# atom↔lattice fractional coords stay invariant. Used by gif_rot trajectory
-# rendering ([gif.py:807](src/xyzrender/gif.py#L807)).
+# atom↔lattice fractional coords stay invariant during gif_rot trajectories.
 # ---------------------------------------------------------------------------
 
 

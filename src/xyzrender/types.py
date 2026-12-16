@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import numpy as np
 
@@ -478,10 +478,12 @@ class ViewPolicy:
     min_nodes: int = 1
 
 
+AtomList: TypeAlias = list[tuple[str, tuple[float, float, float]]]
+AtomSelector: TypeAlias = str | list[int]
+
 ATOM_APPEARANCE = "_xyzrender_atom_appearance"
 BOND_APPEARANCE = "_xyzrender_bond_appearance"
-_HIDDEN_HYDROGEN = "_xyzrender_hidden_hydrogen"
-_STYLE_SOURCE = "_xyzrender_style_source"
+STYLE_SOURCE = "_xyzrender_style_source"
 
 
 class _SharedAppearance:

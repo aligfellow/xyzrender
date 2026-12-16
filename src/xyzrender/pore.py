@@ -149,6 +149,17 @@ def _build_metal_net(
     return net
 
 
+def lattice_shifts(
+    lattice: np.ndarray,
+    ranges: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+) -> np.ndarray:
+    """Return Cartesian shift vectors across integer lattice *ranges*."""
+    lat = np.array(lattice, dtype=float)
+    r0, r1, r2 = ranges
+    ii, jj, kk = np.mgrid[r0[0] : r0[1], r1[0] : r1[1], r2[0] : r2[1]]
+    return ii.ravel()[:, None] * lat[0] + jj.ravel()[:, None] * lat[1] + kk.ravel()[:, None] * lat[2]
+
+
 def _tile_positions(
     positions: np.ndarray,
     lattice: np.ndarray,
@@ -159,10 +170,7 @@ def _tile_positions(
     Returns (shifts, tiled_positions) where tiled_positions has shape
     (n_shifts, n_positions, 3).
     """
-    lat = np.array(lattice, dtype=float)
-    r0, r1, r2 = ranges
-    ii, jj, kk = np.mgrid[r0[0] : r0[1], r1[0] : r1[1], r2[0] : r2[1]]
-    shifts = ii.ravel()[:, None] * lat[0] + jj.ravel()[:, None] * lat[1] + kk.ravel()[:, None] * lat[2]
+    shifts = lattice_shifts(lattice, ranges)
     pos_arr = np.array(positions, dtype=float).reshape(-1, 3)
     tiled = shifts[:, None, :] + pos_arr[None, :, :]
     return shifts, tiled

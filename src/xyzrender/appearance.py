@@ -11,10 +11,9 @@ from xyzrender.cmap import bond_color_hex, cmap_value_range, scalar_color
 from xyzrender.colors import DEFAULT_CMAP_PALETTE, Color, bond_color_from_atom, get_color
 from xyzrender.selectors import resolve_atom_indices
 from xyzrender.types import (
-    _HIDDEN_HYDROGEN,
-    _STYLE_SOURCE,
     ATOM_APPEARANCE,
     BOND_APPEARANCE,
+    STYLE_SOURCE,
     AtomAppearance,
     BondAppearance,
     BondStyle,
@@ -24,6 +23,7 @@ from xyzrender.types import (
 
 ATOM_RADIUS_SCALE = 0.075
 _CENTROID_VDW = 0.5
+_HIDDEN_HYDROGEN = "_xyzrender_hidden_hydrogen"
 
 
 def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
@@ -88,11 +88,11 @@ def capture_hydrogen_visibility(graph: nx.Graph, cfg: RenderConfig) -> None:
 
 def _source_style_graph(graph: nx.Graph) -> tuple[nx.Graph, dict[int, int]]:
     """Return a source-keyed graph and primary display node map for style binding."""
-    if not any(_STYLE_SOURCE in data for _, data in graph.nodes(data=True)):
+    if not any(STYLE_SOURCE in data for _, data in graph.nodes(data=True)):
         return graph, {node: node for node in graph}
     primary: dict[int, int] = {}
     for node, data in graph.nodes(data=True):
-        source = data.get(_STYLE_SOURCE, node)
+        source = data.get(STYLE_SOURCE, node)
         if source not in primary or (graph.nodes[primary[source]].get("image") and not data.get("image")):
             primary[source] = node
     source_graph = nx.Graph()
@@ -100,8 +100,8 @@ def _source_style_graph(graph: nx.Graph) -> tuple[nx.Graph, dict[int, int]]:
     for source, node in primary.items():
         source_graph.add_node(source, **graph.nodes[node])
     for u, v in graph.edges():
-        src_u = graph.nodes[u].get(_STYLE_SOURCE, u)
-        src_v = graph.nodes[v].get(_STYLE_SOURCE, v)
+        src_u = graph.nodes[u].get(STYLE_SOURCE, u)
+        src_v = graph.nodes[v].get(STYLE_SOURCE, v)
         if src_u != src_v:
             source_graph.add_edge(src_u, src_v)
     return source_graph, primary
@@ -190,7 +190,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
     for node, data in graph.nodes(data=True):
         # Crystal generation supplies a direct primary-source style key.
         # Generic node "source" metadata is unrelated and remains untouched.
-        source = data.get(_STYLE_SOURCE, node)
+        source = data.get(STYLE_SOURCE, node)
         symbol = data["symbol"]
         style = cfg if symbol == "*" else region_styles.get(source, cfg)
         if cfg.atom_cmap is not None and legend is not None:
@@ -270,7 +270,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
     for first, second, edge in graph.edges(data=True):
         pair = frozenset((first, second))
         source_pair = frozenset(
-            (graph.nodes[first].get(_STYLE_SOURCE, first), graph.nodes[second].get(_STYLE_SOURCE, second))
+            (graph.nodes[first].get(STYLE_SOURCE, first), graph.nodes[second].get(STYLE_SOURCE, second))
         )
         default_style = BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
         style = manual_styles.get(source_pair, default_style)

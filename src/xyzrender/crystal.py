@@ -26,7 +26,7 @@ import numpy as np
 from xyzgraph import DATA
 from xyzgraph.parameters import BondThresholds
 
-from xyzrender.types import _STYLE_SOURCE, CellData
+from xyzrender.types import STYLE_SOURCE, CellData
 
 _bond_thresholds = BondThresholds()
 
@@ -416,7 +416,7 @@ def build_supercell(graph: "nx.Graph", cell_data: CellData, repeats: tuple[int, 
                 {
                     **clean_attrs[i // num_replicas],
                     "position": tuple(pos),
-                    _STYLE_SOURCE: base_nodes[i // num_replicas][0],
+                    STYLE_SOURCE: base_nodes[i // num_replicas][0],
                 },
             )
             for i, (gid, pos) in enumerate(zip(global_ids, all_positions, strict=True))
@@ -572,7 +572,7 @@ def _add_crystal_images_generic(graph: nx.Graph, crystal_data: CellData) -> int:
                 position=(float(img_pos[0]), float(img_pos[1]), float(img_pos[2])),
                 image=True,
                 source=src_id,
-                **{_STYLE_SOURCE: graph.nodes[src_id].get(_STYLE_SOURCE, src_id)},
+                **{STYLE_SOURCE: graph.nodes[src_id].get(STYLE_SOURCE, src_id)},
             )
             for j in targets:
                 graph.add_edge(img_id, cell_ids[j], bond_order=1.0, image_bond=True)
@@ -693,7 +693,7 @@ def _add_crystal_images_supercell(
                 position=(float(img_pos[0]), float(img_pos[1]), float(img_pos[2])),
                 image=True,
                 source=cell_ids[src_idx],
-                **{_STYLE_SOURCE: graph.nodes[cell_ids[src_idx]].get(_STYLE_SOURCE, cell_ids[src_idx])},
+                **{STYLE_SOURCE: graph.nodes[cell_ids[src_idx]].get(STYLE_SOURCE, cell_ids[src_idx])},
             )
             for tgt_idx in targets:
                 graph.add_edge(img_id, cell_ids[tgt_idx], bond_order=1.0, image_bond=True)

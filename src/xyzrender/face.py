@@ -27,6 +27,8 @@ from xyzrender.utils import rotation_to_align
 if TYPE_CHECKING:
     import collections.abc
 
+    from xyzrender.types import CellData
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -152,7 +154,7 @@ def find_2d_faces(
     *,
     max_size: int = 100,
     min_size: int = 3,
-    cell_data: object | None = None,
+    cell_data: CellData | None = None,
     face_planarity: float = 0.25,
 ) -> list[list[int]]:
     """Detect structural faces via geometric planar face traversal.

@@ -17,12 +17,12 @@ output then uses the selected model, including any later viewer edits.
 | `scene._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
 | `scene._finish_scene` | Admitted model/config → one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
 | Dynamic GIF producers | Admitted frame sources → actual frame topology/contacts, followed by shared appearance and drawing conversion. |
-| `config.bind_appearance` | Scientific graph + config → display bond rules, manual pairs, concrete atom/bond appearance and scalar legend. |
+| `appearance.bind_appearance` | Scientific graph + config → display bond rules, manual pairs, concrete atom/bond appearance and scalar legend. |
 | `align` and `utils.RigidTransform` | Explicit view/motion → one transform for atom positions, cell origins/directions and attached geometry. |
 | `renderer.scene_bounds` and private paint workers | Finished drawing state → bounds, projection and output; no source loading, chemistry selection or camera inference. |
 
 Core values, including `Molecule` and the scene records, live in `types`;
-`utils` owns geometric math, `align` owns view operations, and `config` owns
+`utils` owns geometric math, `align` owns view operations, and `appearance` owns
 explicit appearance binding. Public `xyzrender.Molecule` and `api.Molecule`
 remain re-exports of the same class. These internal moves change module-qualified
 serialization paths; they do not promise compatibility with earlier unpublished

@@ -193,14 +193,14 @@ def remap_annotations(annotations: Sequence[Annotation], node_map: Mapping[int, 
 # ---------------------------------------------------------------------------
 
 
-def _check_atom(
+def check_atom(
     idx_1based: int,
     graph,
     mapping: Mapping[int, int] | None,
     *,
     what: str | None = None,
 ) -> int:
-    """Resolve a 1-indexed user atom index to the current graph node ID."""
+    """Resolve a 1-indexed user atom index to the current real-atom graph node ID."""
     prefix = f"{what}: " if what else ""
     if mapping is not None:
         original = idx_1based - 1
@@ -210,8 +210,10 @@ def _check_atom(
 
     i = idx_1based - 1
     if graph is not None:
-        if i not in graph.nodes():
-            n = graph.number_of_nodes()
+        n_real = sum(1 for _, data in graph.nodes(data=True) if data.get("symbol") != "*")
+        is_dummy = n_real > 0 and i in graph.nodes() and graph.nodes[i].get("symbol") == "*"
+        if i not in graph.nodes() or is_dummy:
+            n = n_real if n_real > 0 else graph.number_of_nodes()
             raise ValueError(f"{prefix}Atom index {idx_1based} not found in molecule ({n} atoms, valid range 1-{n})")
     elif i < 0:
         raise ValueError(f"{prefix}Atom index must be >= 1, got {idx_1based}")
@@ -258,7 +260,7 @@ def _parse_spec(tokens: list[str], graph, mapping: Mapping[int, int] | None) -> 
     except ValueError as err:
         raise ValueError(f"Expected integer atom indices before command/label, got: {' '.join(tokens[:-1])!r}") from err
 
-    atoms = [_check_atom(raw_i, graph, mapping) for raw_i in raw_indices]
+    atoms = [check_atom(raw_i, graph, mapping) for raw_i in raw_indices]
 
     if n == 2:
         i0 = atoms[0]
@@ -409,7 +411,7 @@ def load_cmap(file_path: str, graph) -> dict[int, float]:
             raise ValueError(f"cmap line {lineno}: cannot parse value {tokens[1]!r} as float") from None
 
         try:
-            idx = _check_atom(raw_idx, graph, mapping)
+            idx = check_atom(raw_idx, graph, mapping)
         except ValueError as exc:
             raise ValueError(f"cmap line {lineno}: atom index {raw_idx} not found in molecule") from exc
 
@@ -451,7 +453,7 @@ def read_bond_cmap(file_path: str, graph) -> dict[tuple[int, int], float]:
             raise ValueError(f"bond cmap line {lineno}: atom indices must differ (got {raw_i} {raw_j})")
 
         try:
-            i, j = _check_atom(raw_i, graph, mapping), _check_atom(raw_j, graph, mapping)
+            i, j = check_atom(raw_i, graph, mapping), check_atom(raw_j, graph, mapping)
         except ValueError as exc:
             raise ValueError(f"bond cmap line {lineno}: {exc}") from exc
 
@@ -612,7 +614,7 @@ def load_vectors(
             origin = centroid.copy()
         elif isinstance(origin_raw, int):
             try:
-                atom_idx = _check_atom(origin_raw, graph, mapping)
+                atom_idx = check_atom(origin_raw, graph, mapping)
             except ValueError as exc:
                 msg = (
                     f"Vector file {path!r}: entry {idx} 'origin' atom index {origin_raw} "

@@ -234,7 +234,7 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
     is the unit cell. _add_crystal_images_supercell slices that to find base positions."""
     from xyzrender.crystal import build_supercell
     from xyzrender.readers import load_molecule
-    from xyzrender.types import _STYLE_SOURCE, Molecule
+    from xyzrender.types import STYLE_SOURCE, Molecule
 
     g, _ = load_molecule(EXTXYZ_FILE)
     if reverse:
@@ -253,7 +253,7 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
     sc = build_supercell(g, cd, (2, 2, 1))
     nodes = list(sc.nodes())
     assert nodes == sorted(nodes), "node insertion order must be ascending id"
-    assert [sc.nodes[node][_STYLE_SOURCE] for node in nodes] == list(g) * 4
+    assert [sc.nodes[node][STYLE_SOURCE] for node in nodes] == list(g) * 4
 
     # Public helper output can be declared as a new primary, including without
     # a cell. Old display origins must not redirect newly bound input requests.
@@ -261,8 +261,8 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
 
     for only in (None, "2,3"):
         primary = _resolve_render_molecule(Molecule(sc), unwrap=False, only=only)
-        assert all(_STYLE_SOURCE not in data for data in primary.graph.nodes.values())
-    assert all(_STYLE_SOURCE in data for data in sc.nodes.values())
+        assert all(STYLE_SOURCE not in data for data in primary.graph.nodes.values())
+    assert all(STYLE_SOURCE in data for data in sc.nodes.values())
 
 
 def test_add_crystal_images_supercell_matches_generic():
@@ -792,22 +792,22 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
         assert np.isclose(atom.radius, base.radius)
         assert np.isclose(atom.vdw_radius, base.vdw_radius)
         assert atom.opacity == (min(0.5, base.opacity) if data.get("image") else base.opacity)
-    from xyzrender.types import _STYLE_SOURCE, BOND_APPEARANCE, BondStyle
+    from xyzrender.types import BOND_APPEARANCE, STYLE_SOURCE, BondStyle
 
     first_src = next(
-        data.get(_STYLE_SOURCE, node)
+        data.get(STYLE_SOURCE, node)
         for node, data in scene.model.graph.nodes(data=True)
         if not data.get("image") and np.isclose(data["position"][0], 0.2)
     )
     h_src = next(
-        data.get(_STYLE_SOURCE, node) for node, data in scene.model.graph.nodes(data=True) if data["symbol"] == "H"
+        data.get(STYLE_SOURCE, node) for node, data in scene.model.graph.nodes(data=True) if data["symbol"] == "H"
     )
     ts_source_pair = {first_src, h_src}
     ch_bonds = [
         (
             {
-                scene.model.graph.nodes[u].get(_STYLE_SOURCE, u),
-                scene.model.graph.nodes[v].get(_STYLE_SOURCE, v),
+                scene.model.graph.nodes[u].get(STYLE_SOURCE, u),
+                scene.model.graph.nodes[v].get(STYLE_SOURCE, v),
             },
             edge[BOND_APPEARANCE],
         )
@@ -820,7 +820,7 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
 
 
 def test_periodic_copies_inherit_bond_cmap(monkeypatch):
-    """bond_cmap colors carry across supercell replicas via _STYLE_SOURCE."""
+    """bond_cmap colors carry across supercell replicas via STYLE_SOURCE."""
     import networkx as nx
 
     from xyzrender import api, render

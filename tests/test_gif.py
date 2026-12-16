@@ -1161,7 +1161,7 @@ def _tiny_molecule():
 
 
 def _capture_rotation_cfg():
-    """Patch render_rotation_gif and return (context-manager, captured-dict)."""
+    """Patch _render_rotation_gif and return (context-manager, captured-dict)."""
     from unittest.mock import patch
 
     captured: dict = {}

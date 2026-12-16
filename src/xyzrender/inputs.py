@@ -9,14 +9,15 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TypeAlias
+from typing import TYPE_CHECKING
 
 import numpy as np
 from xyzgraph import DATA
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from xyzrender.types import AtomList
 
-_Atoms: TypeAlias = list[tuple[str, tuple[float, float, float]]]
+logger = logging.getLogger(__name__)
 
 BOHR_TO_ANG = 0.529177210903
 
@@ -170,7 +171,7 @@ def _is_mopac_zmatrix(lines: list[str]) -> bool:
     return False
 
 
-def _get_coords(lines: list[str], *, fmt: str | None = None) -> tuple[_Atoms, int, bool]:
+def _get_coords(lines: list[str], *, fmt: str | None = None) -> tuple[AtomList, int, bool]:
     """Find the longest contiguous block of coordinate lines.
 
     Returns ``(atoms, start_index, is_bohr)`` where *start_index* is the
@@ -182,9 +183,9 @@ def _get_coords(lines: list[str], *, fmt: str | None = None) -> tuple[_Atoms, in
     coord_fmt = fmt if fmt is not None else _detect_coord_format(lines)
     if coord_fmt == "mopac" and _is_mopac_zmatrix(lines):
         raise ValueError("MOPAC Z-matrix internal coordinates are not supported")
-    best_atoms: _Atoms = []
+    best_atoms: AtomList = []
     best_start = 0
-    current_atoms: _Atoms = []
+    current_atoms: AtomList = []
     current_start = 0
 
     for i, line in enumerate(lines):
@@ -368,7 +369,7 @@ def _find_external_xyz(lines: list[str], base_dir: str) -> str | None:
     return None
 
 
-def parse_qm_input(path: str, *, bohr: bool | None = None) -> tuple[_Atoms, int, int | None]:
+def parse_qm_input(path: str, *, bohr: bool | None = None) -> tuple[AtomList, int, int | None]:
     """Parse any QM input file to extract atoms, charge, and multiplicity.
 
     Parameters
@@ -471,7 +472,7 @@ def parse_cp2k_cell(path: str) -> np.ndarray | None:
 # ---------------------------------------------------------------------------
 
 
-def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
+def parse_poscar(path: str) -> tuple[AtomList, np.ndarray]:
     """Parse a VASP POSCAR/CONTCAR file.
 
     Returns ``(atoms, lattice)`` where lattice is a ``(3, 3)`` ndarray in
@@ -538,7 +539,7 @@ def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
     else:  # Cartesian
         positions *= linear_scale
 
-    atoms: _Atoms = [
+    atoms: AtomList = [
         (sym, (float(pos[0]), float(pos[1]), float(pos[2]))) for sym, pos in zip(all_symbols, positions, strict=True)
     ]
     logger.info("POSCAR: %d atoms, lattice diag=%s", n_atoms, np.diag(lattice).round(3))
@@ -550,7 +551,7 @@ def parse_poscar(path: str) -> tuple[_Atoms, np.ndarray]:
 # ---------------------------------------------------------------------------
 
 
-def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray | None, int]:
+def parse_qe_input(path: str) -> tuple[AtomList, np.ndarray | None, int]:
     """Parse a Quantum ESPRESSO pw.in file.
 
     Returns ``(atoms, lattice, charge)`` where lattice is a ``(3, 3)``
@@ -638,7 +639,7 @@ def parse_qe_input(path: str) -> tuple[_Atoms, np.ndarray | None, int]:
             break
 
     # --- Parse ATOMIC_POSITIONS ---
-    atoms: _Atoms = []
+    atoms: AtomList = []
     pos_unit = "crystal"  # default
     for i, line in enumerate(lines):
         if line.strip().lower().startswith("atomic_positions"):
@@ -721,7 +722,7 @@ def _fdf_value(lines: list[str], key: str, default: str = "") -> str:
     return default
 
 
-def parse_siesta_fdf(path: str) -> tuple[_Atoms, np.ndarray]:
+def parse_siesta_fdf(path: str) -> tuple[AtomList, np.ndarray]:
     """Parse a SIESTA ``.fdf`` input file.
 
     Returns ``(atoms, lattice)`` where lattice is ``(3, 3)`` in Angstrom.
@@ -762,7 +763,7 @@ def parse_siesta_fdf(path: str) -> tuple[_Atoms, np.ndarray]:
     coord_fmt = _fdf_value(lines, "atomiccoordinatesformat", "bohr").lower()
 
     # Atomic positions
-    atoms: _Atoms = []
+    atoms: AtomList = []
     for row in _parse_fdf_block(lines, "atomiccoordinatesandatomicspecies"):
         if len(row) >= 4:
             pos = np.array([float(row[0]), float(row[1]), float(row[2])])
@@ -833,7 +834,7 @@ def _abinit_read_ints(lines: list[str], key: str, count: int) -> list[int]:
     return [int(v) for v in _abinit_read_values(lines, key, count)]
 
 
-def parse_abinit_input(path: str) -> tuple[_Atoms, np.ndarray]:
+def parse_abinit_input(path: str) -> tuple[AtomList, np.ndarray]:
     """Parse an ABINIT input file.
 
     Returns ``(atoms, lattice)`` where lattice is ``(3, 3)`` in Angstrom.
@@ -892,7 +893,7 @@ def parse_abinit_input(path: str) -> tuple[_Atoms, np.ndarray]:
     elif coord_type == "xcart":
         coords *= BOHR_TO_ANG  # Bohr → Å
 
-    atoms: _Atoms = [
+    atoms: AtomList = [
         (sym, (float(pos[0]), float(pos[1]), float(pos[2]))) for sym, pos in zip(symbols, coords, strict=True)
     ]
 

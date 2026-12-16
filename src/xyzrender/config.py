@@ -114,16 +114,21 @@ def _load_default() -> dict:
     return deepcopy(_DEFAULT_CONFIG)
 
 
+def preset_names() -> tuple[str, ...]:
+    """Return sorted built-in preset names."""
+    return tuple(sorted(p.stem for p in _PRESET_DIR.glob("*.json") if p.stem != "named_colors"))
+
+
 def _merge_onto_default(overrides: dict) -> dict:
     """Merge *overrides* on top of default.json, deep-merging nested dicts."""
     base = _load_default()
     # Normalize "colors" → "color_overrides" on both sides before deep-merging so
     # {"color_overrides": {"N": ...}} inherits default.json's "C" override.
     if "colors" in base:
-        base["color_overrides"] = {**base.pop("colors"), **base.get("color_overrides", {})}
+        base["color_overrides"] = {**(base.pop("colors") or {}), **(base.get("color_overrides") or {})}
     if "colors" in overrides:
         overrides = dict(overrides)
-        overrides["color_overrides"] = {**overrides.pop("colors"), **overrides.get("color_overrides", {})}
+        overrides["color_overrides"] = {**(overrides.pop("colors") or {}), **(overrides.get("color_overrides") or {})}
     # A supplied field must replace its default regardless of alias spelling.
     for old, new in (
         *_FIELD_ALIASES,
@@ -170,7 +175,7 @@ def load_config(name_or_path: str | Mapping[str, Any], *, merge_defaults: bool =
         definition = json.loads(path.read_text())
         return _merge_onto_default(definition) if merge_defaults else definition
 
-    available = ", ".join(p.stem for p in sorted(_PRESET_DIR.glob("*.json")) if p.stem != "named_colors")
+    available = ", ".join(preset_names())
     msg = f"Config not found: {name_or_path!r} (built-in presets: {available})"
     raise FileNotFoundError(msg)
 
@@ -527,7 +532,6 @@ def build_config(
     convention). Source requests passed to render/render_gif instead use
     public 1-indexed numbering and bind against the admitted model there.
     """
-    raw_args = dict(locals())
     if isinstance(config_name, RenderConfig):
         config_data = config_name
         default_hydrogens = False
@@ -536,14 +540,82 @@ def build_config(
         default_hydrogens = "hide_h" not in definition
         config_data = _merge_onto_default(definition)
         config_data.setdefault("auto_orient", True)
-    _renames = {
-        "bo": "bond_orders",
-        "orient": "auto_orient",
-        "opacity": "surface_opacity",
-        "cell_width": "cell_line_width",
-        "ghost_opacity": "periodic_image_opacity",
+    overrides = {
+        "canvas_size": canvas_size,
+        "atom_scale": atom_scale,
+        "bond_width": bond_width,
+        "atom_stroke_width": atom_stroke_width,
+        "bond_color": bond_color,
+        "bond_outline_color": bond_outline_color,
+        "bond_outline_width": bond_outline_width,
+        "ts_color": ts_color,
+        "ts_element": ts_element,
+        "ts_dash": ts_dash,
+        "ts_width": ts_width,
+        "nci_color": nci_color,
+        "nci_element": nci_element,
+        "nci_dash": nci_dash,
+        "nci_width": nci_width,
+        "background": background,
+        "gradient": gradient,
+        "gradient_bands": gradient_bands,
+        "hue_shift_factor": hue_shift_factor,
+        "light_shift_factor": light_shift_factor,
+        "saturation_shift_factor": saturation_shift_factor,
+        "fog": fog,
+        "fog_strength": fog_strength,
+        "fog_color": fog_color,
+        "bond_orders": bo,
+        "label_font_size": label_font_size,
+        "vdw_opacity": vdw_opacity,
+        "vdw_scale": vdw_scale,
+        "atom_gradient_strength": atom_gradient_strength,
+        "bond_gradient_strength": bond_gradient_strength,
+        "vdw_gradient_strength": vdw_gradient_strength,
+        "transparent": transparent,
+        "hide_bonds": hide_bonds,
+        "auto_orient": orient,
+        "surface_opacity": opacity,
+        "ts_bonds": ts_bonds,
+        "nci_bonds": nci_bonds,
+        "unbond": unbond,
+        "bond": bond,
+        "show_vdw": show_vdw,
+        "vdw_indices": vdw_indices,
+        "show_indices": show_indices,
+        "idx_format": idx_format,
+        "atom_cmap": atom_cmap,
+        "cmap_range": cmap_range,
+        "cmap_palette": cmap_palette,
+        "cbar": cbar,
+        "cmap_symm": cmap_symm,
+        "haptic": haptic,
+        "auto_align": auto_align,
+        "vector_scale": vector_scale,
+        "vector_color": vector_color,
+        "cell_color": cell_color,
+        "cell_line_width": cell_width,
+        "periodic_image_opacity": ghost_opacity,
+        "mol_color": mol_color,
+        "bond_color_by_element": bond_color_by_element,
+        "bond_gradient": bond_gradient,
+        "dof": dof,
+        "dof_strength": dof_strength,
+        "glow_strength": glow_strength,
+        "radius_scale": radius_scale,
+        "surface_style": surface_style,
+        "surface_bands": surface_bands,
+        "surface_gradient_strength": surface_gradient_strength,
+        "surface_outline_width": surface_outline_width,
+        "surface_outline_color": surface_outline_color,
+        "surf_color": surf_color,
+        "surf_probe": surf_probe,
+        "surf_layer": surf_layer,
+        "surf_opacity": surf_opacity,
+        "void_color": void_color,
+        "void_probe": void_probe,
+        "void_opacity": void_opacity,
     }
-    overrides = {_renames.get(k, k): v for k, v in raw_args.items() if k not in {"config_name", "hy", "no_hy"}}
     if bond_color is not None and bond_color_by_element is None:
         overrides["bond_color_by_element"] = False
 

@@ -1445,3 +1445,43 @@ def test_audit_core_correctness_regressions(ethanol, tmp_path):
         diffuse_frames(ethanol.graph, bonds="none")
     with pytest.raises(ValueError, match="Unknown ensemble_color"):
         _resolve_ensemble_colors("not_a_palette", 3)
+
+
+def test_pr208_p0_edge_cases(ethanol, tmp_path):
+    """Regression coverage for P0 validation & geometry edge cases."""
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.annotations import check_atom
+    from xyzrender.api import render_gif
+    from xyzrender.config import _merge_onto_default
+    from xyzrender.interlock import compute_interlock_polygons
+    from xyzrender.overlay import align as align_overlay
+    from xyzrender.scene import resolve_source_indices
+
+    # 1. overlay align_atoms requires >= 3 atoms
+    with pytest.raises(ValueError, match="at least 3"):
+        align_overlay(ethanol.graph, ethanol.graph, align_atoms=[0, 1])
+
+    # 2. _merge_onto_default handles None colors/color_overrides safely
+    merged = _merge_onto_default({"colors": None, "color_overrides": {"N": "#0000ff"}})
+    assert merged["color_overrides"]["N"] == "#0000ff"
+
+    # 3. check_atom rejects "*" dummy nodes and counts only real atoms
+    g_dum = nx.Graph()
+    g_dum.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    g_dum.add_node(1, symbol="*", position=(1.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="1 atoms"):
+        check_atom(2, g_dum, None)
+
+    # 4. interlock ignores zero-radius (hidden) spheres
+    centers = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=float)
+    radii = np.array([1.0, 0.0, 1.0], dtype=float)
+    polys = compute_interlock_polygons(centers, radii)
+    assert polys == [None, None, None]
+
+    # 5. resolve_source_indices / anchor rejects out-of-range numeric strings just like lists
+    with pytest.raises(ValueError, match="Atom index 999"):
+        resolve_source_indices("999", ethanol.graph, what="anchor", mapping=None)
+    with pytest.raises(ValueError, match="Atom index 999"):
+        render_gif(ethanol, gif_diffuse=True, anchor="999", output=tmp_path / "bad.gif")

@@ -147,7 +147,10 @@ def align(
             msg = f"overlay: align_atoms indices require same atom count (got {n1} vs {n2})"
             raise ValueError(msg)
         idx = list(align_atoms)
-        if not idx or any(i < 0 or i >= n1 for i in idx):
+        if len(idx) < 3:
+            msg = f"overlay: align_atoms requires at least 3 atoms, got {len(idx)}"
+            raise ValueError(msg)
+        if any(i < 0 or i >= n1 for i in idx):
             msg = f"overlay: align_atoms indices out of range for {n1} atoms: {idx}"
             raise ValueError(msg)
         log.info("overlay: index-paired Kabsch on %d explicit atoms", len(idx))
@@ -170,7 +173,7 @@ def align(
             log.warning("overlay: metal-fragment path failed (%s); trying alternatives", exc)
 
     # --- 4. Same shape + same elements: index-paired Kabsch ---
-    if n1 == n2 and _elements_match(mol1_graph, mol2_graph):
+    if n1 > 0 and n1 == n2 and _elements_match(mol1_graph, mol2_graph):
         log.info("overlay: same-shape index-paired Kabsch on %d atoms", n1)
         return RigidTransform.fit(pos2[real_idx2], pos1[real_idx1]).points(pos2)
 

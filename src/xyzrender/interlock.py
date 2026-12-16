@@ -89,10 +89,15 @@ def compute_interlock_polygons(
     origin = centers_3d.min(axis=0)
     cell_idx = np.floor((centers_3d - origin) / cell_size).astype(np.int64)
     cells: dict[tuple[int, int, int], list[int]] = {}
-    for atom_idx, key in enumerate(
-        zip(cell_idx[:, 0].tolist(), cell_idx[:, 1].tolist(), cell_idx[:, 2].tolist(), strict=True)
+    for atom_idx, (r, key) in enumerate(
+        zip(
+            radii_3d.tolist(),
+            zip(cell_idx[:, 0].tolist(), cell_idx[:, 1].tolist(), cell_idx[:, 2].tolist(), strict=True),
+            strict=True,
+        )
     ):
-        cells.setdefault(key, []).append(atom_idx)
+        if r > 0.0:
+            cells.setdefault(key, []).append(atom_idx)
 
     atom_nbrs: list[list[int]] = [[] for _ in range(n)]
     inter_a: list[int] = []

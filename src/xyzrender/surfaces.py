@@ -298,13 +298,13 @@ def _resolve_surf_scalars(
     *,
     legend: ScalarLegend | None = None,
 ) -> tuple[np.ndarray | None, tuple[float, float] | None]:
-    """Resolve per-atom scalar values (preserving ``_STYLE_SOURCE`` for replicas)."""
+    """Resolve per-atom scalar values (preserving ``STYLE_SOURCE`` for replicas)."""
     from xyzrender.cmap import cmap_value_range
-    from xyzrender.types import _STYLE_SOURCE
+    from xyzrender.types import STYLE_SOURCE
 
     if not cfg.atom_cmap or not nodes:
         return None, cfg.cmap_range
-    vals = [cfg.atom_cmap.get(graph.nodes[n].get(_STYLE_SOURCE, n)) for n in nodes]
+    vals = [cfg.atom_cmap.get(graph.nodes[n].get(STYLE_SOURCE, n)) for n in nodes]
     if not any(v is not None for v in vals):
         return None, cfg.cmap_range
     present = [float(v) for v in vals if v is not None]

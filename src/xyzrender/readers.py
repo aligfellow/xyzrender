@@ -13,7 +13,7 @@ from dataclasses import replace
 from io import TextIOBase
 from itertools import chain, islice
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from xyzgraph import DATA, build_graph
@@ -29,8 +29,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.cube import CubeData
-
-_Atoms: TypeAlias = list[tuple[str, tuple[float, float, float]]]
+    from xyzrender.types import AtomList
 
 # Extensions recognised as QM *input* files (dispatched to inputs.py, not cclib).
 _INPUT_EXTS = frozenset({".com", ".gjf", ".inp", ".nw", ".nwi", ".in", ".mop", ".coord", ".fdf", ".abi"})
@@ -811,7 +810,7 @@ def _iter_xyz_sources(
         if len(atom_lines) < count:
             raise ValueError(f"Frame {frame_index} truncated: expected {count} atoms, found {len(atom_lines)}")
         line_number += count
-        atoms: _Atoms = []
+        atoms: AtomList = []
         for atom_index, line in enumerate(atom_lines):
             parts = line.split()
             if len(parts) < 4:

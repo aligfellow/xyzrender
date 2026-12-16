@@ -7,7 +7,7 @@ back the new coordinates so subsequent rendering uses the chosen orientation.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     import networkx as nx
     from vmol import Vmol
 
-_Atoms: TypeAlias = list[tuple[str, tuple[float, float, float]]]
+    from xyzrender.types import AtomList
 
 
 def rotate_with_viewer(
@@ -58,7 +58,7 @@ def rotate_with_viewer(
     orig_pos = np.array([graph.nodes[node]["position"] for node in real_nodes], dtype=float)
     lattice = graph.graph.get("lattice")
 
-    atoms: _Atoms = list(zip(symbols, [tuple(row) for row in orig_pos], strict=True))
+    atoms: AtomList = list(zip(symbols, [tuple(row) for row in orig_pos], strict=True))
 
     if backend == "ase":
         rotated_text = _run_ase_viewer(atoms, lattice=lattice)
@@ -149,7 +149,7 @@ def rotate_with_viewer(
     return rot, c1, c2
 
 
-def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
+def _run_ase_viewer(atoms: AtomList, lattice: np.ndarray | None = None) -> str:
     r"""Open ASE GUI in-process and return vmol-compatible rotation output.
 
     Parameters
@@ -206,7 +206,7 @@ def _run_ase_viewer(atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
     return "\n".join(lines)
 
 
-def _run_viewer_with_atoms(viewer: Vmol, atoms: _Atoms, lattice: np.ndarray | None = None) -> str:
+def _run_viewer_with_atoms(viewer: Vmol, atoms: AtomList, lattice: np.ndarray | None = None) -> str:
     """Launch v and capture stdout.
 
     If *lattice* is a diagonal (orthogonal) box, passes ``cell:b{a},{b},{c}``
