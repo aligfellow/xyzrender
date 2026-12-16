@@ -534,6 +534,18 @@ def pdb_element_from_name(raw_name: str, *, is_hetatm: bool) -> str:
     return fallback[0].upper() if fallback else ""
 
 
+PREFERRED_PDB_ALTLOCS: tuple[str, ...] = ("", "A", "1")
+
+
+def choose_pdb_altloc(current: str | None, candidate: str) -> str:
+    """Choose one PDB/mmCIF alternate-location code, preferring blank / ``'A'`` / ``'1'``."""
+    if current is None:
+        return candidate
+    if current not in PREFERRED_PDB_ALTLOCS and candidate in PREFERRED_PDB_ALTLOCS:
+        return candidate
+    return current
+
+
 def parse_pdb(path: str | Path) -> MolData:
     """Parse a PDB file.
 
@@ -577,11 +589,9 @@ def parse_pdb(path: str | Path) -> MolData:
             break
         if rec in ("ATOM", "HETATM"):
             seen_atom = True
-            altloc = ln[16] if len(ln) > 16 else " "
+            altloc = ln[16].strip() if len(ln) > 16 else ""
             site = (ln[21:22], ln[22:26], ln[26:27], ln[12:16])
-            cur = site_altloc.get(site)
-            if cur is None or (cur not in (" ", "A", "1") and altloc in (" ", "A", "1")):
-                site_altloc[site] = altloc
+            site_altloc[site] = choose_pdb_altloc(site_altloc.get(site), altloc)
 
     for ln in lines:
         rec = ln[:6].strip().upper()
@@ -593,7 +603,7 @@ def parse_pdb(path: str | Path) -> MolData:
         if rec in ("ATOM", "HETATM"):
             if model_done:
                 continue
-            altloc = ln[16] if len(ln) > 16 else " "
+            altloc = ln[16].strip() if len(ln) > 16 else ""
             site = (ln[21:22], ln[22:26], ln[26:27], ln[12:16])
             if altloc != site_altloc.get(site):
                 continue

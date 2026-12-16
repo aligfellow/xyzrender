@@ -2206,3 +2206,112 @@ class TestProteinOverlaysAndCli:
         svg_off = str(xr.render(mol, config=preset, focus="LIG", pocket=4.5, pocket_labels=False, canvas_size=240))
         assert "<text " in svg_on
         assert "<text " not in svg_off
+
+    def test_rebuild_propagates_to_protein_measure_and_cli(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """load(..., rebuild=True) and CLI --measure --rebuild propagate to protein measurements."""
+        pdb = _write_synthetic_protein_pdb(tmp_path / "partial_conect.pdb", include_ligand=False)
+        text = pdb.read_text(encoding="utf-8").replace("END\n", "CONECT    1    2\nEND\n")
+        pdb.write_text(text, encoding="utf-8")
+
+        d_default = xr.measure(xr.load(pdb), "d")["distances"]
+        d_rebuilt = xr.measure(xr.load(pdb, rebuild=True), "d")["distances"]
+        d_atomistic = xr.measure(xr.load(pdb, protein=False, rebuild=True), "d")["distances"]
+        assert len(d_default) == 1
+        assert len(d_rebuilt) == len(d_atomistic) > 10
+
+        out_svg = tmp_path / "out.svg"
+        monkeypatch.setattr(
+            "sys.argv",
+            ["xyzrender", str(pdb), "--measure", "d", "--rebuild", "--no-orient", "-o", str(out_svg)],
+        )
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            cli_main()
+        captured = capsys.readouterr().out
+        assert "use --rebuild" not in caplog.text
+        assert len([ln for ln in captured.splitlines() if "Å" in ln or "A" in ln]) >= len(d_rebuilt)
+
+    def test_altloc_b_before_a_matches_atomistic_parser(self, tmp_path: Path) -> None:
+        """Both PDB parsers prefer blank/'A'/'1' over 'B' regardless of file order and keep B-only atoms."""
+        base = _write_synthetic_protein_pdb(tmp_path / "base.pdb", include_ligand=False)
+        lines = base.read_text(encoding="utf-8").splitlines()
+        out_lines: list[str] = []
+        ca_replaced = False
+        for ln in lines:
+            if not ca_replaced and ln.startswith("ATOM") and ln[12:16].strip() == "CA":
+                # Put conformer B (+0.15 A in x) BEFORE conformer A so first-seen would differ from 'A'.
+                x_a = float(ln[30:38])
+                ln_b = ln[:16] + "B" + ln[17:30] + f"{x_a + 0.15:8.3f}" + ln[38:]
+                ln_a = ln[:16] + "A" + ln[17:]
+                out_lines.extend([ln_b, ln_a])
+                ca_replaced = True
+                continue
+            out_lines.append(ln)
+            if ln.startswith("ATOM") and ln[12:16].strip() == "CA" and int(ln[22:26]) == 2:
+                # Add a B-only CB atom on residue 2.
+                x_cb = float(ln[30:38]) + 1.52
+                cb_b = f"ATOM  9999  CB B{ln[17:26]}    {x_cb:8.3f}{ln[38:54]}  1.00 20.00           C  "
+                out_lines.append(cb_b)
+        assert ca_replaced
+        pdb = tmp_path / "alt_b_before_a.pdb"
+        pdb.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+        mol = xr.load(pdb)
+        assert mol.protein is not None
+        assert xr.measure(pdb, "d") == xr.measure(mol, "d")
+        assert "CB" in mol.protein.chains["A"][1].atoms
+
+        # mmCIF also prefers altLoc 'A' even when 'B' appears first.
+        cif = tmp_path / "alt_b_before_a.cif"
+        cif.write_text(
+            "data_alt\nloop_\n"
+            "_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n"
+            "_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n"
+            "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.type_symbol\n"
+            "ATOM CA B ALA A 1 9.0 0.0 0.0 C\n"
+            "ATOM CA A ALA A 1 1.0 0.0 0.0 C\n",
+            encoding="utf-8",
+        )
+        pdata_cif = load_protein(cif)
+        assert pdata_cif.chains["A"][0].ca is not None
+        assert float(pdata_cif.chains["A"][0].ca[0]) == pytest.approx(1.0)
+
+    def test_protein_measure_caches_graph_across_repeated_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Protein measurements lazily cache connectivity without slowing initial load or rebuilding after orient()."""
+        import xyzrender.readers as readers_mod
+
+        pdb = _write_synthetic_protein_pdb(tmp_path / "cache.pdb", include_ligand=False)
+        calls = 0
+        orig_build = readers_mod.build_source
+
+        def _counting_build(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return orig_build(*args, **kwargs)
+
+        monkeypatch.setattr(readers_mod, "build_source", _counting_build)
+
+        mol = xr.load(pdb)
+        assert calls == 0
+        m1 = xr.measure(mol, "d")
+        m2 = xr.measure(mol, "d")
+        m3 = xr.measure(mol, "d")
+        assert calls == 1
+        assert m1 == m2 == m3
+
+        mol.orient()
+        m4 = xr.measure(mol, "d")
+        assert calls == 1
+        assert len(m4["distances"]) == len(m1["distances"])
+        for (i1, j1, d1), (i4, j4, d4) in zip(m1["distances"], m4["distances"], strict=True):
+            assert (i1, j1) == (i4, j4)
+            assert d4 == pytest.approx(d1, abs=1e-6)
+        assert mol.copy()._measurement_graph_cache is None

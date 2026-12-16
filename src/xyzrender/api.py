@@ -795,6 +795,7 @@ def load(
             len(pdata.waters),
         )
         mol_prot = Molecule(graph=nx.Graph(), protein=pdata)
+        mol_prot._protein_source_policy = (charge, multiplicity, kekule, rebuild, quick or not kekule)
         if nci_detect:
             from xyzrender.protein_scene import validate_protein_nci_types
 
@@ -987,13 +988,38 @@ def _measurement_graph(molecule: str | os.PathLike | Molecule) -> nx.Graph:
     if isinstance(molecule, Molecule):
         if len(molecule.graph) > 0 or molecule.protein is None:
             return molecule.graph
+        cached = molecule._measurement_graph_cache
+        if cached is not None:
+            cached_pose, cached_graph = cached
+            if cached_pose is molecule.protein_pose:
+                return cached_graph
+            atoms, _ = molecule.protein.all_atoms_and_bonds(molecule.protein_pose)
+            if len(atoms) == cached_graph.number_of_nodes():
+                moved = copy.deepcopy(cached_graph)
+                for idx, (_, pos) in enumerate(atoms):
+                    moved.nodes[idx]["position"] = pos
+                molecule._measurement_graph_cache = (molecule.protein_pose, moved)
+                return moved
+
         from xyzrender.parsers import MolData
         from xyzrender.readers import build_source
 
         atoms, bonds = molecule.protein.all_atoms_and_bonds(molecule.protein_pose)
         if not atoms:
             return molecule.graph
-        return build_source(SourceInput(MolData(atoms=atoms, bonds=bonds), quick=True))
+        charge, multiplicity, kekule, rebuild, quick = molecule._protein_source_policy
+        graph = build_source(
+            SourceInput(
+                MolData(atoms=atoms, bonds=bonds),
+                charge=charge,
+                multiplicity=multiplicity,
+                kekule=kekule,
+                rebuild=rebuild,
+                quick=quick,
+            )
+        )
+        molecule._measurement_graph_cache = (molecule.protein_pose, graph)
+        return graph
     return load(molecule, protein=False).graph
 
 

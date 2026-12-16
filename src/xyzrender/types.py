@@ -299,6 +299,12 @@ class Molecule:
     _vibration: VibrationFrames | None = field(default=None, init=False, repr=False, compare=False)
     protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
     protein_nci_types: frozenset[str] | None = field(default=frozenset(), init=False, repr=False, compare=False)
+    _protein_source_policy: tuple[int, int | None, bool, bool, bool] = field(
+        default=(0, None, False, False, True), init=False, repr=False, compare=False
+    )
+    _measurement_graph_cache: tuple[RigidTransform | None, nx.Graph] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def lattice(self) -> np.ndarray | None:
@@ -317,6 +323,7 @@ class Molecule:
         result = copy.copy(self)
         result.graph = copy.deepcopy(self.graph)
         result.cell_data = copy.deepcopy(self.cell_data)
+        result._measurement_graph_cache = None
         return result
 
     def _source(self) -> SourceFrame:

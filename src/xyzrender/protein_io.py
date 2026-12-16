@@ -26,7 +26,7 @@ import networkx as nx
 import numpy as np
 from xyzgraph import DATA, build_graph
 
-from xyzrender.parsers import pdb_element_from_name
+from xyzrender.parsers import choose_pdb_altloc, pdb_element_from_name
 
 if TYPE_CHECKING:
     import os
@@ -1199,43 +1199,34 @@ def _cif_pick(row: list[str], indices: tuple[int | None, ...], *, default: str =
     return default
 
 
-class _AltLocFilter:
-    """Select one consistent altLoc per residue while preserving non-unique blank-altLoc ligand names."""
+def _select_altloc_records(
+    candidates: list[tuple[_AtomRecord, str]],
+    *,
+    modres_keys: set[tuple[str, int, str, str]] | None = None,
+) -> list[_AtomRecord]:
+    """Select one consistent altLoc per residue while matching :func:`parse_pdb` priority.
 
-    def __init__(self) -> None:
-        self._chosen: dict[tuple[str, str, int, str, str], str] = {}
-        self._blank_atoms: dict[tuple[str, str, int, str, str], set[str]] = {}
-        self._alt_atoms: dict[tuple[str, str, int, str, str], set[str]] = {}
-
-    def accept(
-        self,
-        rec: str,
-        chain: str,
-        resseq: int,
-        icode: str,
-        resname: str,
-        aname: str,
-        alt: str,
-        *,
-        is_modres: bool = False,
-    ) -> bool:
+    Prefers blank / ``'A'`` / ``'1'`` regardless of file order (via
+    :func:`choose_pdb_altloc`), falls back to the first seen altLoc for
+    ``B``-only residues, and preserves duplicate blank-altLoc ligand atom names.
+    """
+    chosen_alt: dict[tuple[str, str, int, str, str], str] = {}
+    chosen_site: dict[tuple[tuple[str, str, int, str, str], str], str] = {}
+    keyed: list[tuple[_AtomRecord, str, tuple[str, str, int, str, str]]] = []
+    for r, alt in candidates:
+        is_modres = modres_keys is not None and (r.chain, r.resseq, r.icode, r.resname) in modres_keys
         key = (
-            ("POLY", chain, resseq, icode, "")
-            if (_is_polymer_record(rec, resname) or is_modres)
-            else (rec, chain, resseq, icode, resname)
+            ("POLY", r.chain, r.resseq, r.icode, "")
+            if (_is_polymer_record(r.rec, r.resname) or is_modres)
+            else (r.rec, r.chain, r.resseq, r.icode, r.resname)
         )
-        if not alt:
-            if aname in self._alt_atoms.get(key, ()):
-                return False
-            self._blank_atoms.setdefault(key, set()).add(aname)
-            return True
-        if aname in self._blank_atoms.get(key, ()):
-            return False
-        first = self._chosen.setdefault(key, alt)
-        if alt != first:
-            return False
-        self._alt_atoms.setdefault(key, set()).add(aname)
-        return True
+        keyed.append((r, alt, key))
+        atom_key = (key, r.aname)
+        chosen_site[atom_key] = choose_pdb_altloc(chosen_site.get(atom_key), alt)
+        if alt:
+            chosen_alt[key] = choose_pdb_altloc(chosen_alt.get(key), alt)
+
+    return [r for r, alt, key in keyed if alt == chosen_site[(key, r.aname)] and (not alt or alt == chosen_alt[key])]
 
 
 def _assemble_protein(
@@ -1437,7 +1428,7 @@ def _parse_mmcif_records(
                     i_bf = (col_idx.get("B_iso_or_equiv"),)
                     i_sym = (col_idx.get("type_symbol"),)
                     first_model: str | None = None
-                    alt_filter = _AltLocFilter()
+                    raw_records: list[tuple[_AtomRecord, str]] = []
                     for toks in _iter_cif_loop_rows(line_iter, n_cols, pushback):
                         model_id = _cif_pick(toks, i_model, default="1")
                         if first_model is None:
@@ -1473,8 +1464,6 @@ def _parse_mmcif_records(
                                     bf = bf_val
                             except ValueError:
                                 pass
-                        if not alt_filter.accept(rec, chain, resseq, icode, resname, aname, alt):
-                            continue
                         raw_sym = _cif_pick(toks, i_sym)
                         clean_sym = re.sub(r"[^A-Za-z]", "", raw_sym) if raw_sym else ""
                         if clean_sym:
@@ -1483,7 +1472,10 @@ def _parse_mmcif_records(
                             is_poly_atom = rec == "ATOM" or resname in STANDARD_AA
                             padded_name = f" {aname}" if (is_poly_atom and aname != "SE") else aname
                             elem = pdb_element_from_name(padded_name, is_hetatm=(rec == "HETATM"))
-                        records.append(_AtomRecord(rec, aname, resname, chain, resseq, icode, coord, elem, bf, ""))
+                        raw_records.append(
+                            (_AtomRecord(rec, aname, resname, chain, resseq, icode, coord, elem, bf, ""), alt)
+                        )
+                    records.extend(_select_altloc_records(raw_records))
                     continue
                 if cat in ("_struct_conf", "_struct_sheet_range"):
                     sub_cols = [c.split(".", 1)[1] if "." in c else c for c in loop_cols]
@@ -1524,12 +1516,11 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
     ss_ranges: list[tuple[str, int, int, str]] = []
     conect_map: dict[int, list[int]] = {}
     modres_keys: set[tuple[str, int, str, str]] = set()
-    records: list[_AtomRecord] = []
+    raw_records: list[tuple[_AtomRecord, str]] = []
 
     in_model = False
     model_done = False
     seen_coord = False
-    alt_filter = _AltLocFilter()
     for ln in lines:
         rec = ln[:6].strip()
         if rec == "MODEL":
@@ -1585,9 +1576,6 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
             if not np.all(np.isfinite(coord)):
                 continue
             seen_coord = True
-            is_modres = (chain, resseq, icode, resname) in modres_keys
-            if not alt_filter.accept(rec, chain, resseq, icode, resname, aname, alt, is_modres=is_modres):
-                continue
             bf = 0.0
             if len(ln) > 60:
                 try:
@@ -1598,6 +1586,9 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
                     pass
             raw_elem = ln[76:78].strip() if len(ln) > 76 else ""
             elem = raw_elem.capitalize() if raw_elem else pdb_element_from_name(raw_aname, is_hetatm=(rec == "HETATM"))
-            records.append(_AtomRecord(rec, aname, resname, chain, resseq, icode, coord, elem, bf, ln[6:11].strip()))
+            raw_records.append(
+                (_AtomRecord(rec, aname, resname, chain, resseq, icode, coord, elem, bf, ln[6:11].strip()), alt)
+            )
 
+    records = _select_altloc_records(raw_records, modres_keys=modres_keys)
     return _assemble_protein(p.stem, records, ss_ranges, conect_map, modres_keys=modres_keys)
