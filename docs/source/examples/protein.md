@@ -17,8 +17,9 @@ xyzrender 7rpz.pdb --protein-color batlow --surf --surf-color hydrophobicity -o 
 ```
 
 - `--protein-style`: `cartoon` (default α-helices, β-arrows, coils), `cylinders`, or `tube`.
-- `--protein-color`: `auto` (secondary structure for 1 chain, per-chain palette for ≥2 chains), `ss`, `chain`, `rainbow`, `plddt` (AlphaFold B-factor confidence), any continuous palette (`batlow`, `viridis`, `roma`, `vik`, …), a single CSS colour, or comma-separated chain colours.
-- `--surf`: defaults to the protein polymer in the `back` layer (`lightgray` @ `0.35`). Pass an explicit selector (`--surf protein`, `--surf ligand`, `--surf 6IC`, `--surf all`, `--surf protein,ligand`) or `--surf-color hydrophobicity` (Kyte-Doolittle scale) / `--surf-layer front`.
+- `--protein-color`: `auto` (secondary structure for 1 chain, per-chain palette for ≥2 chains), `ss`, `chain`, `rainbow`, `plddt` (AlphaFold/ESMFold confidence; auto-scales 0–1 or 0–100), `bfactor` (continuous crystallographic B-factor ramp), any continuous palette (`batlow`, `viridis`, `roma`, `vik`, …), a single CSS colour, or comma-separated chain colours.
+- `--surf`: defaults to the protein polymer in the `back` layer (`lightgray` @ `0.35`). Pass an explicit selector (`--surf protein`, `--surf ligand`, `--surf 6IC`, `--surf all`, `--surf protein,ligand`) or `--surf-color hydrophobicity` (Kyte-Doolittle scale) / `--surf-color chain` (crisp per-chain categorical surface; pair with `--surface-style creased` for ink depth creases & subunit seams, and `--protein-opacity 0` for surface-only figures) / `--surf-layer front`.
+- **Residue ribbon highlights (`--hl`)**: highlight catalytic or mutated residues directly on ribbons (and matching pocket side chains) with existing `--hl` syntax — e.g. `--protein-color lightgray --hl A:12,A:61 crimson --hl A:30-38 teal`.
 
 ## Active-site focus, pocket side chains & overlays
 
@@ -65,7 +66,7 @@ xyzrender any_complex.pdb --config pocket.json --focus LIG --pocket --nci --surf
 |------|-------------|
 | `--protein` / `--no-protein` | Force or disable protein ribbon parsing (default: auto ≥12 AA residues) |
 | `--protein-style STYLE` | `cartoon` (default), `cylinders`, or `tube` |
-| `--protein-color MODE` | `auto`, `ss`, `chain`, `rainbow`, `plddt`, palette name, CSS colour, or comma list |
+| `--protein-color MODE` | `auto`, `ss`, `chain`, `rainbow`, `plddt`, `bfactor`, palette name, CSS colour, or comma list |
 | `--protein-opacity F` | Ribbon opacity 0–1 (default: `1.0` full, `0.65` under `--focus`) |
 | `--protein-outline-width [PX]` | Ribbon outline width in px (default: `1.5`; `0` = off) |
 | `--protein-outline-color C` | Ribbon outline colour (default: `darkslategray`) |

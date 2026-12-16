@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import networkx as nx
@@ -19,10 +19,11 @@ import numpy as np
 from xyzgraph import DATA
 
 from xyzrender.protein_io import (
-    _BB_BONDS,
     AA_SIDECHAIN_BONDS,
     BACKBONE_ATOMS,
+    BACKBONE_BONDS,
     METAL_ELEMENTS,
+    PocketLabel,
     ProteinData,
     Residue,
     align_protein_overlay,
@@ -30,23 +31,24 @@ from xyzrender.protein_io import (
     transform_protein_points,
 )
 from xyzrender.selectors import matches_ligand_filter
-from xyzrender.utils import RigidTransform, axis_angle_matrix, pca_transform
+from xyzrender.surfaces import (
+    PROTEIN_FOCUS_PAD,
+    PROTEIN_FOCUS_SURF_MARGIN,
+    PROTEIN_FOCUS_SURF_PAD,
+    _append_extra_surface_atoms,
+    resolve_protein_surface_target,
+    surface_atom_arrays,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from xyzrender.types import Molecule, OverlayConfig, RenderConfig
+    from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
 
-# Single source of truth for protein focus framing & surface cropping constants
-PROTEIN_FOCUS_PAD: float = 4.2
-PROTEIN_FOCUS_SURF_MARGIN: float = 1.40
-PROTEIN_FOCUS_SURF_PAD: float = 2.5
-
-_DEFAULT_HYDROPHOBICITY_PALETTE: str = "vik"
-_HYDROPHOBICITY_RANGE: tuple[float, float] = (-4.5, 4.5)
 _BYSTANDER_OPACITY: float = 0.55
 
 _RES_SPEC_RE = re.compile(r"^(?:([A-Za-z0-9]+):)?([A-Za-z]{3})?(-?\d+)([A-Za-z])?(?:-(-?\d+))?$")
@@ -57,36 +59,9 @@ _IONIC_POS_RES: frozenset[str] = frozenset({"ARG", "LYS", "HIS", "HIP", "HSP"})
 _IONIC_NEG_RES: frozenset[str] = frozenset({"ASP", "GLU"})
 
 
-# ---------------------------------------------------------------------------
-# Typed option & result containers
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ProteinOptions:
-    """Protein ligand, pocket side-chain, water & NCI options forwarded to scene preparation."""
-
-    pocket: bool | float = False
-    sidechains: str | None = None
-    ligand_color: str | None = None
-    pocket_waters: bool = False
-    show_ligands: bool = True
-    detect_nci: bool = False
-    nci_types: frozenset[str] | None = None
-    pocket_labels: bool | None = None
-
-
-@dataclass(frozen=True)
-class ProteinGraph:
-    """Compact atomistic active-site graph and node-role index sets."""
-
-    graph: nx.Graph
-    pocket_labels: list[tuple[np.ndarray, str]]
-    ligand_nodes: tuple[int, ...]
-    sidechain_nodes: tuple[int, ...]
-    focus_nodes: tuple[int, ...]
-    focus_ligand_nodes: tuple[int, ...]
-    _pocket_label_keys: tuple[tuple[str, int, str], ...] = ()
+def _is_specific_focus(focus: str | None) -> bool:
+    """Return True when *focus* targets a specific ligand/resname rather than generic ``'ligand'``."""
+    return bool(focus and focus.strip().lower() != "ligand")
 
 
 # ---------------------------------------------------------------------------
@@ -128,10 +103,35 @@ def parse_residue_selector(spec: str, protein: ProteinData) -> set[tuple[str, in
     return selected
 
 
+def resolve_protein_highlight(
+    spec: str,
+    protein: ProteinData,
+    graph: nx.Graph,
+) -> tuple[frozenset[tuple[str, int, str]], list[int]] | None:
+    """Resolve a residue highlight spec into ``(residue_keys, sidechain_nodes)``, or ``None`` if not a residue spec."""
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    if not parts:
+        return None
+    has_res_syntax = any(
+        ":" in tok or (len(tok) >= 4 and tok[:3].isalpha()) or (tok[-1].isalpha() and tok[:-1].lstrip("-").isdigit())
+        for tok in parts
+    )
+    if not has_res_syntax and len(graph) > 0:
+        return None
+    if not all(_RES_SPEC_RE.match(tok) for tok in parts):
+        return None
+    keys = frozenset(parse_residue_selector(spec, protein))
+    if not keys:
+        msg = f"highlight: residue selector {spec!r} matched no residues in {protein.name!r}"
+        raise ValueError(msg)
+    matched_nodes = sorted(n for n, d in graph.nodes(data=True) if d.get("res_key") in keys)
+    return keys, matched_nodes
+
+
 def _residue_bonds(res: Residue, atom_to_node: dict[str, int]) -> list[tuple[int, int, float]]:
     """Return covalent ``(u, v, order)`` bonds for one residue from :data:`AA_SIDECHAIN_BONDS`."""
     bonds: list[tuple[int, int, float]] = []
-    template = _BB_BONDS + AA_SIDECHAIN_BONDS.get(res.resname, ())
+    template = BACKBONE_BONDS + AA_SIDECHAIN_BONDS.get(res.resname, ())
     seen: set[tuple[int, int]] = set()
     bonded: set[int] = set()
     for a1, a2, order in template:
@@ -310,8 +310,8 @@ def build_protein_graph(
     pocket_cutoff: float = 4.0,
     nci_cutoff: float = 3.35,
     extra_pocket_coords: np.ndarray | None = None,
-) -> ProteinGraph:
-    """Build a compact native ``xyzrender`` graph for ligands, metals, waters & pocket side chains.
+) -> tuple[nx.Graph, ProteinData]:
+    """Build a compact native ``xyzrender`` graph and annotated :class:`ProteinData` copy.
 
     Only atoms rendered atomistically enter the graph (typically 30-250 atoms
     instead of 2,000-20,000), keeping painting and GIF frames fast while giving
@@ -339,7 +339,7 @@ def build_protein_graph(
         )
         return nid
 
-    has_specific_focus = bool(focus_ligand and focus_ligand.strip().lower() != "ligand")
+    has_specific_focus = _is_specific_focus(focus_ligand)
 
     # 1. Ligands (keep all ligands; non-focused bystanders are demoted softly in workflow)
     lig_coords_list: list[np.ndarray] = []
@@ -556,8 +556,7 @@ def build_protein_graph(
         kept_labels = [(rk, pt, lbl) for rk, pt, lbl in candidate_labels if rk in label_keys]
     else:
         kept_labels = candidate_labels
-    pocket_labels = [(pt, lbl) for _rk, pt, lbl in kept_labels]
-    pocket_label_keys = tuple(rk for rk, _pt, _lbl in kept_labels)
+    pocket_labels = [PocketLabel(position=pt, text=lbl, key=rk) for rk, pt, lbl in kept_labels]
 
     # Populate aromatic_rings on the covalent graph so dashed 1.5 bonds render inside aromatic rings
     cov_edges = [(u, v) for u, v, d in g.edges(data=True) if not d.get("NCI") and 1.3 < d.get("bond_order", 1.0) < 1.7]
@@ -574,15 +573,15 @@ def build_protein_graph(
     )
     focus_nodes = base_focus + sidechain_nodes
     focus_lig_out = base_focus if focus_ligand else []
-    return ProteinGraph(
-        graph=g,
+    annotated = replace(
+        protein,
         pocket_labels=pocket_labels,
         ligand_nodes=tuple(ligand_nodes),
         sidechain_nodes=tuple(sidechain_nodes),
         focus_nodes=tuple(focus_nodes),
         focus_ligand_nodes=tuple(focus_lig_out),
-        _pocket_label_keys=pocket_label_keys,
     )
+    return g, annotated
 
 
 # ---------------------------------------------------------------------------
@@ -599,8 +598,8 @@ def resolve_protein_nci_opts(
         from xyzrender.nci_filter import resolve_nci_types
 
         return True, resolve_nci_types(detect_nci)
-    if mol.protein is not None and mol._nci_detect:
-        return True, mol._nci_types
+    if mol.protein is not None and (mol.protein_nci_types is None or bool(mol.protein_nci_types)):
+        return True, mol.protein_nci_types
     return False, None
 
 
@@ -657,16 +656,22 @@ def overlay_pocket_coords(
     for ov in overlay_mols:
         if ov.protein is None and len(ov.graph) > 0:
             ov_pos = np.array([d["position"] for _, d in ov.graph.nodes(data=True)], dtype=float)
-            if ov.oriented and mol._protein_pose is not None:
-                ov_pos = mol._protein_pose.inverse().points(ov_pos)
+            if ov.oriented and mol.protein_pose is not None:
+                ov_pos = mol.protein_pose.inverse().points(ov_pos)
             pts.append(ov_pos)
     return np.vstack(pts) if pts else None
 
 
 def build_protein_molecule(
     mol: Molecule,
-    prot: ProteinOptions,
     *,
+    pocket: bool | float = False,
+    sidechains: str | None = None,
+    ligand_color: str | None = None,
+    pocket_waters: bool = False,
+    show_ligands: bool = True,
+    detect_nci: bool = False,
+    nci_types: frozenset[str] | None = None,
     focus: str | None = None,
     protein_style: str = "cartoon",
     extra_pocket_coords: np.ndarray | None = None,
@@ -677,41 +682,33 @@ def build_protein_molecule(
 
     assert mol.protein is not None
     anchors = protein_ribbon_anchors(mol.protein, style=protein_style)
-    pg = build_protein_graph(
+    graph, annotated = build_protein_graph(
         mol.protein,
-        show_ligands=prot.show_ligands,
-        pocket=prot.pocket,
-        sidechains=prot.sidechains,
-        pocket_waters=prot.pocket_waters,
-        detect_ncis=prot.detect_nci,
-        nci_types=prot.nci_types,
+        show_ligands=show_ligands,
+        pocket=pocket,
+        sidechains=sidechains,
+        pocket_waters=pocket_waters,
+        detect_ncis=detect_nci,
+        nci_types=nci_types,
         focus_ligand=focus,
         ribbon_anchors=anchors,
         extra_pocket_coords=extra_pocket_coords,
     )
-    if prot.ligand_color is not None and pg.ligand_nodes:
-        lig_hex = resolve_color(prot.ligand_color)
+    if ligand_color is not None and annotated.ligand_nodes:
+        lig_hex = resolve_color(ligand_color)
         color_targets = (
-            pg.focus_ligand_nodes
-            if (focus and focus.strip().lower() != "ligand" and pg.focus_ligand_nodes)
-            else pg.ligand_nodes
+            annotated.focus_ligand_nodes
+            if (_is_specific_focus(focus) and annotated.focus_ligand_nodes)
+            else annotated.ligand_nodes
         )
         for nid in color_targets:
-            if nid in pg.graph and pg.graph.nodes[nid]["symbol"] == "C":
-                pg.graph.nodes[nid]["file_color"] = lig_hex
-    if mol._protein_pose is not None and len(pg.graph) > 0:
-        mol._protein_pose.apply(pg.graph)
+            if nid in graph and graph.nodes[nid]["symbol"] == "C":
+                graph.nodes[nid]["file_color"] = lig_hex
+    if mol.protein_pose is not None and len(graph) > 0:
+        mol.protein_pose.apply(graph)
     out = copy.copy(mol)
-    out.graph = pg.graph
-    out.protein = replace(
-        mol.protein,
-        pocket_labels=pg.pocket_labels,
-        _pocket_label_keys=pg._pocket_label_keys,
-        ligand_nodes=pg.ligand_nodes,
-        sidechain_nodes=pg.sidechain_nodes,
-        focus_nodes=pg.focus_nodes,
-        focus_ligand_nodes=pg.focus_ligand_nodes,
-    )
+    out.graph = graph
+    out.protein = annotated
     out._source_frame = None
     return out
 
@@ -728,10 +725,9 @@ def prepare_protein_inputs(
     pocket_waters: bool,
     show_ligands: bool,
     detect_nci: bool | str | list[str],
-    pocket_labels: bool | None,
     overlay_mols: list[Molecule] | None,
     explicit_align: bool,
-) -> tuple[Molecule, str | None, ProteinOptions]:
+) -> tuple[Molecule, str | None]:
     """Validate pocket cutoff, resolve protein options, and build native protein graph if applicable."""
     if isinstance(pocket, (int, float)) and not isinstance(pocket, bool) and (not np.isfinite(pocket) or pocket <= 0):
         raise ValueError("pocket cutoff must be finite and > 0 Å")
@@ -739,25 +735,21 @@ def prepare_protein_inputs(
         focus, protein_style, config, is_protein=mol.protein is not None
     )
     eff_detect_nci, prot_nci_types = resolve_protein_nci_opts(mol, detect_nci)
-    prot_opts = ProteinOptions(
-        pocket=pocket,
-        sidechains=sidechains,
-        ligand_color=ligand_color,
-        pocket_waters=pocket_waters,
-        show_ligands=show_ligands,
-        detect_nci=eff_detect_nci,
-        nci_types=prot_nci_types,
-        pocket_labels=pocket_labels,
-    )
     if mol.protein is not None:
         mol = build_protein_molecule(
             mol,
-            prot_opts,
+            pocket=pocket,
+            sidechains=sidechains,
+            ligand_color=ligand_color,
+            pocket_waters=pocket_waters,
+            show_ligands=show_ligands,
+            detect_nci=eff_detect_nci,
+            nci_types=prot_nci_types,
             focus=eff_focus,
             protein_style=eff_protein_style,
             extra_pocket_coords=overlay_pocket_coords(mol, overlay_mols, explicit_align=explicit_align),
         )
-    return mol, eff_focus, prot_opts
+    return mol, eff_focus
 
 
 def _protein_tube_region_config(cfg: RenderConfig) -> RenderConfig:
@@ -817,7 +809,6 @@ def demote_bystander_nodes(
 def apply_protein_workflow(
     mol: Molecule,
     cfg: RenderConfig,
-    prot: ProteinOptions,
     *,
     has_overlay: bool = False,
 ) -> Molecule:
@@ -829,7 +820,7 @@ def apply_protein_workflow(
     sc_nodes = list(pdata.sidechain_nodes)
     ion_nodes = [nid for nid, d in rmol.graph.nodes(data=True) if d.get("protein_role") == "ion"]
 
-    has_specific_focus = bool(cfg.protein_focus and cfg.protein_focus.strip().lower() != "ligand")
+    has_specific_focus = _is_specific_focus(cfg.protein_focus)
     foc_lig_set = set(pdata.focus_ligand_nodes) if (has_specific_focus and pdata.focus_ligand_nodes) else set()
     bystander_lig_nodes = (
         [nid for nid in lig_nodes if nid in rmol.graph and nid not in foc_lig_set] if foc_lig_set else []
@@ -864,10 +855,8 @@ def apply_protein_workflow(
     tube_nodes = [*sc_nodes, *bystander_lig_nodes] if has_hero else []
     demote_bystander_nodes(rmol.graph, cfg, (*bystander_lig_nodes, *bystander_ion_nodes), tube_nodes)
     cfg.protein_data = pdata
-    if rmol._protein_pose is not None and cfg.protein_pose is None:
-        cfg.protein_pose = rmol._protein_pose
-    if prot.pocket_labels is not None:
-        cfg.protein_pocket_labels = prot.pocket_labels
+    if rmol.protein_pose is not None and cfg.protein_pose is None:
+        cfg.protein_pose = rmol.protein_pose
     return rmol
 
 
@@ -880,36 +869,72 @@ def prune_protein_metadata(
     surviving_sc_keys = {
         d["res_key"] for _, d in filtered.nodes(data=True) if d.get("protein_role") == "sidechain" and "res_key" in d
     }
-    if not surviving_sc_keys:
-        pruned_labels: list[tuple[np.ndarray, str]] = []
-        pruned_keys: tuple[tuple[str, int, str], ...] = ()
-    elif len(protein._pocket_label_keys) == len(protein.pocket_labels):
-        kept = [
-            (rk, entry)
-            for rk, entry in zip(protein._pocket_label_keys, protein.pocket_labels, strict=True)
-            if rk in surviving_sc_keys
-        ]
-        pruned_keys = tuple(rk for rk, _ in kept)
-        pruned_labels = [entry for _, entry in kept]
-    else:
-        surviving_res = [r for ch_res in protein.chains.values() for r in ch_res if r.key in surviving_sc_keys]
-        pruned_labels = [
-            (pt, lbl)
-            for pt, lbl in protein.pocket_labels
-            if any(
-                r.label == lbl and any(np.allclose(pt, c, atol=1e-4) for c in r.atoms.values()) for r in surviving_res
-            )
-        ]
-        pruned_keys = ()
+    pruned_labels = [lbl for lbl in protein.pocket_labels if lbl.key in surviving_sc_keys]
     return replace(
         protein,
         pocket_labels=pruned_labels,
-        _pocket_label_keys=pruned_keys,
         ligand_nodes=tuple(node_map[n] for n in protein.ligand_nodes if n in node_map),
         sidechain_nodes=tuple(node_map[n] for n in protein.sidechain_nodes if n in node_map),
         focus_nodes=tuple(node_map[n] for n in protein.focus_nodes if n in node_map),
         focus_ligand_nodes=tuple(node_map[n] for n in protein.focus_ligand_nodes if n in node_map),
     )
+
+
+def protein_scene_groups(
+    cfg: RenderConfig,
+    graph: nx.Graph,
+) -> tuple[list[tuple[np.ndarray, float]], bool]:
+    """Return ``(bounds_groups, focused)`` for primary and overlay proteins in :func:`scene_bounds`."""
+    groups: list[tuple[np.ndarray, float]] = []
+    if cfg.protein_data is not None and cfg.protein_focus:
+        focus_ids = list(cfg.protein_data.active_focus_nodes())
+        if focus_ids:
+            focus_pts = np.array([graph.nodes[nid]["position"] for nid in focus_ids if nid in graph], dtype=float)
+            if len(focus_pts) > 0:
+                groups.append((focus_pts, PROTEIN_FOCUS_PAD))
+                return groups, True
+    if cfg.protein_data is not None:
+        ca_pts = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
+        if len(ca_pts) > 0:
+            groups.append((ca_pts, 2.4))
+    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
+        ov_ca_pts = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
+        if len(ov_ca_pts) > 0:
+            groups.append((ov_ca_pts, 2.4))
+    return groups, False
+
+
+def protein_z_bounds(
+    cfg: RenderConfig,
+    graph: nx.Graph,
+    pos: np.ndarray,
+) -> tuple[float, float] | None:
+    """Return unified ``(z_front, z_span)`` across ribbons, overlay proteins, and active-site atoms."""
+    if cfg.protein_data is None:
+        return None
+    z_parts: list[np.ndarray] = []
+    if len(pos) > 0:
+        z_parts.append(pos[:, 2])
+    ca_z = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
+    if len(ca_z) > 0:
+        z_parts.append(ca_z[:, 2])
+    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
+        ov_z = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
+        if len(ov_z) > 0:
+            z_parts.append(ov_z[:, 2])
+    if not z_parts:
+        return None
+    all_z = np.concatenate(z_parts)
+    z_front = float(all_z.max())
+    z_back = float(all_z.min())
+    full_span = max(z_front - z_back, 1e-4)
+    # Under --focus, anchor fog at the front of the focused active site while preserving
+    # full-protein depth span so rear-facing / 360-deg rotations never collapse z_span.
+    if cfg.protein_focus:
+        foc_ids = [nid for nid in cfg.protein_data.active_focus_nodes() if nid in graph]
+        if foc_ids:
+            z_front = float(max(graph.nodes[nid]["position"][2] for nid in foc_ids))
+    return (z_front, max(z_front - z_back, full_span))
 
 
 def align_protein_reference(
@@ -942,8 +967,8 @@ def align_protein_reference(
     if ref_mol.protein is not None:
         if rmol.oriented:
             logger.warning("ref overrides existing orientation (ref file %s exists)", ref_path)
-        target_pose = align_protein_overlay(ref_mol.protein, ref_mol._protein_pose, rmol.protein)
-        delta_pose = rmol._protein_pose.inverse().then(target_pose) if rmol._protein_pose is not None else target_pose
+        target_pose = align_protein_overlay(ref_mol.protein, ref_mol.protein_pose, rmol.protein)
+        delta_pose = rmol.protein_pose.inverse().then(target_pose) if rmol.protein_pose is not None else target_pose
         apply_view(rmol, cfg, delta_pose)
         return True
     if len(rmol.graph) == 0:
@@ -1019,8 +1044,8 @@ def apply_protein_overlay(
 
     if cfg.auto_align:
         ov_pose = align_protein_overlay(rmol.protein, cfg.protein_pose, ov_prot)
-    elif overlay_mol._protein_pose is not None:
-        ov_pose = overlay_mol._protein_pose.then(view_pose) if view_pose is not None else overlay_mol._protein_pose
+    elif overlay_mol.protein_pose is not None:
+        ov_pose = overlay_mol.protein_pose.then(view_pose) if view_pose is not None else overlay_mol.protein_pose
     elif not overlay_mol.oriented:
         ov_pose = cfg.protein_pose
     else:
@@ -1031,14 +1056,14 @@ def apply_protein_overlay(
     g2 = copy.deepcopy(overlay_mol.graph)
     g2_is_raw = False
     if len(g2) == 0 and ((show_ligands and ov_prot.ligands) or ov_prot.ions):
-        g2 = build_protein_graph(ov_prot, show_ligands=show_ligands, pocket=False, detect_ncis=False).graph
+        g2, _ = build_protein_graph(ov_prot, show_ligands=show_ligands, pocket=False, detect_ncis=False)
         g2_is_raw = True
 
     if len(g2) > 0:
         capture_hydrogen_visibility(g2, cfg)
         pos2 = np.array([g2.nodes[n]["position"] for n in g2.nodes()], dtype=float)
-        if not g2_is_raw and overlay_mol._protein_pose is not None:
-            pos2 = overlay_mol._protein_pose.inverse().points(pos2)
+        if not g2_is_raw and overlay_mol.protein_pose is not None:
+            pos2 = overlay_mol.protein_pose.inverse().points(pos2)
         aligned2 = ov_pose.points(pos2) if ov_pose is not None else pos2
         col_norm = ov_slot.color.strip() if ov_slot.color is not None else None
         is_prot_mode = col_norm is not None and (
@@ -1063,12 +1088,7 @@ def apply_protein_overlay(
             validate_gradient(ov_slot.config)
             cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=ov_slot.config)]
         append_overlay_focus_nodes(cfg, merged, mol2_nodes)
-        if (
-            cfg.protein_focus
-            and cfg.protein_focus.strip().lower() != "ligand"
-            and cfg.protein_data is not None
-            and cfg.protein_data.focus_nodes
-        ):
+        if _is_specific_focus(cfg.protein_focus) and cfg.protein_data is not None and cfg.protein_data.focus_nodes:
             foc_now = set(cfg.protein_data.focus_nodes)
             ov_bystanders = [nid for nid in mol2_nodes if nid not in foc_now]
             if ov_bystanders:
@@ -1080,53 +1100,8 @@ def apply_protein_overlay(
 
 
 # ---------------------------------------------------------------------------
-# Protein PCA camera, GIF pivot & surface / cavity helpers
+# Protein GIF pivot & cavity helpers
 # ---------------------------------------------------------------------------
-
-
-def orient_pocket_toward_camera(pose: RigidTransform, ca_pts: np.ndarray) -> RigidTransform:
-    """Ensure a ligand-focused PCA view looks into the open binding pocket (+Z) rather than through the protein back."""
-    if len(ca_pts) == 0:
-        return pose
-    ca_rot = pose.points(ca_pts)
-    if float(ca_rot[:, 2].mean()) > 0.0:
-        flip_y = axis_angle_matrix(np.array([0.0, 1.0, 0.0]), 180.0)
-        return RigidTransform(flip_y @ pose.rotation, pose.source_center, pose.target_center)
-    return pose
-
-
-def protein_pca_pose(
-    protein: ProteinData,
-    graph: nx.Graph,
-    current_pose: RigidTransform | None,
-    *,
-    use_focus: bool = True,
-    tilt_degrees: float | None = None,
-) -> RigidTransform | None:
-    """Compute a PCA camera pose for a protein (ligand-focused facing +Z when requested, else C-alpha)."""
-    ca_pts = transform_protein_points(protein.all_ca_positions(), current_pose)
-    fit_pts = np.zeros((0, 3), dtype=float)
-    using_focus = False
-    focus_ids = protein.focus_ligand_nodes or protein.active_focus_nodes()
-    if use_focus and focus_ids:
-        lig_pts = np.array(
-            [graph.nodes[n]["position"] for n in focus_ids if n in graph],
-            dtype=float,
-        )
-        if len(lig_pts) >= 3:
-            fit_pts = lig_pts
-            using_focus = True
-    if len(fit_pts) < 3:
-        fit_pts = ca_pts
-    if len(fit_pts) < 3:
-        return None
-    pose = pca_transform(fit_pts)
-    if using_focus:
-        pose = orient_pocket_toward_camera(pose, ca_pts)
-    if tilt_degrees is not None:
-        tilt = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
-        pose = RigidTransform(tilt @ pose.rotation, pose.source_center, pose.target_center)
-    return pose
 
 
 def protein_gif_pivot_and_clip(
@@ -1155,159 +1130,24 @@ def protein_gif_pivot_and_clip(
     return (g_pos.mean(axis=0) if len(g_pos) > 0 else np.zeros(3, dtype=float)), False, None
 
 
-def resolve_protein_surface_target(
-    spec: bool | str | list[int] | None,
-    graph: nx.Graph,
-    *,
-    what: str = "surf",
-) -> tuple[bool, tuple[int, ...] | None]:
-    """Resolve a protein ``surf`` / ``void`` selector into ``(include_polymer, graph_indices)``."""
-    from xyzrender.protein import VALID_PROTEIN_SURF_MODES
-    from xyzrender.surfaces import resolve_surface_nodes
-
-    if spec is False:
-        return False, ()
-    if spec is None or spec is True or spec == "":
-        return True, None
-    if isinstance(spec, str):
-        include_polymer = False
-        extra_nodes: set[int] = set()
-        parts = [p.strip() for p in spec.split(",") if p.strip()]
-        if not parts:
-            return True, None
-        for part in parts:
-            low = part.lower()
-            if low in VALID_PROTEIN_SURF_MODES:
-                if what == "surf":
-                    msg = (
-                        f"surf: use --surf-color {low} (or surf_color={low!r}) "
-                        f"instead of --surf {part}; --surf selects atoms "
-                        f"(e.g. 'protein', 'ligand', a ligand resname, 'all', or indices)"
-                    )
-                else:
-                    msg = (
-                        f"{what}: {part!r} is a surface coloring mode, not an atom selector; "
-                        f"--{what} selects atoms (e.g. 'protein', 'ligand', a ligand resname, 'all', or indices)"
-                    )
-                raise ValueError(msg)
-            if low == "protein":
-                include_polymer = True
-            elif low in {"all", "*"}:
-                include_polymer = True
-                extra_nodes.update(
-                    nid
-                    for nid, d in graph.nodes(data=True)
-                    if d.get("symbol") != "*" and not d.get("image") and d.get("protein_role") != "sidechain"
-                )
-            else:
-                matched = resolve_surface_nodes(part, graph, what=what)
-                if matched:
-                    extra_nodes.update(matched)
-        if include_polymer:
-            extra_nodes = {nid for nid in extra_nodes if graph.nodes[nid].get("protein_role") != "sidechain"}
-            return True, tuple(sorted(extra_nodes)) if extra_nodes else None
-        if not extra_nodes:
-            msg = f"{what}: selector {spec!r} matched no atoms in the render"
-            raise ValueError(msg)
-        return False, tuple(sorted(extra_nodes))
-    return False, resolve_surface_nodes(spec, graph, what=what)
-
-
-def _append_extra_surface_atoms(
-    pos: np.ndarray,
-    rad: np.ndarray,
-    scalars: np.ndarray | None,
-    graph: nx.Graph,
-    indices: tuple[int, ...] | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Append selected real graph atoms (e.g. ligands/ions) to posed polymer surface arrays."""
-    if not indices:
-        return pos, rad, scalars
-    from xyzrender.surfaces import _surface_atom_arrays
-
-    _, ex_pos, ex_rad = _surface_atom_arrays(graph, indices)
-    if len(ex_pos) == 0:
-        return pos, rad, scalars
-    pos = np.vstack([pos, ex_pos]) if len(pos) > 0 else ex_pos
-    rad = np.concatenate([rad, ex_rad]) if len(rad) > 0 else ex_rad
-    if scalars is not None:
-        scalars = np.concatenate([scalars, np.zeros(len(ex_pos), dtype=float)])
-    return pos, rad, scalars
-
-
-def protein_surf_arrays(
-    cfg: RenderConfig,
-    *,
-    mode: str | None = None,
-    cache: dict | None = None,
-    graph: nx.Graph | None = None,
-    extra_indices: tuple[int, ...] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, str, tuple[float, float] | None]:
-    """Return posed ``(pos, vdw, scalars, palette, scalar_range)`` for a protein surface."""
-    from xyzrender.colors import DEFAULT_CMAP_PALETTE
-
-    assert cfg.protein_data is not None
-    cache_key = ("protein_surf", mode)
-    if cache is not None and cache_key in cache:
-        raw_pos, rad, scalars, palette, scalar_range = cache[cache_key]
-    else:
-        raw_pos, rad, scalars = cfg.protein_data.all_polymer_atoms(prop=mode)
-        if mode == "hydrophobicity":
-            palette = cfg.cmap_palette or _DEFAULT_HYDROPHOBICITY_PALETTE
-            scalar_range = cfg.cmap_range or _HYDROPHOBICITY_RANGE
-        else:
-            scalars = None
-            palette = cfg.cmap_palette or DEFAULT_CMAP_PALETTE
-            scalar_range = cfg.cmap_range
-        if cache is not None:
-            cache[cache_key] = (raw_pos, rad, scalars, palette, scalar_range)
-    pos = transform_protein_points(raw_pos, cfg.protein_pose)
-    if graph is not None and extra_indices:
-        pos, rad, scalars = _append_extra_surface_atoms(pos, rad, scalars, graph, extra_indices)
-    return pos, rad, scalars, palette, scalar_range
-
-
-def protein_focus_surf_bounds(
-    graph: nx.Graph,
-    cfg: RenderConfig,
-) -> tuple[float, float, float, float] | None:
-    """Return focused XY ray-cast bounds ``(x_min, x_max, y_min, y_max)`` for a protein pocket SES."""
-    if not cfg.protein_focus or cfg.protein_data is None:
-        return None
-    f_ids = list(cfg.protein_data.active_focus_nodes())
-    f_pts = np.array([graph.nodes[nid]["position"] for nid in f_ids if nid in graph], dtype=float)
-    if len(f_pts) == 0:
-        return None
-    lo_xy = f_pts[:, :2].min(axis=0)
-    hi_xy = f_pts[:, :2].max(axis=0)
-    cx = 0.5 * float(lo_xy[0] + hi_xy[0])
-    cy = 0.5 * float(lo_xy[1] + hi_xy[1])
-    half_span = 0.5 * float(max(hi_xy[0] - lo_xy[0], hi_xy[1] - lo_xy[1])) + PROTEIN_FOCUS_PAD
-    r = half_span * PROTEIN_FOCUS_SURF_MARGIN + PROTEIN_FOCUS_SURF_PAD
-    return (cx - r, cx + r, cy - r, cy + r)
-
-
 def protein_void_arrays(
     mol: Molecule,
     atoms: str | list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Extract ``(positions, vdw_radii)`` for standalone :func:`xyzrender.compute_void` on protein inputs."""
-    from xyzrender.surfaces import _surface_atom_arrays
-
     assert mol.protein is not None
     graph = mol.graph
     # Populate ligand/ion graph on demand when a non-polymer selector (e.g. "all", "6IC") is passed to raw load()
     needs_graph = atoms is not None and not (isinstance(atoms, str) and atoms.strip().lower() == "protein")
     if needs_graph and len(graph) == 0 and (mol.protein.ligands or mol.protein.ions):
-        pg = build_protein_graph(mol.protein, show_ligands=True, pocket=False, detect_ncis=False)
-        graph = pg.graph
-        if mol._protein_pose is not None and len(graph) > 0:
-            mol._protein_pose.apply(graph)
+        graph, _ = build_protein_graph(mol.protein, show_ligands=True, pocket=False, detect_ncis=False)
+        if mol.protein_pose is not None and len(graph) > 0:
+            mol.protein_pose.apply(graph)
     include_polymer, indices = resolve_protein_surface_target(atoms, graph, what="void")
     if include_polymer:
         raw_pos, rad, _ = mol.protein.all_polymer_atoms(prop=None)
-        pos = transform_protein_points(raw_pos, mol._protein_pose)
-        pos, rad, _ = _append_extra_surface_atoms(pos, rad, None, graph, indices)
+        pos = transform_protein_points(raw_pos, mol.protein_pose)
+        pos, rad, _, _ = _append_extra_surface_atoms(pos, rad, None, graph, indices)
         return pos, rad
-    _, pos, rad = _surface_atom_arrays(graph, indices)
+    _, pos, rad = surface_atom_arrays(graph, indices)
     return pos, rad

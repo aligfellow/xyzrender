@@ -234,12 +234,12 @@ def _admit_and_finish_scene(
     hide_metals: bool,
     cell: CellOptions,
     overlay_mols: list[Molecule] | None,
-    overlay_color: str | list[str] | None,
+    overlay_color: str | None,
     opacity: float | None,
     align_atoms: list[int] | str | None,
     explicit_align: bool,
+    show_ligands: bool,
     hull: HullOptions,
-    protein: Any,
 ) -> PreparedScene:
     """Admit reference input and run :func:`_finish_scene` for static and fixed-scene GIF renders."""
     ref_mol = _admit_reference_mol(mol, ref)
@@ -265,9 +265,9 @@ def _admit_and_finish_scene(
             opacity=opacity,
             align_atoms=align_atoms,
             explicit_align=explicit_align,
+            show_ligands=show_ligands,
         ),
         hull=hull,
-        protein=protein,
     )
 
 
@@ -741,6 +741,7 @@ def load(
             )
 
     import xyzrender.parsers as fmt
+    from xyzrender.protein_io import is_protein_file
     from xyzrender.readers import _looks_like_rdkit_mol, read_source
 
     source: SourceInput
@@ -772,7 +773,7 @@ def load(
         raise ValueError("load(protein=True) requires a PDB or mmCIF file path, not an in-memory stream")
     elif not is_stream and not mol_path.is_file():
         raise FileNotFoundError(f"[Errno 2] No such file or directory: '{mol_path}'")
-    elif not is_stream and (protein is True or (protein is None and _is_protein_input(mol_path))):
+    elif not is_stream and (protein is True or (protein is None and is_protein_file(mol_path))):
         if protein is True and mol_path.suffix.lower() not in {".pdb", ".ent", ".cif", ".mmcif"}:
             msg = f"load(protein=True) requires a PDB or mmCIF file (.pdb, .ent, .cif, .mmcif), got {mol_path.name!r}"
             raise ValueError(msg)
@@ -794,8 +795,7 @@ def load(
             len(pdata.waters),
         )
         mol_prot = Molecule(graph=nx.Graph(), protein=pdata)
-        mol_prot._nci_detect = bool(nci_detect)
-        mol_prot._nci_types = selected_nci_types if nci_detect else None
+        mol_prot.protein_nci_types = selected_nci_types if nci_detect else frozenset()
         return mol_prot
     elif ts_detect and mol_path.suffix.lower() not in {".cube", ".cub"}:
         mol = _load_ts_reference(
@@ -836,13 +836,6 @@ def load(
     if cell and source.cell_data is None:
         logger.warning("load(..., cell=True): no Lattice= found in input file")
     return _molecule_from_source(source, cube_data, camera=camera, unwrap=unwrap, volume_compatible=True)
-
-
-def _is_protein_input(path: Path) -> bool:
-    """Return True when *path* is a macromolecular PDB/mmCIF protein."""
-    from xyzrender.protein_io import is_protein_file
-
-    return is_protein_file(path)
 
 
 def _load_ts_reference(
@@ -907,7 +900,7 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
 
         from xyzrender.protein_io import transform_protein_points
 
-        ca = transform_protein_points(mol.protein.all_ca_positions(), mol._protein_pose)
+        ca = transform_protein_points(mol.protein.all_ca_positions(), mol.protein_pose)
         if len(ca) == 0:
             raise ValueError("orient(): protein structure has no C-alpha atoms to orient interactively")
         graph = nx.Graph()
@@ -1478,7 +1471,7 @@ def render(
     has_surface = bool(active_surfaces)
     explicit_align = auto_align is True or align_atoms is not None
     overlay_mols = _admit_overlay_mols(mol, overlay, has_surfaces=has_surface)
-    mol, eff_focus, prot_opts = prepare_protein_inputs(
+    mol, eff_focus = prepare_protein_inputs(
         mol,
         config=config,
         focus=focus,
@@ -1489,7 +1482,6 @@ def render(
         pocket_waters=pocket_waters,
         show_ligands=show_ligands,
         detect_nci=detect_nci,
-        pocket_labels=pocket_labels,
         overlay_mols=overlay_mols,
         explicit_align=explicit_align,
     )
@@ -1578,6 +1570,7 @@ def render(
         protein_opacity=protein_opacity,
         protein_outline_width=protein_outline_width,
         protein_outline_color=protein_outline_color,
+        protein_pocket_labels=True if pocket_labels else None,
         sidechain_blend=sidechain_blend,
         protein_focus=eff_focus,
         haptic=haptic,
@@ -1618,6 +1611,7 @@ def render(
         opacity=opacity,
         align_atoms=align_atoms,
         explicit_align=explicit_align,
+        show_ligands=show_ligands,
         hull=HullOptions(
             hull=hull,
             color=hull_color,
@@ -1632,7 +1626,6 @@ def render(
             ring_min_size=ring_min_size,
             face_planarity=face_planarity,
         ),
-        protein=prot_opts,
     )
 
     # --- Warn about ignored surface-specific params ---
@@ -2182,7 +2175,7 @@ def render_gif(
     overlay_mols = (
         None if (has_vibration or gif_trj) else _admit_overlay_mols(mol, overlay, has_surfaces=gif_has_surface)
     )
-    mol, eff_focus, prot_opts = prepare_protein_inputs(
+    mol, eff_focus = prepare_protein_inputs(
         mol,
         config=config,
         focus=focus,
@@ -2193,7 +2186,6 @@ def render_gif(
         pocket_waters=pocket_waters,
         show_ligands=show_ligands,
         detect_nci=detect_nci,
-        pocket_labels=pocket_labels,
         overlay_mols=overlay_mols,
         explicit_align=gif_explicit_align,
     )
@@ -2288,6 +2280,7 @@ def render_gif(
         protein_opacity=protein_opacity,
         protein_outline_width=protein_outline_width,
         protein_outline_color=protein_outline_color,
+        protein_pocket_labels=True if pocket_labels else None,
         sidechain_blend=sidechain_blend,
         protein_focus=eff_focus,
         haptic=haptic,
@@ -2440,6 +2433,7 @@ def render_gif(
         opacity=opacity,
         align_atoms=align_atoms,
         explicit_align=gif_explicit_align,
+        show_ligands=show_ligands,
         hull=HullOptions(
             hull=hull,
             color=hull_color,
@@ -2454,7 +2448,6 @@ def render_gif(
             ring_min_size=ring_min_size,
             face_planarity=face_planarity,
         ),
-        protein=prot_opts,
     )
 
     if gif_diffuse:

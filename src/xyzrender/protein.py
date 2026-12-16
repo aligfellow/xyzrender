@@ -9,7 +9,9 @@ native painter queue so ribbons interleave in true 3D depth with native
 from __future__ import annotations
 
 import itertools
+import logging
 import math
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -27,6 +29,7 @@ from xyzrender.colors import (
 )
 from xyzrender.contours import LIGHT_DIR, fmt_coord
 from xyzrender.protein_io import ProteinData, Residue, transform_protein_points
+from xyzrender.types import DEFAULT_PROTEIN_OUTLINE_WIDTH
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -38,9 +41,9 @@ if TYPE_CHECKING:
 
 _PROT_SEQ = itertools.count(1)
 _LIGHT_X, _LIGHT_Y, _LIGHT_Z = float(LIGHT_DIR[0]), float(LIGHT_DIR[1]), float(LIGHT_DIR[2])
-_LIGHT_2D = np.array([_LIGHT_X, -_LIGHT_Y], dtype=float)
-_DEFAULT_RIBBON_OUTLINE_WIDTH = 1.5
 _BETA_ARROW_FLARE = 2.0
+
+logger = logging.getLogger(__name__)
 
 # Publication-ready default secondary-structure palette (named CSS4 colors)
 DEFAULT_SS_COLORS: dict[str, str] = {
@@ -50,8 +53,8 @@ DEFAULT_SS_COLORS: dict[str, str] = {
 }
 
 VALID_PROTEIN_STYLES: tuple[str, ...] = ("cartoon", "cylinders", "tube")
-VALID_PROTEIN_COLOR_MODES: tuple[str, ...] = ("auto", "ss", "chain", "rainbow", "plddt")
-VALID_PROTEIN_SURF_MODES: tuple[str, ...] = ("hydrophobicity",)
+VALID_PROTEIN_COLOR_MODES: tuple[str, ...] = ("auto", "ss", "chain", "rainbow", "plddt", "bfactor")
+VALID_PROTEIN_SURF_MODES: tuple[str, ...] = ("hydrophobicity", "chain")
 
 
 def effective_protein_opacity(cfg: RenderConfig) -> float:
@@ -61,7 +64,7 @@ def effective_protein_opacity(cfg: RenderConfig) -> float:
     return 0.65 if cfg.protein_focus else 1.0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _RibbonCtx:
     """Shared per-render projection, shading, outline & output context for ribbon helpers."""
 
@@ -80,8 +83,14 @@ class _RibbonCtx:
     out_hex: str
     sub: int
     defs: list[str] = field(default_factory=list)
+    style_rules: dict[str, str] = field(default_factory=dict)
     overlays: list[tuple[float, list[str]]] = field(default_factory=list)
     ramp_cache: dict[tuple[str, int, float], list[str]] = field(default_factory=dict)
+
+    def css_class(self, name: str, rule: str) -> str:
+        """Register a deterministic SVG 1.1 ``<style>`` class once per render and return its name."""
+        self.style_rules.setdefault(name, rule)
+        return name
 
     @property
     def is_translucent(self) -> bool:
@@ -107,7 +116,7 @@ class _RibbonCtx:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _SplineTrack:
     """Evaluated per-segment Catmull-Rom ribbon geometry and per-sample attributes."""
 
@@ -119,6 +128,7 @@ class _SplineTrack:
     s_w: np.ndarray
     s_ss: list[str]
     s_col: list[str]
+    s_hl: list[bool]
     s_skip: np.ndarray
     is_ribbon: np.ndarray
     in_arrow: np.ndarray
@@ -186,6 +196,45 @@ def _plddt_hex(score: float) -> str:
     return PLDDT_COLORS[-1][1]
 
 
+def _resolve_plddt_scale(protein: ProteinData) -> float:
+    """Validate pLDDT B-factor values and return multiplier (100.0 for 0-1 fractional models, else 1.0)."""
+    vals = [r.bfactor for ch in protein.chains.values() for r in ch if math.isfinite(r.bfactor)]
+    if not vals or max(vals) <= 0.0:
+        msg = (
+            f"protein_color='plddt' requires per-residue pLDDT confidence values in the B-factor column "
+            f"({protein.name!r} has no positive values)"
+        )
+        raise ValueError(msg)
+    max_b = max(vals)
+    if max_b > 100.0:
+        msg = (
+            f"protein_color='plddt' expects values in 0-100 (or 0-1), got max={max_b:.1f} in {protein.name!r}; "
+            "use --protein-color bfactor for crystallographic B-factors"
+        )
+        raise ValueError(msg)
+    if max_b <= 1.0:
+        logger.info("Detected 0-1 fractional pLDDT values in %s (max=%.2f); scaling by 100", protein.name, max_b)
+        return 100.0
+    if max_b < 50.0:
+        logger.warning(
+            "protein_color='plddt': max B-factor in %s is %.1f (< 50); "
+            "file may hold crystallographic B-factors (use --protein-color bfactor instead)",
+            protein.name,
+            max_b,
+        )
+    return 1.0
+
+
+def _resolve_bfactor_range(protein: ProteinData) -> tuple[float, float]:
+    """Validate and return ``(vmin, vmax)`` for continuous per-residue B-factor colouring."""
+    vals = [r.bfactor for ch in protein.chains.values() for r in ch if math.isfinite(r.bfactor)]
+    if not vals or max(vals) <= 0.0:
+        msg = f"protein_color='bfactor' requires positive per-residue B-factor values ({protein.name!r} has none)"
+        raise ValueError(msg)
+    lo, hi = min(vals), max(vals)
+    return (lo, hi) if hi > lo else (lo, lo + 1.0)
+
+
 @dataclass(frozen=True)
 class _ColorPlan:
     """Pre-resolved residue colour strategy (parsed once per protein, zero per-residue parsing)."""
@@ -196,6 +245,8 @@ class _ColorPlan:
     ss_map: dict[str, str]
     custom_chain_parts: list[str] | None = None
     single_hex: str | None = None
+    plddt_scale: float = 1.0
+    bfactor_range: tuple[float, float] = (0.0, 1.0)
 
     def color_for(self, res: Residue, res_idx: int, n_res: int, chain_idx: int) -> str:
         if self.mode == "ss":
@@ -205,7 +256,11 @@ class _ColorPlan:
         if self.mode == "rainbow":
             return palette_color(self.palette_name or "roma", res_idx / max(n_res - 1, 1)).hex
         if self.mode == "plddt":
-            return _plddt_hex(res.bfactor)
+            return _plddt_hex(res.bfactor * self.plddt_scale)
+        if self.mode == "bfactor":
+            lo, hi = self.bfactor_range
+            t = max(0.0, min(1.0, (res.bfactor - lo) / max(hi - lo, 1e-6)))
+            return palette_color(self.palette_name or "coolwarm", t).hex
         if self.custom_chain_parts is not None:
             return self.custom_chain_parts[chain_idx % len(self.custom_chain_parts)]
         assert self.single_hex is not None
@@ -228,6 +283,8 @@ def _prepare_color_plan(
     n_chains: int,
     palette_name: str | None,
     protein_colors: list[str] | None,
+    *,
+    protein: ProteinData | None = None,
 ) -> _ColorPlan:
     raw = (color_spec or "auto").strip()
     mode = raw.lower()
@@ -257,12 +314,20 @@ def _prepare_color_plan(
         else []
     )
 
-    if mode == "rainbow":
+    if mode in ("rainbow", "bfactor"):
         if palette_name and canon_pal is None:
-            msg = f"Unknown continuous palette {palette_name!r} for protein rainbow coloring"
+            msg = f"Unknown continuous palette {palette_name!r} for protein {mode} coloring"
             raise ValueError(msg)
-        return _ColorPlan(mode=mode, palette_name=canon_pal, chain_palette=chain_palette, ss_map=ss_map)
-    if mode in ("ss", "chain", "plddt"):
+        bf_range = _resolve_bfactor_range(protein) if (mode == "bfactor" and protein is not None) else (0.0, 1.0)
+        return _ColorPlan(
+            mode=mode, palette_name=canon_pal, chain_palette=chain_palette, ss_map=ss_map, bfactor_range=bf_range
+        )
+    if mode == "plddt":
+        p_scale = _resolve_plddt_scale(protein) if protein is not None else 1.0
+        return _ColorPlan(
+            mode=mode, palette_name=canon_pal, chain_palette=chain_palette, ss_map=ss_map, plddt_scale=p_scale
+        )
+    if mode in ("ss", "chain"):
         return _ColorPlan(mode=mode, palette_name=canon_pal, chain_palette=chain_palette, ss_map=ss_map)
     pal_name = resolve_protein_palette(raw)
     if pal_name is not None:
@@ -747,11 +812,15 @@ def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
         k_end = min(m - 1, k + 2)
         face_k = bool(tr.s_n[k, 2] >= 0.0)
         rib_k = bool(tr.is_ribbon[k])
+        hl_k = tr.s_hl[k]
+        col_k = tr.s_col[k]
         while k_end > k + 1 and (
             tr.s_skip[k_end]
             or tr.in_arrow[k_end]
             or bool(tr.is_ribbon[k_end]) != rib_k
             or (rib_k and bool(tr.s_n[k_end, 2] >= 0.0) != face_k)
+            or tr.s_hl[k_end] != hl_k
+            or (hl_k and tr.s_col[k_end] != col_k)
         ):
             k_end -= 1
         if tr.s_skip[k_end]:
@@ -800,10 +869,8 @@ def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
         if ctx.is_translucent:
             tile_lines.append(f'  <path d="{d_fill}" fill="{fill_col}" stroke="none"/>')
         else:
-            tile_lines.append(
-                f'  <path d="{d_fill}" fill="{fill_col}" stroke="{fill_col}" '
-                f'stroke-width="0.65" stroke-linejoin="round"/>'
-            )
+            rf_cls = ctx.css_class("rf", "stroke-width:.65;stroke-linejoin:round")
+            tile_lines.append(f'  <path d="{d_fill}" fill="{fill_col}" stroke="{fill_col}" class="{rf_cls}"/>')
 
         if not mid_rib and ctx.shading != "flat":
             hi_key = (base_hex, -4, 0.45)
@@ -822,19 +889,18 @@ def _emit_ribbon_tiles(ctx: _RibbonCtx, tr: _SplineTrack) -> None:
                 [[wl * lx + wr * rx, wl * ly + wr * ry] for (lx, ly), (rx, ry) in zip(l_pts, r_pts, strict=True)]
             )
             hi_w = max(float(tr.s_w[mid]) * ctx.scale * 0.40, 1.0)
+            rh_cls = ctx.css_class("rh", "fill:none;stroke-linecap:round;opacity:.55")
             tile_lines.append(
-                f'  <path d="M{"L".join(lit)}" fill="none" stroke="{hi_col}" '
-                f'stroke-width="{hi_w:.2f}" stroke-linecap="round" opacity="0.55"/>'
+                f'  <path d="M{"L".join(lit)}" stroke="{hi_col}" stroke-width="{hi_w:.2f}" class="{rh_cls}"/>'
             )
 
         if ctx.out_w > 0:
             out_col = ctx.fog(ctx.out_hex, z_tile)
             edge_w = ctx.out_w * (0.85 if not mid_rib else 1.0)
+            ew_s = f"{edge_w:.2f}"
+            re_cls = ctx.css_class(f"re{round(edge_w * 100)}", f"fill:none;stroke-linecap:round;stroke-width:{ew_s}")
             d_edges = "M" + "L".join(lt) + "M" + "L".join(rt)
-            tile_lines.append(
-                f'  <path d="{d_edges}" fill="none" stroke="{out_col}" '
-                f'stroke-width="{edge_w:.2f}" stroke-linecap="round"/>'
-            )
+            tile_lines.append(f'  <path d="{d_edges}" stroke="{out_col}" class="{re_cls}"/>')
 
         if not ctx.is_translucent and not mid_rib and 1 <= k < m - 1:
             p_prev = tr.sp_2d[k - 1].tolist()
@@ -971,7 +1037,13 @@ def _smooth_beta_guide(ca: np.ndarray, runs: list[tuple[int, int, str]], rep: st
     return guide
 
 
-def _build_contiguous_segment(ctx: _RibbonCtx, residues: list[Residue], res_colors: list[str], ca: np.ndarray) -> None:
+def _build_contiguous_segment(
+    ctx: _RibbonCtx,
+    residues: list[Residue],
+    res_colors: list[str],
+    ca: np.ndarray,
+    res_hl: list[bool],
+) -> None:
     """Build ribbon, cylinder, coil & arrowhead overlays for one contiguous chain segment."""
     n = len(residues)
     ss_list = [r.ss for r in residues]
@@ -984,7 +1056,9 @@ def _build_contiguous_segment(ctx: _RibbonCtx, residues: list[Residue], res_colo
             if ss_code == "H" and (i1 - i0) >= 5:
                 p_start = ca[i0 : min(i0 + 4, i1)].mean(axis=0)
                 p_end = ca[max(i0, i1 - 4) : i1].mean(axis=0)
-                _emit_helix_cylinder(ctx, p_start, p_end, 1.35, res_colors[(i0 + i1) // 2])
+                hl_cols = [res_colors[k] for k in range(i0, i1) if res_hl[k]]
+                cyl_col = Counter(hl_cols).most_common(1)[0][0] if hl_cols else res_colors[(i0 + i1) // 2]
+                _emit_helix_cylinder(ctx, p_start, p_end, 1.35, cyl_col)
                 cyl_specs.append((i0, i1, p_start, p_end))
                 skip_helix[i0:i1] = True
 
@@ -1006,19 +1080,23 @@ def _build_contiguous_segment(ctx: _RibbonCtx, residues: list[Residue], res_colo
     r1 = np.minimum(r0 + 1, n - 1)
     frac = rf - r0
     r_near = np.minimum((rf + 0.5).astype(np.intp), n - 1)
+    r_near_list = r_near.tolist()
 
     ss_arr = np.array(ss_list)
     s_ss_arr = ss_arr[r_near]
     s_ss = s_ss_arr.tolist()
+    s_hl = [res_hl[rn_k] for rn_k in r_near_list]
     s_skip = skip_helix[r_near]
     if ctx.continuous_color:
         res_col_objs = [Color.from_hex(c) for c in res_colors]
         s_col = [
-            res_col_objs[i0_k].blend(res_col_objs[i1_k], f_k).hex if i0_k != i1_k else res_colors[rn_k]
-            for i0_k, i1_k, rn_k, f_k in zip(r0.tolist(), r1.tolist(), r_near.tolist(), frac.tolist(), strict=True)
+            res_col_objs[i0_k].blend(res_col_objs[i1_k], f_k).hex
+            if (i0_k != i1_k and not (res_hl[i0_k] or res_hl[i1_k]))
+            else res_colors[rn_k]
+            for i0_k, i1_k, rn_k, f_k in zip(r0.tolist(), r1.tolist(), r_near_list, frac.tolist(), strict=True)
         ]
     else:
-        s_col = [res_colors[rn_k] for rn_k in r_near.tolist()]
+        s_col = [res_colors[rn_k] for rn_k in r_near_list]
 
     s_b, s_n = _compute_segment_frames(
         ctx, residues, ca, ca_guide, runs, sp, s_t, ss_arr, s_ss_arr, r0, r1, r_near, frac
@@ -1063,6 +1141,7 @@ def _build_contiguous_segment(ctx: _RibbonCtx, residues: list[Residue], res_colo
         s_w=s_w,
         s_ss=s_ss,
         s_col=s_col,
+        s_hl=s_hl,
         s_skip=s_skip,
         is_ribbon=is_ribbon,
         in_arrow=in_arrow,
@@ -1131,6 +1210,23 @@ def protein_ribbon_anchors(protein: ProteinData, style: str = "cartoon") -> dict
     return anchors
 
 
+def protein_chain_colors(protein: ProteinData, cfg: RenderConfig) -> tuple[str, ...]:
+    """Return resolved per-chain hex colours for categorical chain colouring (ribbons & ``--surf-color chain``)."""
+    n_chains = max(len(protein.chains), 1)
+    plan = _prepare_color_plan(cfg.protein_color, n_chains, cfg.cmap_palette, cfg.protein_colors)
+    if plan.custom_chain_parts is not None:
+        return tuple(plan.custom_chain_parts[i % len(plan.custom_chain_parts)] for i in range(n_chains))
+    if plan.chain_palette:
+        return tuple(plan.chain_palette[i % len(plan.chain_palette)] for i in range(n_chains))
+    if cfg.protein_colors:
+        resolved = [resolve_color(c.strip()) for c in cfg.protein_colors if c and c.strip()]
+        if resolved:
+            return tuple(resolved[i % len(resolved)] for i in range(n_chains))
+    canon_pal = resolve_protein_palette(cfg.cmap_palette) if cfg.cmap_palette else None
+    pal = discrete_palette(canon_pal or cfg.cmap_palette, n_chains)
+    return tuple(pal[i % len(pal)] for i in range(n_chains))
+
+
 def protein_residue_colors(
     protein: ProteinData,
     color_spec: str = "auto",
@@ -1140,7 +1236,7 @@ def protein_residue_colors(
 ) -> dict[tuple[str, int, str], str]:
     """Return the resolved base hex colour for every residue on the protein ribbon."""
     n_chains = max(len(protein.chains), 1)
-    plan = _prepare_color_plan(color_spec, n_chains, palette_name, protein_colors)
+    plan = _prepare_color_plan(color_spec, n_chains, palette_name, protein_colors, protein=protein)
     out: dict[tuple[str, int, str], str] = {}
     for ci, raw_res_list in enumerate(protein.chains.values()):
         res_list = [r for r in raw_res_list if r.ca is not None]
@@ -1170,6 +1266,9 @@ def protein_ribbon_overlays(
     z_bounds: tuple[float, float] | None = None,
 ) -> list[tuple[float, list[str]]]:
     """Build z-sorted ``(z_depth, svg_lines)`` ribbon overlays for ``renderer.py``."""
+    eff_opacity = effective_protein_opacity(cfg)
+    if eff_opacity <= 0.0:
+        return []
     ca_raw = protein.all_ca_positions()
     if len(ca_raw) < 2:
         return []
@@ -1181,14 +1280,16 @@ def protein_ribbon_overlays(
         z_span = max(float(z_max - ca_all[:, 2].min()), 1e-4)
 
     n_chains = max(len(protein.chains), 1)
-    plan = _prepare_color_plan(cfg.protein_color, n_chains, cfg.cmap_palette, cfg.protein_colors)
-    eff_opacity = effective_protein_opacity(cfg)
+    plan = _prepare_color_plan(cfg.protein_color, n_chains, cfg.cmap_palette, cfg.protein_colors, protein=protein)
 
     canvas_scale = min(canvas_w, canvas_h) / 800.0
     raw_out_w = (
-        float(cfg.protein_outline_width) if cfg.protein_outline_width is not None else _DEFAULT_RIBBON_OUTLINE_WIDTH
+        float(cfg.protein_outline_width) if cfg.protein_outline_width is not None else DEFAULT_PROTEIN_OUTLINE_WIDTH
     )
     out_hex = resolve_color(cfg.protein_outline_color)
+    hl_map: dict[tuple[str, int, str], str] = {
+        rk: group.color for group in cfg.highlight_groups for rk in group.residue_keys
+    }
 
     n_tot_res = protein.n_residues
     sub = 8 if n_tot_res <= 350 else (6 if n_tot_res <= 900 else 4)
@@ -1202,9 +1303,11 @@ def protein_ribbon_overlays(
         cfg=cfg,
         rot=pose.rotation if pose is not None else np.eye(3, dtype=float),
         rep=cfg.protein_style or "cartoon",
-        shading="flat" if (cfg.surface_gradient_strength <= 0 or cfg.surface_style == "flat") else "banded",
+        shading="flat"
+        if (cfg.surface_gradient_strength <= 0 or cfg.surface_style in ("flat", "creased"))
+        else "banded",
         opacity=eff_opacity,
-        continuous_color=plan.mode == "rainbow",
+        continuous_color=plan.mode in ("rainbow", "bfactor"),
         to_svg=to_svg,
         scale=scale,
         z_max=z_max,
@@ -1220,12 +1323,16 @@ def protein_ribbon_overlays(
         n_ch = len(res_list)
         if n_ch < 2:
             continue
-        res_colors = [plan.color_for(r, idx, n_ch, ci) for idx, r in enumerate(res_list)]
+        res_colors = [hl_map.get(r.key) or plan.color_for(r, idx, n_ch, ci) for idx, r in enumerate(res_list)]
+        res_hl = [r.key in hl_map for r in res_list]
         ca_ch = transform_protein_points(np.array([r.ca for r in res_list], dtype=float), pose)
         for seg_s, seg_e, seg_res, seg_ca in _iter_contiguous_segments(res_list, ca_ch):
             if len(seg_res) >= 2:
-                _build_contiguous_segment(ctx, seg_res, res_colors[seg_s:seg_e], seg_ca)
+                _build_contiguous_segment(ctx, seg_res, res_colors[seg_s:seg_e], seg_ca, res_hl[seg_s:seg_e])
 
+    if ctx.style_rules:
+        css = "".join(f".{k}{{{v}}}" for k, v in ctx.style_rules.items())
+        ctx.defs.insert(0, f"    <style>{css}</style>")
     if ctx.defs:
         svg_defs.extend(["  <defs>", *ctx.defs, "  </defs>"])
 
@@ -1235,65 +1342,6 @@ def protein_ribbon_overlays(
 # ---------------------------------------------------------------------------
 # Renderer integration helpers (keeps renderer.py thin & protein-agnostic)
 # ---------------------------------------------------------------------------
-
-
-def protein_scene_groups(
-    cfg: RenderConfig,
-    graph: nx.Graph,
-) -> tuple[list[tuple[np.ndarray, float]], bool]:
-    """Return ``(bounds_groups, focused)`` for primary and overlay proteins in :func:`scene_bounds`."""
-    from xyzrender.protein_scene import PROTEIN_FOCUS_PAD
-
-    groups: list[tuple[np.ndarray, float]] = []
-    if cfg.protein_data is not None and cfg.protein_focus:
-        focus_ids = list(cfg.protein_data.active_focus_nodes())
-        if focus_ids:
-            focus_pts = np.array([graph.nodes[nid]["position"] for nid in focus_ids if nid in graph], dtype=float)
-            if len(focus_pts) > 0:
-                groups.append((focus_pts, PROTEIN_FOCUS_PAD))
-                return groups, True
-    if cfg.protein_data is not None:
-        ca_pts = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
-        if len(ca_pts) > 0:
-            groups.append((ca_pts, 2.4))
-    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
-        ov_ca_pts = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
-        if len(ov_ca_pts) > 0:
-            groups.append((ov_ca_pts, 2.4))
-    return groups, False
-
-
-def protein_z_bounds(
-    cfg: RenderConfig,
-    graph: nx.Graph,
-    pos: np.ndarray,
-) -> tuple[float, float] | None:
-    """Return unified ``(z_front, z_span)`` across ribbons, overlay proteins, and active-site atoms."""
-    if cfg.protein_data is None:
-        return None
-    z_parts: list[np.ndarray] = []
-    if len(pos) > 0:
-        z_parts.append(pos[:, 2])
-    ca_z = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
-    if len(ca_z) > 0:
-        z_parts.append(ca_z[:, 2])
-    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
-        ov_z = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
-        if len(ov_z) > 0:
-            z_parts.append(ov_z[:, 2])
-    if not z_parts:
-        return None
-    all_z = np.concatenate(z_parts)
-    z_front = float(all_z.max())
-    z_back = float(all_z.min())
-    full_span = max(z_front - z_back, 1e-4)
-    # Under --focus, anchor fog at the front of the focused active site while preserving
-    # full-protein depth span so rear-facing / 360-deg rotations never collapse z_span.
-    if cfg.protein_focus:
-        foc_ids = [nid for nid in cfg.protein_data.active_focus_nodes() if nid in graph]
-        if foc_ids:
-            z_front = float(max(graph.nodes[nid]["position"][2] for nid in foc_ids))
-    return (z_front, max(z_front - z_back, full_span))
 
 
 def build_protein_overlays(
@@ -1365,6 +1413,7 @@ def build_protein_overlays(
             saturation_shift_factor=(
                 ov_src.saturation_shift_factor if ov_src is not None else cfg.saturation_shift_factor
             ),
+            highlight_groups=[],
         )
         ov_items = protein_ribbon_overlays(
             ov_prot,
@@ -1403,7 +1452,7 @@ def protein_pocket_labels_svg(
     if cfg.protein_data is None or not cfg.protein_pocket_labels or not cfg.protein_data.pocket_labels:
         return []
     lbl_pts = transform_protein_points(
-        np.array([pt for pt, _ in cfg.protein_data.pocket_labels], dtype=float), cfg.protein_pose
+        np.array([lbl.position for lbl in cfg.protein_data.pocket_labels], dtype=float), cfg.protein_pose
     )
     canvas_scale = min(canvas_w, canvas_h) / 800.0
     lbl_fs = max(11.0 * canvas_scale, min(14.0 * canvas_scale, fs_label * 1.10))
@@ -1424,7 +1473,7 @@ def protein_pocket_labels_svg(
     placed: list[list[float]] = []
     texts: list[str] = []
     edge_pad = 8.0 * canvas_scale
-    for pt, text in zip(lbl_pts, (t for _, t in cfg.protein_data.pocket_labels), strict=True):
+    for pt, text in zip(lbl_pts, (lbl.text for lbl in cfg.protein_data.pocket_labels), strict=True):
         lx, ly = project_fn(pt, scale, cx, cy, canvas_w, canvas_h)
         if not (edge_pad <= lx <= canvas_w - edge_pad and edge_pad <= ly <= canvas_h - edge_pad):
             continue

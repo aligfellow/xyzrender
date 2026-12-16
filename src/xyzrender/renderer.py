@@ -235,7 +235,7 @@ def scene_bounds(
     groups: list[tuple[np.ndarray, float | np.ndarray]] = []
     focused = False
     if cfg.protein_data is not None or cfg.overlay_proteins:
-        from xyzrender.protein import protein_scene_groups
+        from xyzrender.protein_scene import protein_scene_groups
 
         prot_groups, focused = protein_scene_groups(cfg, graph)
         groups.extend(prot_groups)
@@ -1573,7 +1573,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
     protein_z_bounds: tuple[float, float] | None = None
     if cfg.protein_data is not None:
-        from xyzrender.protein import protein_z_bounds as _protein_z_bounds
+        from xyzrender.protein_scene import protein_z_bounds as _protein_z_bounds
 
         protein_z_bounds = _protein_z_bounds(cfg, graph, pos)
     if n > 0:

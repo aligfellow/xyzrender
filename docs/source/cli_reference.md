@@ -76,7 +76,7 @@ Full flag reference for `xyzrender`. See also `xyzrender --help`.
 | `--h-scale FLOAT` | H-atom radius scale (primary atoms; default: 0.6) |
 | `--vdw-h-scale FLOAT` | H-atom radius scale on the `--vdw` overlay (default: 0.7) |
 | `--mol-color COLOR` | Flat color for all atoms and bonds (overrides CPK). Highlight paints on top |
-| `--hl ATOMS [COLOR]` | Highlight atom group. Accepts the same selectors as `--only`/`--region` — indices/ranges (`"1-5,8"`), elements (`"C,N"`), or categories (`"M"`, `"het"`, `"hal"`, `"chal"`, `"pnic"`, …). Repeatable; auto-colours from palette if no colour given |
+| `--hl ATOMS [COLOR]` | Highlight atom group (or protein residues on PDB/mmCIF inputs, e.g. `"A:12,A:61"`, `"ASP128"`, `"A:30-38"`). Accepts the same selectors as `--only`/`--region` — indices/ranges (`"1-5,8"`), elements (`"C,N"`), or categories (`"M"`, `"het"`, `"hal"`, `"chal"`, `"pnic"`, …). Repeatable; auto-colours from palette if no colour given |
 | `--dof` | Depth-of-field blur (does not affect bonds/lines) |
 | `--dof-strength FLOAT` | DoF max blur strength (default: 3.0) |
 | `--glow ATOMS` | Add blurred glow under selected atoms (same selector grammar as `--hl` / `--vdw`) |
@@ -123,7 +123,7 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 | `--dens` | Electron density isosurface shortcut from `.cube` or `.cub` input (default `iso=0.001`) |
 | `--esp CUBE` | ESP colour mapping shortcut (density + ESP cubes; 100% pure-vector SVG, default `rainbow`) |
 | `--surf [ATOMS]` | Render fast 2.5D solvent/vdW molecular surface (bare = all atoms on molecules, polymer on proteins; accepts `protein`, `ligand`, ligand resname e.g. `6IC`, `all`, `protein,ligand`, or indices; inherits `--cmap` if active) |
-| `--surf-color COLOR` | Molecular surface base color (default: `steelblue` for molecules, `lightgray` for proteins; or `hydrophobicity` on proteins) |
+| `--surf-color COLOR` | Molecular surface base color (default: `steelblue` for molecules, `lightgray` for proteins; or `hydrophobicity` / `chain` on proteins) |
 | `--surf-probe ANG` | Solvent probe radius for `--surf` in Å (default: 1.4) |
 | `--surf-layer LAYER` | Depth placement for `--surf`: `front` (default for molecules) or `back` (default for proteins) |
 | `--surf-opacity FLOAT` | External molecular surface opacity 0–1 (default: `0.7` for molecules, `0.35` for proteins; decouples `--surf` from cube/void opacity) |
@@ -247,7 +247,7 @@ and trajectory motion support Cartesian axes only, even when frames retain a cel
 |------|-------------|
 | `--protein` / `--no-protein` | Force or disable protein ribbon parsing for PDB/mmCIF inputs (default: auto-detect ≥12 AA residues) |
 | `--protein-style STYLE` | Protein backbone style: `cartoon` (default), `cylinders`, or `tube` |
-| `--protein-color MODE` | Protein colouring: `auto` (default: `ss` for 1 chain, `chain` for ≥2), `ss`, `chain`, `rainbow`, `plddt`, continuous palette (`batlow`, `viridis`, …), single colour, or comma-separated chain colours |
+| `--protein-color MODE` | Protein colouring: `auto` (default: `ss` for 1 chain, `chain` for ≥2), `ss`, `chain`, `rainbow`, `plddt`, `bfactor`, continuous palette (`batlow`, `viridis`, …), single colour, or comma-separated chain colours |
 | `--protein-opacity FLOAT` | Ribbon opacity 0–1 (default: `1.0` full, auto `0.65` under `--focus`) |
 | `--protein-outline-width [PX]` | Ribbon outline width in px (default: `1.5`; `0` = off; independent of `--surface-outline-width`) |
 | `--protein-outline-color COLOR` | Ribbon outline color (hex or named; default: `darkslategray`) |

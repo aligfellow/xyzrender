@@ -296,6 +296,8 @@ PDB and mmCIF structures with ≥12 amino-acid residues are auto-detected on `lo
 prot = load("7rpz.pdb", nci_detect=True)
 render(prot, surf=True)                                               # default SS cartoon + back lightgray @ 0.35 SES
 render(prot, protein_color="batlow", surf=True, surf_color="hydrophobicity")
+render(prot, protein_color="lightgray", highlight=[("A:12,A:61", "crimson")])  # residue ribbon + sidechain highlight
+render("dimer.pdb", surf=True, surf_color="chain", surface_style="creased", protein_opacity=0.0, surf_opacity=0.95)
 render(
     prot,
     focus="6IC",

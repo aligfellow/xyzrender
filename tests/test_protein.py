@@ -16,7 +16,6 @@ from xyzrender.cli import main as cli_main
 from xyzrender.config import build_config
 from xyzrender.cube import BOHR_TO_ANG
 from xyzrender.protein import (
-    _DEFAULT_RIBBON_OUTLINE_WIDTH,
     DEFAULT_SS_COLORS,
     _centripetal_catmull_rom,
     _compute_helix_spline_frames,
@@ -27,6 +26,7 @@ from xyzrender.protein import (
     resolve_protein_palette,
 )
 from xyzrender.protein_io import (
+    PocketLabel,
     ProteinData,
     Residue,
     _infer_heavy_atom_bonds,
@@ -37,14 +37,14 @@ from xyzrender.protein_io import (
     transform_protein_points,
 )
 from xyzrender.protein_scene import (
-    ProteinOptions,
     _protein_tube_region_config,
     apply_protein_workflow,
     build_protein_graph,
     build_protein_molecule,
     parse_residue_selector,
 )
-from xyzrender.types import OverlayConfig, RenderConfig
+from xyzrender.surfaces import SurfaceAtoms, protein_surf_arrays
+from xyzrender.types import DEFAULT_PROTEIN_OUTLINE_WIDTH, OverlayConfig, RenderConfig
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -350,8 +350,8 @@ class TestProteinParsingAndBonds:
         assert np.allclose(p_e.chains["A"][0].atoms["CB"], [2.0, 1.2, 0.5])
         assert p_e.chains["A"][1].bfactor == 0.0
         assert len(p_e.ligands[0].elements) == 3  # duplicate "C" names retained
-        pg_pro = build_protein_graph(p_e, sidechains="A:1")
-        assert {"CA", "N", "CB", "CG", "CD"} <= {pg_pro.graph.nodes[n].get("atom_name") for n in pg_pro.sidechain_nodes}
+        g_pro, p_pro = build_protein_graph(p_e, sidechains="A:1")
+        assert {"CA", "N", "CB", "CG", "CD"} <= {g_pro.nodes[n].get("atom_name") for n in p_pro.sidechain_nodes}
 
         # mmCIF mid-loop comments, blank lines & non-float bfactor
         cif_cmt = tmp_path / "cmt.cif"
@@ -414,8 +414,8 @@ class TestProteinParsingAndBonds:
         assert len(by_rn["RNG"].bonds) == 5
         assert len(by_rn["COO"].bonds) == 2
 
-        pg = build_protein_graph(prot, sidechains="A:1")
-        g, lig_nodes = pg.graph, pg.ligand_nodes
+        g, p_ann = build_protein_graph(prot, sidechains="A:1")
+        lig_nodes = p_ann.ligand_nodes
         ben = {g.nodes[n]["atom_name"]: n for n in lig_nodes if g.nodes[n]["resname"] == "BEN"}
         assert g[ben["C1"]][ben["C2"]]["bond_order"] == pytest.approx(1.5)
         assert g[ben["C7"]][ben["O1"]]["bond_order"] == pytest.approx(2.0)
@@ -456,9 +456,9 @@ class TestProteinParsingAndBonds:
             + "\n",
             encoding="utf-8",
         )
-        pg_ptm = build_protein_graph(load_protein(ptm), sidechains="A:1,A:2")
-        assert len(pg_ptm.sidechain_nodes) >= 12
-        assert all(pg_ptm.graph.degree(n) >= 1 for n in pg_ptm.sidechain_nodes)
+        g_ptm, p_ptm = build_protein_graph(load_protein(ptm), sidechains="A:1,A:2")
+        assert len(p_ptm.sidechain_nodes) >= 12
+        assert all(g_ptm.degree(n) >= 1 for n in p_ptm.sidechain_nodes)
 
 
 # ---------------------------------------------------------------------------
@@ -485,36 +485,37 @@ class TestProteinGraphAndPocket:
         prot = load_protein(pdb)
 
         # Default: ligands + ions, no waters/sidechains
-        pg0 = build_protein_graph(prot)
-        assert len(pg0.ligand_nodes) == 6
-        assert len(pg0.sidechain_nodes) == 0
-        assert pg0.pocket_labels == []
-        assert any(pg0.graph.nodes[n].get("protein_role") == "ion" for n in pg0.graph.nodes)
-        assert not any(pg0.graph.nodes[n].get("protein_role") == "water" for n in pg0.graph.nodes)
+        g0, p0 = build_protein_graph(prot)
+        assert len(p0.ligand_nodes) == 6
+        assert len(p0.sidechain_nodes) == 0
+        assert p0.pocket_labels == []
+        assert any(g0.nodes[n].get("protein_role") == "ion" for n in g0.nodes)
+        assert not any(g0.nodes[n].get("protein_role") == "water" for n in g0.nodes)
 
         # Pocket + detect_ncis + pocket_waters + focus="LIG"
-        pg1 = build_protein_graph(prot, pocket=4.5, pocket_waters=True, detect_ncis=True, focus_ligand="LIG")
-        assert len(pg1.sidechain_nodes) > 0
-        assert len(pg1.focus_ligand_nodes) > 0
-        assert any("Asp2" in lbl for _, lbl in pg1.pocket_labels)
-        assert sum(1 for _, _, d in pg1.graph.edges(data=True) if d.get("NCI")) >= 2
-        assert sum(1 for _, d in pg1.graph.nodes(data=True) if d.get("protein_role") == "water") == 1
-        cof_nodes = {n for n, d in pg1.graph.nodes(data=True) if d.get("resname") == "COF"}
+        g1, p1 = build_protein_graph(prot, pocket=4.5, pocket_waters=True, detect_ncis=True, focus_ligand="LIG")
+        assert len(p1.sidechain_nodes) > 0
+        assert len(p1.focus_ligand_nodes) > 0
+        assert all(isinstance(lbl, PocketLabel) for lbl in p1.pocket_labels)
+        assert any("Asp2" in lbl.text for lbl in p1.pocket_labels)
+        assert sum(1 for _, _, d in g1.edges(data=True) if d.get("NCI")) >= 2
+        assert sum(1 for _, d in g1.nodes(data=True) if d.get("protein_role") == "water") == 1
+        cof_nodes = {n for n, d in g1.nodes(data=True) if d.get("resname") == "COF"}
         assert cof_nodes
-        assert not (cof_nodes & set(pg1.focus_nodes))
+        assert not (cof_nodes & set(p1.focus_nodes))
 
         # detect_ncis alone selects only NCI residues; pocket alone draws sidechains without NCI dashes
-        pg_nci = build_protein_graph(prot, detect_ncis=True, focus_ligand="LIG")
-        assert len(pg_nci.sidechain_nodes) > 0
-        assert any(d.get("NCI") for _, _, d in pg_nci.graph.edges(data=True))
-        pg_pkt = build_protein_graph(prot, pocket=4.5, detect_ncis=False)
-        assert len(pg_pkt.sidechain_nodes) > 0
-        assert not any(d.get("NCI") for _, _, d in pg_pkt.graph.edges(data=True))
+        g_nci, p_nci = build_protein_graph(prot, detect_ncis=True, focus_ligand="LIG")
+        assert len(p_nci.sidechain_nodes) > 0
+        assert any(d.get("NCI") for _, _, d in g_nci.edges(data=True))
+        g_pkt, p_pkt = build_protein_graph(prot, pocket=4.5, detect_ncis=False)
+        assert len(p_pkt.sidechain_nodes) > 0
+        assert not any(d.get("NCI") for _, _, d in g_pkt.edges(data=True))
 
         # show_ligands=False hides ligands while preserving ions
-        pg2 = build_protein_graph(prot, show_ligands=False)
-        assert not any(d.get("protein_role") == "ligand" for _, d in pg2.graph.nodes(data=True))
-        assert any(d.get("protein_role") == "ion" for _, d in pg2.graph.nodes(data=True))
+        g2, _ = build_protein_graph(prot, show_ligands=False)
+        assert not any(d.get("protein_role") == "ligand" for _, d in g2.nodes(data=True))
+        assert any(d.get("protein_role") == "ion" for _, d in g2.nodes(data=True))
 
         # Short Zn-His2 coord (1.95 A) produces NCI; ligand H near Cys SG does NOT form fake covalent bond
         zn_pdb = tmp_path / "zn_cys.pdb"
@@ -528,12 +529,12 @@ class TestProteinGraphAndPocket:
             "HETATM    7  H1  LIG A 301       3.700  -2.400   1.250  1.00 20.00           H\nEND\n",
             encoding="utf-8",
         )
-        pg_zn = build_protein_graph(load_protein(zn_pdb), pocket=4.5, detect_ncis=True)
-        zn_id = next(n for n, d in pg_zn.graph.nodes(data=True) if d["symbol"] == "Zn")
-        assert any(pg_zn.graph.edges[zn_id, v].get("NCI") for v in pg_zn.graph.neighbors(zn_id))
-        assert any("His2" in lbl for _, lbl in pg_zn.pocket_labels)
-        h_id = next(n for n, d in pg_zn.graph.nodes(data=True) if d["symbol"] == "H")
-        assert all(nb not in pg_zn.sidechain_nodes for nb in pg_zn.graph.neighbors(h_id))
+        g_zn, p_zn = build_protein_graph(load_protein(zn_pdb), pocket=4.5, detect_ncis=True)
+        zn_id = next(n for n, d in g_zn.nodes(data=True) if d["symbol"] == "Zn")
+        assert any(g_zn.edges[zn_id, v].get("NCI") for v in g_zn.neighbors(zn_id))
+        assert any("His2" in lbl.text for lbl in p_zn.pocket_labels)
+        h_id = next(n for n, d in g_zn.nodes(data=True) if d["symbol"] == "H")
+        assert all(nb not in p_zn.sidechain_nodes for nb in g_zn.neighbors(h_id))
 
         # Non-metal Cl- counterion must NOT form bogus halogen NCIs or pull orphan waters
         cl_lines = [ln for ln in pdb.read_text(encoding="utf-8").splitlines() if not ln.startswith(("HETATM", "END"))]
@@ -546,9 +547,9 @@ class TestProteinGraphAndPocket:
         )
         cl_pdb = tmp_path / "cl.pdb"
         cl_pdb.write_text("\n".join(cl_lines) + "\n", encoding="utf-8")
-        pg_cl = build_protein_graph(load_protein(cl_pdb), pocket=4.5, pocket_waters=True, detect_ncis=True)
-        assert not any(d.get("NCI") for _, _, d in pg_cl.graph.edges(data=True))
-        assert not any(d.get("protein_role") == "water" for _, d in pg_cl.graph.nodes(data=True))
+        g_cl, _ = build_protein_graph(load_protein(cl_pdb), pocket=4.5, pocket_waters=True, detect_ncis=True)
+        assert not any(d.get("NCI") for _, _, d in g_cl.edges(data=True))
+        assert not any(d.get("protein_role") == "water" for _, d in g_cl.nodes(data=True))
 
         # load(..., nci_detect=True), invalid detect_nci, only=, exclude="ligand"/"sidechains"
         mol_nci = xr.load(pdb, nci_detect=True)
@@ -609,7 +610,7 @@ class TestProteinRibbonsAndStyling:
         )
 
         # Decoupled ribbon vs surface outlines, null protein_outline_color, high grad inner-helix cap
-        assert _DEFAULT_RIBBON_OUTLINE_WIDTH == pytest.approx(1.5)
+        assert DEFAULT_PROTEIN_OUTLINE_WIDTH == pytest.approx(1.5)
         assert "#2f4f4f" in str(xr.render(mol, config={"surface_outline_width": 0}, fog=False))
         assert "#2f4f4f" not in str(xr.render(mol, config={"protein_outline_width": 0}, fog=False))
         assert "#000080" in str(xr.render(apo_mol, protein_outline_width=1.5, protein_outline_color="navy"))
@@ -698,8 +699,8 @@ class TestProteinRibbonsAndStyling:
 
         # 4. Sidechain anchors connect to ribbon centerline & cylinder anchors stay clamped
         anchors = protein_ribbon_anchors(prot, style="cartoon")
-        pg_sc = build_protein_graph(prot, sidechains="A:11,A:12", ribbon_anchors=anchors)
-        sc_pos = [np.array(pg_sc.graph.nodes[n]["position"]) for n in pg_sc.sidechain_nodes]
+        g_sc, p_sc = build_protein_graph(prot, sidechains="A:11,A:12", ribbon_anchors=anchors)
+        sc_pos = [np.array(g_sc.nodes[n]["position"]) for n in p_sc.sidechain_nodes]
         for rseq in (11, 12):
             assert any(np.allclose(p, anchors[("A", rseq, "")]) for p in sc_pos)
 
@@ -710,9 +711,9 @@ class TestProteinRibbonsAndStyling:
         for rseq in range(1, 8):
             assert -1e-6 <= float(np.dot(anc_cyl[("A", rseq, "")] - p0_c, u_c)) <= len_c + 1e-6
 
-        # 5. Molecule.orient() PCA-orients apo proteins via _protein_pose
+        # 5. Molecule.orient() PCA-orients apo proteins via protein_pose
         assert apo_mol.orient(return_transform=True) is not None
-        assert apo_mol._protein_pose is not None
+        assert apo_mol.protein_pose is not None
         assert apo_mol.oriented is True
 
     def test_focus_tubes_bystanders_and_sidechain_blend(self, tmp_path: Path) -> None:
@@ -762,10 +763,9 @@ class TestProteinRibbonsAndStyling:
         )
 
         # Focused PCA orients open pocket toward +Z & demotes bystander COF to 0.55 tube (atoms AND bonds)
-        p_opts = ProteinOptions(pocket=4.5, ligand_color="teal")
-        foc_mol = build_protein_molecule(xr.load(pdb), p_opts, focus="LIG")
+        foc_mol = build_protein_molecule(xr.load(pdb), pocket=4.5, ligand_color="teal", focus="LIG")
         foc_cfg = build_config("default", protein_focus="LIG")
-        foc_mol = apply_protein_workflow(foc_mol, foc_cfg, p_opts)
+        foc_mol = apply_protein_workflow(foc_mol, foc_cfg)
         cof_ids = [n for n, d in foc_mol.graph.nodes(data=True) if d.get("resname") == "COF"]
         lig_c_ids = [n for n, d in foc_mol.graph.nodes(data=True) if d.get("resname") == "LIG" and d["symbol"] == "C"]
         assert all(foc_mol.graph.nodes[n].get("file_color") == "#008080" for n in lig_c_ids)
@@ -877,9 +877,11 @@ class TestProteinSurfacesCubesAndGifs:
 
         with pytest.raises(ValueError, match="surf-color hydrophobicity"):
             xr.render(mol, surf="hydrophobicity")
+        with pytest.raises(ValueError, match="surf-color chain"):
+            xr.render(mol, surf="chain")
         with pytest.raises(ValueError, match="protein polymer"):
             xr.render(mol, surf="ligand", surf_color="hydrophobicity")
-        for bad in ("charge", "rainbow", "chain"):
+        for bad in ("charge", "rainbow"):
             with pytest.raises(ValueError, match="Unknown category or element symbol"):
                 xr.render(mol, surf=bad)
 
@@ -1406,8 +1408,8 @@ class TestProteinOverlaysAndCli:
             "HETATM    5  C1  LIG A 101       3.200   0.000   0.000  1.00 20.00           C\nEND\n",
             encoding="utf-8",
         )
-        pg_cov = build_protein_graph(load_protein(cov_pdb), pocket=4.5, detect_ncis=False)
-        lbls_cov = {lbl for _, lbl in pg_cov.pocket_labels}
+        _, p_cov = build_protein_graph(load_protein(cov_pdb), pocket=4.5, detect_ncis=False)
+        lbls_cov = {lbl.text for lbl in p_cov.pocket_labels}
         assert {"Cys1", "Asp2"} <= lbls_cov
 
         # 6. Mixed-case cmap_palette="rdbu" works across modes; CSS color as rainbow palette raises ValueError
@@ -1434,15 +1436,14 @@ class TestProteinOverlaysAndCli:
         # 8. Apo protein + docked ligand overlay applies tube styling to pocket side chains
         apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
         apo_mol = xr.load(apo_pdb)
-        p_opts = ProteinOptions(pocket=4.5)
         ov_pose_mol = xr.load(pose)
         apo_built = build_protein_molecule(
             apo_mol,
-            p_opts,
+            pocket=4.5,
             extra_pocket_coords=np.array([d["position"] for _, d in ov_pose_mol.graph.nodes(data=True)]),
         )
         apo_cfg = build_config("default")
-        apply_protein_workflow(apo_built, apo_cfg, p_opts, has_overlay=True)
+        apply_protein_workflow(apo_built, apo_cfg, has_overlay=True)
         assert apo_built.protein is not None
         assert len(apo_built.protein.sidechain_nodes) > 0
         assert any(set(apo_built.protein.sidechain_nodes) <= set(r.indices) for r in apo_cfg.style_regions)
@@ -1472,8 +1473,8 @@ class TestProteinOverlaysAndCli:
             "HETATM    4 FE    FE A 103       6.500   0.000   0.000  1.00 20.00          FE\nEND\n",
             encoding="utf-8",
         )
-        pg_dm = build_protein_graph(load_protein(dimetal_a), focus_ligand="ZN")
-        foc_syms = {pg_dm.graph.nodes[n]["symbol"] for n in pg_dm.focus_ligand_nodes}
+        g_dm, p_dm = build_protein_graph(load_protein(dimetal_a), focus_ligand="ZN")
+        foc_syms = {g_dm.nodes[n]["symbol"] for n in p_dm.focus_ligand_nodes}
         assert foc_syms == {"Zn", "Mg"}  # Mg (3.5 A before Zn) included; Fe (7.0 A from Zn, 3.5 A from Mg) NOT chained!
 
     def test_audit_part_c_regressions(self, tmp_path: Path) -> None:
@@ -1481,7 +1482,6 @@ class TestProteinOverlaysAndCli:
         from xyzrender.colors import Color
         from xyzrender.protein import build_protein_overlays
         from xyzrender.protein_io import infer_ligand_bonds
-        from xyzrender.protein_scene import protein_pca_pose
 
         # 1. mmCIF charged type_symbol (MG2+, FE3+, O2-) & 1-atom non-standard metal (PD) -> IonAtom
         cif = tmp_path / "charged.cif"
@@ -1533,9 +1533,9 @@ class TestProteinOverlaysAndCli:
         assert len(p_edge.ligands) == 1
         assert len(p_edge.ligands[0].bonds) == 2
         # SEP with PDB v3 OP1 gets P-OP1 bond in residue graph
-        pg_sep = build_protein_graph(p_edge, sidechains="A:3")
-        op1_nid = next(n for n, d in pg_sep.graph.nodes(data=True) if d.get("atom_name") == "OP1")
-        assert pg_sep.graph.degree(op1_nid) >= 1
+        g_sep, _ = build_protein_graph(p_edge, sidechains="A:3")
+        op1_nid = next(n for n, d in g_sep.nodes(data=True) if d.get("atom_name") == "OP1")
+        assert g_sep.degree(op1_nid) >= 1
 
         # 3. Delocalized carboxylate -COO- receives 1.5 bond order on both C-O bonds
         coo_coords = np.array([[0.0, 0.0, 0.0], [1.50, 0.0, 0.0], [2.15, 1.08, 0.0], [2.15, -1.08, 0.0]])
@@ -1571,7 +1571,7 @@ class TestProteinOverlaysAndCli:
             m
             for _, lines in cyl_elems
             for ln in lines
-            if 'opacity="0.55"' in ln
+            if 'class="rh"' in ln
             for m in re.findall(r'stroke="(#[0-9a-fA-F]{6})"', ln)
         }
         assert cap_fills
@@ -1580,11 +1580,245 @@ class TestProteinOverlaysAndCli:
 
         # 5. Apo focus camera falls back to active_focus_nodes() (sidechains) when no ligand is present
         apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo_foc.pdb", include_ligand=False)
-        apo_mol = build_protein_molecule(xr.load(apo_pdb), ProteinOptions(sidechains="A:1-3"), focus="ligand")
+        apo_mol = build_protein_molecule(xr.load(apo_pdb), sidechains="A:1-3", focus="ligand")
         assert apo_mol.protein is not None
         assert not apo_mol.protein.focus_ligand_nodes
         assert apo_mol.protein.active_focus_nodes()
-        pose_apo = protein_pca_pose(apo_mol.protein, apo_mol.graph, None, use_focus=True)
+        pose_apo = apo_mol.protein.pca_pose(apo_mol.graph, None, use_focus=True)
         assert pose_apo is not None
         sc_pts = np.array([apo_mol.graph.nodes[n]["position"] for n in apo_mol.protein.active_focus_nodes()])
         assert np.allclose(pose_apo.source_center, sc_pts.mean(axis=0), atol=1e-6)
+
+    def test_residue_ribbon_highlight(self, tmp_path: Path) -> None:
+        """Residue-level --hl highlights ribbon segments, cylinders, and matching sidechains cleanly."""
+        pdb = _write_synthetic_protein_pdb(tmp_path / "hl_prot.pdb")
+        apo_pdb = _write_synthetic_protein_pdb(tmp_path / "hl_apo.pdb", include_ligand=False)
+        mol = xr.load(pdb)
+        apo_mol = xr.load(apo_pdb)
+
+        # 1. Monomer flat ribbon: crimson (#dc143c) highlight on A:2-4 + teal (#008080) on A:10-12
+        svg_hl = str(
+            xr.render(
+                apo_mol,
+                protein_color="lightgray",
+                surface_style="flat",
+                fog=False,
+                highlight=[("A:2-4", "crimson"), ("A:10-12", "teal")],
+                canvas_size=240,
+            )
+        )
+        assert "#dc143c" in svg_hl
+        assert "#008080" in svg_hl
+
+        # 2. Bare numeric range works on apo proteins (len(graph) == 0)
+        svg_bare = str(
+            xr.render(
+                apo_mol,
+                protein_color="lightgray",
+                surface_style="flat",
+                fog=False,
+                highlight=[("1-4", "crimson")],
+                canvas_size=240,
+            )
+        )
+        assert "#dc143c" in svg_bare
+
+        # 3. Cylinders style picks majority highlight color on highlighted helix
+        svg_cyl = str(
+            xr.render(
+                apo_mol,
+                protein_style="cylinders",
+                protein_color="lightgray",
+                surface_style="flat",
+                fog=False,
+                highlight=[("A:1-7", "crimson")],
+                canvas_size=240,
+            )
+        )
+        assert "#dc143c" in svg_cyl
+
+        # 4. Rainbow boundary crispness + sidechain simultaneous highlight (ASP2 sidechain + ribbon)
+        svg_sc = str(
+            xr.render(
+                mol,
+                pocket=4.5,
+                protein_color="rainbow",
+                surface_style="flat",
+                fog=False,
+                highlight=[("ASP2", "crimson")],
+                canvas_size=240,
+            )
+        )
+        assert "#dc143c" in svg_sc
+
+        # 5. Primary-only highlight isolation on protein overlay (overlay keeps its own slate color)
+        svg_ov = str(
+            xr.render(
+                apo_mol,
+                protein_color="lightgray",
+                surface_style="flat",
+                fog=False,
+                overlay=apo_pdb,
+                overlay_color="steelblue",
+                highlight=[("A:1-7", "crimson")],
+                canvas_size=240,
+            )
+        )
+        assert "#dc143c" in svg_ov
+        assert "#4682b4" in svg_ov
+
+        # 6. Overlap and unmatched residue selectors raise clear ValueErrors
+        with pytest.raises(ValueError, match="multiple highlight groups"):
+            xr.render(apo_mol, highlight=[("A:2-5", "crimson"), ("A:4-7", "teal")])
+        with pytest.raises(ValueError, match="matched no residues"):
+            xr.render(apo_mol, highlight=[("A:999", "crimson")])
+
+    def test_chain_categorical_surface_and_flat_creases(self, tmp_path: Path) -> None:
+        """--surf-color chain renders crisp per-chain categorical bands + flat Goodsell depth creases."""
+        from xyzrender.parsers import parse_sdf_all
+
+        # Build a clean 2-chain dimer PDB (chains A and B separated by 10 A)
+        lines_a = [
+            ln
+            for ln in _write_synthetic_protein_pdb(tmp_path / "mono_a.pdb", include_ligand=True)
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if ln.startswith(("ATOM", "HETATM"))
+        ]
+        dimer_lines = list(lines_a)
+        for ln in lines_a:
+            if ln.startswith("ATOM"):
+                x = float(ln[30:38]) + 10.0
+                dimer_lines.append(ln[:21] + "B" + ln[22:30] + f"{x:8.3f}" + ln[38:])
+        dimer_lines.append("END")
+        dimer_pdb = tmp_path / "dimer.pdb"
+        dimer_pdb.write_text("\n".join(dimer_lines) + "\n", encoding="utf-8")
+
+        mol = xr.load(dimer_pdb)
+        cfg = build_config("default", protein_color="crimson,teal")
+        cfg.protein_data = mol.protein
+        sa = protein_surf_arrays(cfg, mode="chain")
+        assert isinstance(sa, SurfaceAtoms)
+        assert sa.atom_groups is not None
+        assert sa.group_colors == ("#dc143c", "#008080")
+        assert set(sa.atom_groups.tolist()) == {0, 1}
+
+        # Pure flat keeps categorical chain fills without depth creases; creased adds built-in ink outline + seams
+        svg_chain_flat = str(
+            xr.render(
+                mol,
+                surf=True,
+                surf_color="chain",
+                protein_color="crimson,teal",
+                surface_style="flat",
+                protein_opacity=0.0,
+                fog=False,
+                canvas_size=260,
+            )
+        )
+        assert "#dc143c" in svg_chain_flat
+        assert "#008080" in svg_chain_flat
+        assert "<style>" not in svg_chain_flat  # protein_opacity=0 skips ribbon emission completely
+
+        svg_chain_creased = str(
+            xr.render(
+                mol,
+                surf=True,
+                surf_color="chain",
+                protein_color="crimson,teal",
+                surface_style="creased",
+                protein_opacity=0.0,
+                fog=False,
+                canvas_size=260,
+            )
+        )
+        assert "#dc143c" in svg_chain_creased
+        assert "#008080" in svg_chain_creased
+        assert 'stroke="#000000"' in svg_chain_creased  # built-in ink outline & subunit seam
+
+        # Banded style + --surf all (includes ligands in fallback base color without error)
+        svg_chain_all = str(
+            xr.render(
+                mol,
+                surf="all",
+                surf_color="chain",
+                protein_color="crimson,teal",
+                surface_style="banded",
+                fog=False,
+                canvas_size=240,
+            )
+        )
+        assert "<svg" in svg_chain_all
+
+        # Validation: non-protein or ligand-only --surf rejects surf_color="chain"
+        small_xyz = tmp_path / "h2o.xyz"
+        small_xyz.write_text("3\nwater\nO 0 0 0\nH 0.96 0 0\nH -0.24 0.93 0\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="requires a protein"):
+            xr.render(small_xyz, surf=True, surf_color="chain")
+        with pytest.raises(ValueError, match="protein polymer surfaces"):
+            xr.render(mol, surf="ligand", surf_color="chain")
+
+        # Public parse_sdf_all & promoted Molecule.protein_nci_types contract
+        sdf = tmp_path / "two.sdf"
+        rec = "\n\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0\nM  END\n$$$$\n"
+        sdf.write_text(rec * 2, encoding="utf-8")
+        assert len(parse_sdf_all(sdf)) == 2
+        mol_nci = xr.load(dimer_pdb, nci_detect="hb")
+        assert mol_nci.protein_nci_types is not None
+        assert "hbond" in mol_nci.protein_nci_types
+
+    def test_modres_plddt_guards_bfactor_and_svg_style(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """MODRES polymer parsing, pLDDT scale/missing guards, bfactor ramp, and ribbon <style> compactness."""
+        # 1. PDB MODRES keeps arbitrary custom modified amino acid inside polymer chain (not as a ligand)
+        mod_pdb = tmp_path / "modres.pdb"
+        mod_pdb.write_text(
+            "MODRES 1ABC XCS A    2  CYS  CUSTOM MODIFIED CYS\n"
+            "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n"
+            "HETATM    2  CA  XCS A   2       3.800   0.000   0.000  1.00 25.00           C\n"
+            "HETATM    3  CB  XCS A   2       3.800   1.500   0.000  1.00 25.00           C\n"
+            "ATOM      4  CA  GLY A   3       7.600   0.000   0.000  1.00 30.00           C\n"
+            "END\n",
+            encoding="utf-8",
+        )
+        p_mod = load_protein(mod_pdb)
+        assert [r.resname for r in p_mod.chains["A"]] == ["ALA", "XCS", "GLY"]
+        assert p_mod.ligands == []
+
+        # 2. pLDDT validation: all-zero & >100 raise ValueError; 0-1 fractional auto-scales; <50 logs warning
+        apo_pdb = _write_synthetic_protein_pdb(tmp_path / "bf_test.pdb", include_ligand=False)
+        p_base = load_protein(apo_pdb)
+        cols_100 = protein_residue_colors(p_base, "plddt")
+
+        p_frac = load_protein(apo_pdb)
+        for r in p_frac.chains["A"]:
+            r.bfactor /= 100.0
+        assert protein_residue_colors(p_frac, "plddt") == cols_100
+
+        p_zero = load_protein(apo_pdb)
+        for r in p_zero.chains["A"]:
+            r.bfactor = 0.0
+        with pytest.raises(ValueError, match="no positive values"):
+            protein_residue_colors(p_zero, "plddt")
+        with pytest.raises(ValueError, match="positive per-residue B-factor"):
+            protein_residue_colors(p_zero, "bfactor")
+
+        p_hi = load_protein(apo_pdb)
+        p_hi.chains["A"][0].bfactor = 125.0
+        with pytest.raises(ValueError, match="bfactor"):
+            protein_residue_colors(p_hi, "plddt")
+
+        p_cryst = load_protein(apo_pdb)
+        for i, r in enumerate(p_cryst.chains["A"]):
+            r.bfactor = 12.0 + i * 2.0
+        with caplog.at_level("WARNING", logger="xyzrender.protein"):
+            protein_residue_colors(p_cryst, "plddt")
+        assert any("crystallographic B-factors" in rec.message for rec in caplog.records)
+
+        # 3. Continuous bfactor colouring + SVG <style> classes + creased ribbon shading
+        bf_cols = protein_residue_colors(p_cryst, "bfactor", palette_name="batlow")
+        assert len(set(bf_cols.values())) > 3
+        svg_def = str(xr.render(xr.load(apo_pdb), protein_color="bfactor", canvas_size=220))
+        assert "<style>" in svg_def
+        assert 'class="rf"' in svg_def
+        svg_cr = str(xr.render(xr.load(apo_pdb), surface_style="creased", fog=False, canvas_size=220))
+        assert "<svg" in svg_cr

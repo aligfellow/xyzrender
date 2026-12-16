@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from xyzrender.colors import resolve_color
 from xyzrender.types import (
-    _DEFAULT_PROTEIN_OUTLINE_COLOR,
+    DEFAULT_PROTEIN_OUTLINE_COLOR,
     DEFAULT_SURFACE_OPACITY,
     DensParams,
     ESPParams,
@@ -454,7 +454,7 @@ def validate_protein_config(cfg: RenderConfig) -> None:
     ):
         raise ValueError("protein_outline_width must be finite and >= 0")
     if cfg.protein_outline_color is None:
-        cfg.protein_outline_color = _DEFAULT_PROTEIN_OUTLINE_COLOR
+        cfg.protein_outline_color = DEFAULT_PROTEIN_OUTLINE_COLOR
     else:
         resolve_color(cfg.protein_outline_color)
 
@@ -723,6 +723,15 @@ def build_config(
         "void_color": void_color,
         "void_probe": void_probe,
         "void_opacity": void_opacity,
+        "protein_style": protein_style,
+        "protein_color": protein_color,
+        "protein_colors": protein_colors,
+        "protein_opacity": protein_opacity,
+        "protein_outline_width": protein_outline_width,
+        "protein_outline_color": protein_outline_color,
+        "protein_focus": protein_focus,
+        "protein_pocket_labels": protein_pocket_labels,
+        "sidechain_blend": sidechain_blend,
     }
     if bond_color is not None and bond_color_by_element is None:
         overrides["bond_color_by_element"] = False

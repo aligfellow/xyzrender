@@ -46,6 +46,27 @@ if TYPE_CHECKING:
     from xyzrender.types import DensParams, Molecule, RenderConfig, ScalarLegend
     from xyzrender.utils import RigidTransform
 
+# Shared framing & surface cropping constants for protein --focus / --surf
+PROTEIN_FOCUS_PAD: float = 4.2
+PROTEIN_FOCUS_SURF_MARGIN: float = 1.40
+PROTEIN_FOCUS_SURF_PAD: float = 2.5
+
+_DEFAULT_HYDROPHOBICITY_PALETTE: str = "vik"
+_HYDROPHOBICITY_RANGE: tuple[float, float] = (-4.5, 4.5)
+
+
+@dataclass(frozen=True, slots=True)
+class SurfaceAtoms:
+    """Posed atom arrays and optional scalar/categorical colouring metadata for ``--surf``."""
+
+    positions: np.ndarray
+    radii: np.ndarray
+    scalars: np.ndarray | None = None
+    palette: str = "viridis"
+    scalar_range: tuple[float, float] | None = None
+    atom_groups: np.ndarray | None = None
+    group_colors: tuple[str, ...] | None = None
+
 
 @dataclass(frozen=True)
 class BoundSurface:
@@ -247,7 +268,7 @@ def resolve_cube_surface(
             nci_dens_cube = _load_cube_input(None, nci_d, what="nci")
             nci_grad_cube = _load_cube_input(None, nci_g, what="nci")
             return bind_surface(
-                mol, nci_dens_cube, cfg, nci_p, aux_cube=nci_grad_cube, iso_was_explicit=overrides.iso is not None
+                mol, nci_dens_cube, nci_p, aux_cube=nci_grad_cube, iso_was_explicit=overrides.iso is not None
             )
         nci_cube = _load_cube_input(None, nci, what="nci")
         return bind_surface(mol, cube_data, nci_p, aux_cube=nci_cube, iso_was_explicit=overrides.iso is not None)
@@ -257,6 +278,158 @@ def resolve_cube_surface(
 def _pick_opacity(*candidates: float | None) -> float:
     """Return the first non-``None`` opacity candidate, else ``DEFAULT_SURFACE_OPACITY``."""
     return next((v for v in candidates if v is not None), DEFAULT_SURFACE_OPACITY)
+
+
+def resolve_protein_surface_target(
+    spec: bool | str | list[int] | None,
+    graph: nx.Graph,
+    *,
+    what: str = "surf",
+) -> tuple[bool, tuple[int, ...] | None]:
+    """Resolve a protein ``surf`` / ``void`` selector into ``(include_polymer, graph_indices)``."""
+    from xyzrender.protein import VALID_PROTEIN_SURF_MODES
+
+    if spec is False:
+        return False, ()
+    if spec is None or spec is True or spec == "":
+        return True, None
+    if isinstance(spec, str):
+        include_polymer = False
+        extra_nodes: set[int] = set()
+        parts = [p.strip() for p in spec.split(",") if p.strip()]
+        if not parts:
+            return True, None
+        for part in parts:
+            low = part.lower()
+            if low in VALID_PROTEIN_SURF_MODES:
+                if what == "surf":
+                    msg = (
+                        f"surf: use --surf-color {low} (or surf_color={low!r}) "
+                        f"instead of --surf {part}; --surf selects atoms "
+                        f"(e.g. 'protein', 'ligand', a ligand resname, 'all', or indices)"
+                    )
+                else:
+                    msg = (
+                        f"{what}: {part!r} is a surface coloring mode, not an atom selector; "
+                        f"--{what} selects atoms (e.g. 'protein', 'ligand', a ligand resname, 'all', or indices)"
+                    )
+                raise ValueError(msg)
+            if low == "protein":
+                include_polymer = True
+            elif low in {"all", "*"}:
+                include_polymer = True
+                extra_nodes.update(
+                    nid
+                    for nid, d in graph.nodes(data=True)
+                    if d.get("symbol") != "*" and not d.get("image") and d.get("protein_role") != "sidechain"
+                )
+            else:
+                matched = resolve_surface_nodes(part, graph, what=what)
+                if matched:
+                    extra_nodes.update(matched)
+        if include_polymer:
+            extra_nodes = {nid for nid in extra_nodes if graph.nodes[nid].get("protein_role") != "sidechain"}
+            return True, tuple(sorted(extra_nodes)) if extra_nodes else None
+        if not extra_nodes:
+            msg = f"{what}: selector {spec!r} matched no atoms in the render"
+            raise ValueError(msg)
+        return False, tuple(sorted(extra_nodes))
+    return False, resolve_surface_nodes(spec, graph, what=what)
+
+
+def _append_extra_surface_atoms(
+    pos: np.ndarray,
+    rad: np.ndarray,
+    scalars: np.ndarray | None,
+    graph: nx.Graph,
+    indices: tuple[int, ...] | None,
+    atom_groups: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Append selected real graph atoms (e.g. ligands/ions) to posed polymer surface arrays."""
+    if not indices:
+        return pos, rad, scalars, atom_groups
+    _, ex_pos, ex_rad = surface_atom_arrays(graph, indices)
+    if len(ex_pos) == 0:
+        return pos, rad, scalars, atom_groups
+    pos = np.vstack([pos, ex_pos]) if len(pos) > 0 else ex_pos
+    rad = np.concatenate([rad, ex_rad]) if len(rad) > 0 else ex_rad
+    if scalars is not None:
+        scalars = np.concatenate([scalars, np.zeros(len(ex_pos), dtype=float)])
+    if atom_groups is not None:
+        atom_groups = np.concatenate([atom_groups, np.full(len(ex_pos), -1, dtype=np.int16)])
+    return pos, rad, scalars, atom_groups
+
+
+def protein_surf_arrays(
+    cfg: RenderConfig,
+    *,
+    mode: str | None = None,
+    cache: dict | None = None,
+    graph: nx.Graph | None = None,
+    extra_indices: tuple[int, ...] | None = None,
+) -> SurfaceAtoms:
+    """Return posed :class:`SurfaceAtoms` for a protein surface (uniform, hydrophobicity, or chain)."""
+    from xyzrender.colors import DEFAULT_CMAP_PALETTE
+    from xyzrender.protein import protein_chain_colors
+    from xyzrender.protein_io import transform_protein_points
+
+    assert cfg.protein_data is not None
+    cache_key = ("protein_surf", mode)
+    if cache is not None and cache_key in cache:
+        raw_pos, rad, scalars, palette, scalar_range, atom_groups, group_colors = cache[cache_key]
+    else:
+        raw_pos, rad, vals = cfg.protein_data.all_polymer_atoms(prop=mode)
+        scalars: np.ndarray | None = None
+        atom_groups: np.ndarray | None = None
+        group_colors: tuple[str, ...] | None = None
+        if mode == "hydrophobicity":
+            scalars = vals
+            palette = cfg.cmap_palette or _DEFAULT_HYDROPHOBICITY_PALETTE
+            scalar_range = cfg.cmap_range or _HYDROPHOBICITY_RANGE
+        elif mode == "chain":
+            atom_groups = vals.astype(np.int16) if vals is not None else None
+            group_colors = protein_chain_colors(cfg.protein_data, cfg)
+            palette = cfg.cmap_palette or DEFAULT_CMAP_PALETTE
+            scalar_range = None
+        else:
+            palette = cfg.cmap_palette or DEFAULT_CMAP_PALETTE
+            scalar_range = cfg.cmap_range
+        if cache is not None:
+            cache[cache_key] = (raw_pos, rad, scalars, palette, scalar_range, atom_groups, group_colors)
+    pos = transform_protein_points(raw_pos, cfg.protein_pose)
+    if graph is not None and extra_indices:
+        pos, rad, scalars, atom_groups = _append_extra_surface_atoms(
+            pos, rad, scalars, graph, extra_indices, atom_groups
+        )
+    return SurfaceAtoms(
+        positions=pos,
+        radii=rad,
+        scalars=scalars,
+        palette=palette,
+        scalar_range=scalar_range,
+        atom_groups=atom_groups,
+        group_colors=group_colors,
+    )
+
+
+def protein_focus_surf_bounds(
+    graph: nx.Graph,
+    cfg: RenderConfig,
+) -> tuple[float, float, float, float] | None:
+    """Return focused XY ray-cast bounds ``(x_min, x_max, y_min, y_max)`` for a protein pocket SES."""
+    if not cfg.protein_focus or cfg.protein_data is None:
+        return None
+    f_ids = list(cfg.protein_data.active_focus_nodes())
+    f_pts = np.array([graph.nodes[nid]["position"] for nid in f_ids if nid in graph], dtype=float)
+    if len(f_pts) == 0:
+        return None
+    lo_xy = f_pts[:, :2].min(axis=0)
+    hi_xy = f_pts[:, :2].max(axis=0)
+    cx = 0.5 * float(lo_xy[0] + hi_xy[0])
+    cy = 0.5 * float(lo_xy[1] + hi_xy[1])
+    half_span = 0.5 * float(max(hi_xy[0] - lo_xy[0], hi_xy[1] - lo_xy[1])) + PROTEIN_FOCUS_PAD
+    r = half_span * PROTEIN_FOCUS_SURF_MARGIN + PROTEIN_FOCUS_SURF_PAD
+    return (cx - r, cx + r, cy - r, cy + r)
 
 
 def _resolve_surface_target(
@@ -269,8 +442,6 @@ def _resolve_surface_target(
     """Resolve ``surf`` / ``void`` selector into ``(include_polymer, graph_indices)``."""
     if pdata is None:
         return False, resolve_surface_nodes(spec, graph, what=what)
-    from xyzrender.protein_scene import resolve_protein_surface_target
-
     return resolve_protein_surface_target(spec, graph, what=what)
 
 
@@ -404,14 +575,12 @@ def _surf_atom_arrays_and_scalars(
     *,
     cache: dict | None = None,
     legend: ScalarLegend | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, str, tuple[float, float] | None]:
-    """Resolve posed ``(pos, rad, scalars, palette, scalar_range)`` for any ``SurfParams``."""
+) -> SurfaceAtoms:
+    """Resolve posed :class:`SurfaceAtoms` for any ``SurfParams``."""
     from xyzrender.colors import DEFAULT_CMAP_PALETTE
 
     is_protein_surf = cfg.protein_data is not None and params.include_polymer
     if is_protein_surf:
-        from xyzrender.protein_scene import protein_surf_arrays
-
         return protein_surf_arrays(cfg, mode=params.mode, cache=cache, graph=graph, extra_indices=params.indices)
     nodes, pos, rad = surface_atom_arrays(graph, params.indices)
     if cache is not None and "surf_scalars" in cache:
@@ -420,7 +589,13 @@ def _surf_atom_arrays_and_scalars(
         scalars, scalar_range = _resolve_surf_scalars(graph, nodes, cfg, legend=legend)
         if cache is not None:
             cache["surf_scalars"] = (scalars, scalar_range)
-    return pos, rad, scalars, cfg.cmap_palette or DEFAULT_CMAP_PALETTE, scalar_range
+    return SurfaceAtoms(
+        positions=pos,
+        radii=rad,
+        scalars=scalars,
+        palette=cfg.cmap_palette or DEFAULT_CMAP_PALETTE,
+        scalar_range=scalar_range,
+    )
 
 
 def compute_surf_surface(
@@ -439,14 +614,10 @@ def compute_surf_surface(
 
     is_protein_surf = cfg.protein_data is not None and params.include_polymer
     eff_bounds = fixed_bounds
-    pos, rad, scalars, palette, scalar_range = _surf_atom_arrays_and_scalars(
-        graph, cfg, params, cache=cache, legend=legend
-    )
-    if len(pos) == 0:
+    sa = _surf_atom_arrays_and_scalars(graph, cfg, params, cache=cache, legend=legend)
+    if len(sa.positions) == 0:
         return
     if is_protein_surf and eff_bounds is None and cfg.protein_focus:
-        from xyzrender.protein_scene import protein_focus_surf_bounds
-
         eff_bounds = protein_focus_surf_bounds(graph, cfg)
     eff_op = (
         params.opacity
@@ -454,8 +625,8 @@ def compute_surf_surface(
         else (DEFAULT_PROTEIN_SURF_OPACITY if is_protein_surf else effective_surface_opacity(cfg))
     )
     ms = build_molecular_surface(
-        pos,
-        rad,
+        sa.positions,
+        sa.radii,
         color=params.color,
         probe_radius=params.probe,
         surface_style=cfg.surface_style,
@@ -464,9 +635,11 @@ def compute_surf_surface(
         opacity=min(1.0, eff_op),
         grid_res=150 if fixed_bounds is None else 120,
         fixed_bounds=eff_bounds,
-        atom_scalars=scalars,
-        palette=palette,
-        scalar_range=scalar_range,
+        atom_scalars=sa.scalars,
+        atom_groups=sa.atom_groups,
+        group_colors=sa.group_colors,
+        palette=sa.palette,
+        scalar_range=sa.scalar_range,
         outline_width=params.outline_width,
         outline_color=resolve_color(params.outline_color) if params.outline_color else "",
         layer=params.layer or ("back" if is_protein_surf else DEFAULT_SURF_LAYER),
@@ -491,11 +664,8 @@ def compute_void_surface(
         vol = cache["cavity_vol"]
     else:
         if cfg.protein_data is not None and params.include_polymer:
-            from xyzrender.protein_scene import protein_surf_arrays
-
-            pos, rad, _, _, _ = protein_surf_arrays(
-                cfg, mode=None, cache=cache, graph=graph, extra_indices=params.indices
-            )
+            sa = protein_surf_arrays(cfg, mode=None, cache=cache, graph=graph, extra_indices=params.indices)
+            pos, rad = sa.positions, sa.radii
         else:
             _, pos, rad = surface_atom_arrays(graph, params.indices)
         # Store the cached cavity volume in source space so project_cavity_surface(vol, pose) never double-rotates.
@@ -586,8 +756,8 @@ def recompute_surface(
     """
     if isinstance(surface.params, SurfParams):
         if "surf_atoms" not in cache:
-            pos, rad, _, _, _ = _surf_atom_arrays_and_scalars(graph, cfg, surface.params, cache=cache, legend=legend)
-            cache["surf_atoms"] = (pos, rad)
+            sa = _surf_atom_arrays_and_scalars(graph, cfg, surface.params, cache=cache, legend=legend)
+            cache["surf_atoms"] = (sa.positions, sa.radii)
         if not prime_only:
             compute_surf_surface(
                 graph, cfg, surface.params, cache=cache, fixed_bounds=cache.get("fixed_bounds"), legend=legend

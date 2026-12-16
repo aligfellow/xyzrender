@@ -892,13 +892,10 @@ def load_multi_pose_sources(
     """
     ext = path.suffix.lower()
     if ext == ".sdf":
-        import re
+        from xyzrender.parsers import parse_sdf_all
 
-        from xyzrender.parsers import _parse_mol_block
-
-        text = path.read_text(encoding="utf-8", errors="replace")
-        records = [r for r in re.split(r"^\$\$\$\$$", text, flags=re.MULTILINE) if r.strip()]
-        if not records:
+        mols = parse_sdf_all(path)
+        if not mols:
             return None
         return [
             SourceInput(
@@ -906,7 +903,7 @@ def load_multi_pose_sources(
                 charge=charge if charge != 0 else data.charge,
                 multiplicity=multiplicity,
             )
-            for data in (_parse_mol_block(rec.splitlines()) for rec in records)
+            for data in mols
         ]
     if ext == ".xyz":
         with open(path) as f:

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from xyzrender.cube import CubeData
-    from xyzrender.protein_scene import ProteinOptions
+    from xyzrender.protein_io import ProteinData
     from xyzrender.types import VectorArrow, VoidParams
 
 from xyzrender.align import (
@@ -84,6 +84,7 @@ class OverlayOptions:
     opacity: float | None = None
     align_atoms: str | list[int] | None = None
     explicit_align: bool = False
+    show_ligands: bool = True
 
 
 @dataclass(frozen=True)
@@ -332,7 +333,6 @@ def _finish_scene(
     cell: CellOptions | None = None,
     overlay: OverlayOptions | None = None,
     hull: HullOptions | None = None,
-    protein: ProteinOptions | None = None,
 ) -> PreparedScene:
     """Own one feature order for static projection and fixed-scene animation.
 
@@ -352,9 +352,9 @@ def _finish_scene(
         raise ValueError("supercell requires an input with a unit cell (lattice).")
     rmol = mol
     if rmol.protein is not None:
-        from xyzrender.protein_scene import ProteinOptions, apply_protein_workflow
+        from xyzrender.protein_scene import apply_protein_workflow
 
-        rmol = apply_protein_workflow(rmol, cfg, protein or ProteinOptions(), has_overlay=overlay.overlay is not None)
+        rmol = apply_protein_workflow(rmol, cfg, has_overlay=overlay.overlay is not None)
     elif detect_nci:
         _redetect_nci(rmol, detect_nci)
     if ref is not None:
@@ -400,7 +400,7 @@ def _finish_scene(
             overlay_opacity=overlay.opacity,
             align_atoms=overlay.align_atoms,
             has_surfaces=surface_active,
-            show_ligands=protein.show_ligands if protein is not None else True,
+            show_ligands=overlay.show_ligands,
             explicit_align=overlay.explicit_align,
         )
     _apply_hull_pore_workflow(
@@ -1026,6 +1026,7 @@ def _apply_highlight(
     graph: "nx.Graph",
     mapping: Mapping[int, int] | None,
     highlight: "str | list[int] | list[list[int] | str] | list[tuple] | None" = None,
+    protein: "ProteinData | None" = None,
 ) -> None:
     """Apply highlight atom coloring to *cfg* (mutates in place).
 
@@ -1079,9 +1080,25 @@ def _apply_highlight(
         return
 
     seen: set[int] = set()
+    seen_res: set[tuple[str, int, str]] = set()
     auto_idx = 0
     for atoms_spec, color_spec in raw_groups:
-        indices = resolve_source_indices(atoms_spec, graph, what="highlight", mapping=mapping)
+        res_keys: frozenset[tuple[str, int, str]] = frozenset()
+        prot_hl = None
+        if isinstance(atoms_spec, str) and protein is not None:
+            from xyzrender.protein_scene import resolve_protein_highlight
+
+            prot_hl = resolve_protein_highlight(atoms_spec, protein, graph)
+        if prot_hl is not None:
+            res_keys, indices = prot_hl
+            res_overlap = seen_res & res_keys
+            if res_overlap:
+                examples_r = ", ".join(f"{ch}:{num}{ic}" for ch, num, ic in sorted(res_overlap)[:5])
+                msg = f"residue(s) {examples_r} appear in multiple highlight groups"
+                raise ValueError(msg)
+            seen_res.update(res_keys)
+        else:
+            indices = resolve_source_indices(atoms_spec, graph, what="highlight", mapping=mapping)
 
         overlap = seen & set(indices)
         if overlap:
@@ -1096,7 +1113,7 @@ def _apply_highlight(
             color = resolve_color(palette[auto_idx % len(palette)])
             auto_idx += 1
 
-        groups.append(HighlightGroup(indices=indices, color=color))
+        groups.append(HighlightGroup(indices=indices, color=color, residue_keys=res_keys))
 
     cfg.highlight_groups = groups
 
@@ -1289,7 +1306,7 @@ def _prepare_source_style(
     if atom_opacity is not None:
         cfg.atom_opacity = _resolve_atom_opacity(atom_opacity, graph, mapping=mapping)
 
-    _apply_highlight(cfg, highlight=highlight, graph=graph, mapping=mapping)
+    _apply_highlight(cfg, highlight=highlight, graph=graph, mapping=mapping, protein=mol.protein)
     _apply_style_regions(cfg, graph, regions=regions, mapping=mapping)
     if mol.ensemble is not None or mol.cell_data is not None:
         if mol.cell_data is not None and bo:
@@ -1719,7 +1736,7 @@ def _apply_overlay(
         protein=(cfg.protein_data or rmol.protein) if rmol.protein is not None else None,
     )
     if rmol.protein is not None:
-        out._protein_pose = cfg.protein_pose
+        out.protein_pose = cfg.protein_pose
     return out
 
 

@@ -22,6 +22,7 @@ from xyzrender.contours import (
     depth_crease_jump,
     extract_depth_creases,
     extract_elevation_contours,
+    extract_neutral_shade_bands,
     extract_scalar_and_shade,
     extract_shaded_bands,
     extrapolate_outside_mask,
@@ -39,6 +40,8 @@ from xyzrender.cube import BOHR_TO_ANG, CubeData, edt_3d, gaussian_blur_3d, prep
 from xyzrender.raycast import raycast_cube_isosurface, square_ray_grid
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from xyzrender.types import RenderConfig
 
 logger = logging.getLogger(__name__)
@@ -54,6 +57,7 @@ class _SphereProjection25D:
     z_raw: np.ndarray
     normals: np.ndarray
     scalars: np.ndarray | None
+    groups: np.ndarray | None = None
 
 
 @dataclass
@@ -77,6 +81,7 @@ class MolecularSurface:
     outline_color: str = ""
     # Depth placement: "front" (drawn after atoms), "back" (behind atoms), "interleaved" (at z_depth)
     layer: str = "front"
+    categorical_prop: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,7 @@ def _project_25d_spheres(
     grid_res: int = 160,
     fixed_bounds: tuple[float, float, float, float] | None = None,
     atom_scalars: np.ndarray | None = None,
+    atom_groups: np.ndarray | None = None,
 ) -> _SphereProjection25D:
     """Fast vectorized 2.5D smoothed solvent-excluded depth + normal projection.
 
@@ -133,6 +139,7 @@ def _project_25d_spheres(
     want_scalars = atom_scalars is not None
     scalar_num = np.zeros((grid_res, grid_res), dtype=np.float32) if want_scalars else None
     scalar_wt = np.zeros((grid_res, grid_res), dtype=np.float32) if want_scalars else None
+    group_buf = np.full((grid_res, grid_res), -1, dtype=np.int16) if atom_groups is not None else None
 
     aa_width = np.float32(max(cell, 0.15))
     min_grid_r = np.float32(0.75 * cell)
@@ -191,11 +198,15 @@ def _project_25d_spheres(
                     p_num[rescale] *= factor
                     p_wt[rescale] *= factor
                 patch_z[closer] = z_local[closer]
+                if group_buf is not None and atom_groups is not None:
+                    group_buf[r0:r1, c0:c1][closer] = np.int16(atom_groups[idx])
             w_in = np.exp(decay_k * np.maximum(patch_z[inside] - z_local[inside], zero32))
             p_num[inside] += w_in * sc_val
             p_wt[inside] += w_in
         elif closer.any():
             patch_z[closer] = z_local[closer]
+            if group_buf is not None and atom_groups is not None:
+                group_buf[r0:r1, c0:c1][closer] = np.int16(atom_groups[idx])
         if not fully_occluded:
             soft = np.clip((r_cov - np.sqrt(d2)) / aa_width + np.float32(0.5), zero32, np.float32(1.0))
             np.maximum(patch_occ, soft, out=patch_occ)
@@ -249,6 +260,7 @@ def _project_25d_spheres(
         z_raw=z_raw,
         normals=normals,
         scalars=scalar_smooth,
+        groups=group_buf,
     )
 
 
@@ -266,6 +278,8 @@ def build_molecular_surface(
     grid_res: int = 150,
     fixed_bounds: tuple[float, float, float, float] | None = None,
     atom_scalars: np.ndarray | None = None,
+    atom_groups: np.ndarray | None = None,
+    group_colors: Sequence[str] | None = None,
     palette: str = "vik",
     scalar_range: tuple[float, float] | None = None,
     outline_width: float | None = None,
@@ -293,6 +307,11 @@ def build_molecular_surface(
         sc_arr = np.asarray(atom_scalars, dtype=float)
         if sc_arr.ndim != 1 or len(sc_arr) != len(pos):
             raise ValueError(f"atom_scalars length ({len(sc_arr)}) must match positions length ({len(pos)})")
+    grp_arr: np.ndarray | None = None
+    if atom_groups is not None:
+        grp_arr = np.asarray(atom_groups, dtype=np.int16)
+        if grp_arr.ndim != 1 or len(grp_arr) != len(pos):
+            raise ValueError(f"atom_groups length ({len(grp_arr)}) must match positions length ({len(pos)})")
 
     proj = _project_25d_spheres(
         pos,
@@ -302,6 +321,7 @@ def build_molecular_surface(
         grid_res=grid_res,
         fixed_bounds=fixed_bounds,
         atom_scalars=atom_scalars,
+        atom_groups=grp_arr,
     )
     x_min, x_max, y_min, y_max = proj.bounds
     iso = 0.44
@@ -337,7 +357,34 @@ def build_molecular_surface(
     light_field = half_lambert_field(nrm_c, mask, extrap_sigma=1.4, blur_sigma=0.9) if want_shade else None
     lobe = LobeContour2D(loops=outer_loops, phase="pos", z_depth=z_mean)
 
-    if sc_c is not None:
+    if proj.groups is not None and group_colors:
+        # Categorical front-owner surface colouring (e.g. --surf-color chain) — zero inter-group colour bleeding
+        grp_c = crop.slice_of(proj.groups)
+        resolved_gc = [resolve_color(c) for c in group_colors]
+        valid_g = grp_c[mask]
+        valid_g = valid_g[valid_g >= 0]
+        if valid_g.size > 0:
+            uniq_g, cnt_g = np.unique(valid_g, return_counts=True)
+            order = [int(uniq_g[i]) for i in np.argsort(-cnt_g)]
+            lobe.prop_base_color = resolved_gc[order[0] % len(resolved_gc)]
+            for g_id in order[1:]:
+                g_field = gaussian_blur_2d((grp_c == g_id).astype(np.float32), 0.7)
+                g_loops = pad_and_contour(g_field, 0.5, crop, min_perimeter=6.0, spacing=2.4, adaptive_tol=0.20)
+                if g_loops:
+                    lobe.prop_bands.append((g_loops, resolved_gc[g_id % len(resolved_gc)]))
+            if light_field is not None:
+                lobe.shadow_bands, lobe.highlight_bands = extract_neutral_shade_bands(
+                    light_field,
+                    mask,
+                    crop,
+                    surface_style=surface_style,
+                    surface_gradient_strength=surface_gradient_strength,
+                    min_perimeter=7.0,
+                    spacing=3.8,
+                )
+        else:
+            lobe.prop_base_color = resolve_color(color)
+    elif sc_c is not None:
         # Property-coloured surface (hydrophobicity / charge / B-factor)
         sc_vals = sc_c[mask]
         if scalar_range is not None:
@@ -425,6 +472,7 @@ def build_molecular_surface(
         outline_width=outline_width,
         outline_color=outline_color,
         layer=layer,
+        categorical_prop=grp_arr is not None,
     )
 
 
@@ -993,6 +1041,7 @@ def molecular_surface_svg(
             outline_width=out_w,
             outline_color=out_col,
             crease_lines=lobe.crease_lines,
+            stroke_prop_bands=(surf.surface_style == "creased" and surf.categorical_prop),
         )
 
     # Single-colour surface delegates directly to contours.render_lobe_svg

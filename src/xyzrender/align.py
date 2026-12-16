@@ -628,10 +628,7 @@ def prepare_view(
     if cfg.protein_data is not None:
         if not requested:
             return None
-        from xyzrender.protein_scene import protein_pca_pose
-
-        pose = protein_pca_pose(
-            cfg.protein_data,
+        pose = cfg.protein_data.pca_pose(
             mol.graph,
             cfg.protein_pose,
             use_focus=bool(cfg.protein_focus),

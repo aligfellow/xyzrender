@@ -20,13 +20,13 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import networkx as nx
 import numpy as np
 from xyzgraph import DATA, build_graph
 
-from xyzrender.parsers import _pdb_element_from_name
+from xyzrender.parsers import pdb_element_from_name
 
 if TYPE_CHECKING:
     import os
@@ -149,7 +149,7 @@ BACKBONE_ATOMS: frozenset[str] = frozenset({"N", "CA", "C", "O", "OXT"})
 
 # Standard heavy-atom covalent bonds (atom1, atom2, bond_order) per amino acid.
 # Backbone N-CA-C=O is shared; per-residue entries list sidechain bonds from CA outward.
-_BB_BONDS: tuple[tuple[str, str, float], ...] = (
+BACKBONE_BONDS: tuple[tuple[str, str, float], ...] = (
     ("N", "CA", 1.0),
     ("CA", "C", 1.0),
     ("C", "O", 2.0),
@@ -368,6 +368,29 @@ class WaterAtom:
     position: np.ndarray  # (3,) Å
 
 
+class PocketLabel(NamedTuple):
+    """3D-anchored residue callout label for a pocket side chain."""
+
+    position: np.ndarray
+    text: str
+    key: tuple[str, int, str]
+
+
+class _AtomRecord(NamedTuple):
+    """Normalized PDB/mmCIF ATOM or HETATM record prior to macromolecule assembly."""
+
+    rec: str
+    aname: str
+    resname: str
+    chain: str
+    resseq: int
+    icode: str
+    coord: np.ndarray
+    elem: str
+    bfactor: float
+    serial: str
+
+
 @dataclass
 class ProteinData:
     """Parsed protein macromolecule attached to :class:`~xyzrender.types.Molecule`."""
@@ -379,8 +402,7 @@ class ProteinData:
     waters: list[WaterAtom] = field(default_factory=list)
     has_header_ss: bool = False
     # Optional annotations populated during protein graph assembly
-    pocket_labels: list[tuple[np.ndarray, str]] = field(default_factory=list)
-    _pocket_label_keys: tuple[tuple[str, int, str], ...] = ()
+    pocket_labels: list[PocketLabel] = field(default_factory=list)
     ligand_nodes: tuple[int, ...] = ()
     sidechain_nodes: tuple[int, ...] = ()
     focus_nodes: tuple[int, ...] = ()
@@ -408,17 +430,23 @@ class ProteinData:
         self,
         prop: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Return flat polymer ``(pos, vdw, scalars)`` arrays for ``--surf``.
+        """Return flat polymer ``(pos, vdw, values)`` arrays for ``--surf``.
 
-        When *prop* is ``None``, no scalar array is allocated (plain uniform surface).
-        Supported property mode: ``"hydrophobicity"`` (Kyte-Doolittle 1982).
+        When *prop* is ``None``, no per-atom value array is allocated.
+        Supported property modes: ``"hydrophobicity"`` (Kyte-Doolittle 1982)
+        and ``"chain"`` (0-based integer chain index).
         """
         pos_l: list[np.ndarray] = []
         rad_l: list[float] = []
         val_l: list[float] | None = [] if prop is not None else None
-        for res_list in self.chains.values():
+        for ci, res_list in enumerate(self.chains.values()):
             for r in res_list:
-                s_val = HYDROPHOBICITY.get(r.resname, 0.0) if prop == "hydrophobicity" else 0.0
+                if prop == "hydrophobicity":
+                    s_val = HYDROPHOBICITY.get(r.resname, 0.0)
+                elif prop == "chain":
+                    s_val = float(ci)
+                else:
+                    s_val = 0.0
                 for aname, coord in r.atoms.items():
                     elem = r.elements.get(aname, "C")
                     pos_l.append(coord)
@@ -433,6 +461,43 @@ class ProteinData:
             np.array(rad_l, dtype=float),
             np.array(val_l, dtype=float) if val_l is not None else None,
         )
+
+    def pca_pose(
+        self,
+        graph: nx.Graph,
+        current_pose: RigidTransform | None,
+        *,
+        use_focus: bool = True,
+        tilt_degrees: float | None = None,
+    ) -> RigidTransform | None:
+        """Compute a PCA camera pose (ligand-focused facing +Z when requested, else C-alpha)."""
+        from xyzrender.utils import RigidTransform, axis_angle_matrix, pca_transform
+
+        ca_pts = transform_protein_points(self.all_ca_positions(), current_pose)
+        fit_pts = np.zeros((0, 3), dtype=float)
+        using_focus = False
+        focus_ids = self.focus_ligand_nodes or self.active_focus_nodes()
+        if use_focus and focus_ids:
+            lig_pts = np.array(
+                [graph.nodes[n]["position"] for n in focus_ids if n in graph],
+                dtype=float,
+            )
+            if len(lig_pts) >= 3:
+                fit_pts = lig_pts
+                using_focus = True
+        if len(fit_pts) < 3:
+            fit_pts = ca_pts
+        if len(fit_pts) < 3:
+            return None
+        pose = pca_transform(fit_pts)
+        if using_focus and len(ca_pts) > 0:
+            if float(pose.points(ca_pts)[:, 2].mean()) > 0.0:
+                flip_y = axis_angle_matrix(np.array([0.0, 1.0, 0.0]), 180.0)
+                pose = RigidTransform(flip_y @ pose.rotation, pose.source_center, pose.target_center)
+        if tilt_degrees is not None:
+            tilt = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
+            pose = RigidTransform(tilt @ pose.rotation, pose.source_center, pose.target_center)
+        return pose
 
 
 def align_protein_overlay(
@@ -1058,10 +1123,21 @@ class _AltLocFilter:
         self._blank_atoms: dict[tuple[str, str, int, str, str], set[str]] = {}
         self._alt_atoms: dict[tuple[str, str, int, str, str], set[str]] = {}
 
-    def accept(self, rec: str, chain: str, resseq: int, icode: str, resname: str, aname: str, alt: str) -> bool:
+    def accept(
+        self,
+        rec: str,
+        chain: str,
+        resseq: int,
+        icode: str,
+        resname: str,
+        aname: str,
+        alt: str,
+        *,
+        is_modres: bool = False,
+    ) -> bool:
         key = (
             ("POLY", chain, resseq, icode, "")
-            if _is_polymer_record(rec, resname)
+            if (_is_polymer_record(rec, resname) or is_modres)
             else (rec, chain, resseq, icode, resname)
         )
         if not alt:
@@ -1080,9 +1156,10 @@ class _AltLocFilter:
 
 def _assemble_protein(
     name: str,
-    records: list[tuple[str, str, str, str, int, str, np.ndarray, str, float, str]],
+    records: list[_AtomRecord],
     ss_ranges: list[tuple[str, int, int, str]],
     conect_map: dict[int, list[int]],
+    modres_keys: set[tuple[str, int, str, str]] | None = None,
 ) -> ProteinData:
     res_map: dict[tuple[str, int, str], Residue] = {}
     chain_order: list[str] = []
@@ -1091,29 +1168,35 @@ def _assemble_protein(
     ions: list[IonAtom] = []
     waters: list[WaterAtom] = []
 
-    for rec, aname, resname, chain, resseq, icode, coord, elem, bf, serial_str in records:
-        serial = int(serial_str) if serial_str.isdigit() else -1
-        if resname in WATER_NAMES:
-            if elem == "O" or aname in ("O", "OW", "OH2"):
-                waters.append(WaterAtom(chain=chain, resseq=resseq, position=coord))
+    for r in records:
+        serial = int(r.serial) if r.serial.isdigit() else -1
+        if r.resname in WATER_NAMES:
+            if r.elem == "O" or r.aname in ("O", "OW", "OH2"):
+                waters.append(WaterAtom(chain=r.chain, resseq=r.resseq, position=r.coord))
             continue
-        if _is_polymer_record(rec, resname):
-            key = (chain, resseq, icode)
+        if _is_polymer_record(r.rec, r.resname) or (
+            modres_keys is not None and (r.chain, r.resseq, r.icode, r.resname) in modres_keys
+        ):
+            key = (r.chain, r.resseq, r.icode)
             if key not in res_map:
-                res_map[key] = Residue(chain=chain, resseq=resseq, resname=resname, icode=icode, bfactor=bf)
-                if chain not in res_order:
-                    chain_order.append(chain)
-                    res_order[chain] = []
-                res_order[chain].append(key)
+                res_map[key] = Residue(
+                    chain=r.chain, resseq=r.resseq, resname=r.resname, icode=r.icode, bfactor=r.bfactor
+                )
+                if r.chain not in res_order:
+                    chain_order.append(r.chain)
+                    res_order[r.chain] = []
+                res_order[r.chain].append(key)
             res = res_map[key]
-            if aname not in res.atoms:
-                res.atoms[aname] = coord
-                res.elements[aname] = elem
-                if aname == "CA":
-                    res.bfactor = bf
+            if r.aname not in res.atoms:
+                res.atoms[r.aname] = r.coord
+                res.elements[r.aname] = r.elem
+                if r.aname == "CA":
+                    res.bfactor = r.bfactor
             continue
-        if rec == "HETATM":
-            lig_groups.setdefault((chain, resseq, icode, resname), []).append((serial, aname, elem, coord))
+        if r.rec == "HETATM":
+            lig_groups.setdefault((r.chain, r.resseq, r.icode, r.resname), []).append(
+                (serial, r.aname, r.elem, r.coord)
+            )
 
     chains: dict[str, list[Residue]] = {}
     for ch in chain_order:
@@ -1170,10 +1253,10 @@ def _assemble_protein(
 
 def _parse_mmcif_records(
     p: Path,
-) -> tuple[list[tuple[str, str, str, str, int, str, np.ndarray, str, float, str]], list[tuple[str, int, int, str]]]:
+) -> tuple[list[_AtomRecord], list[tuple[str, int, int, str]]]:
     ss_ranges: list[tuple[str, int, int, str]] = []
     single_ss: dict[str, dict[str, str]] = {"_struct_conf": {}, "_struct_sheet_range": {}}
-    records: list[tuple[str, str, str, str, int, str, np.ndarray, str, float, str]] = []
+    records: list[_AtomRecord] = []
 
     def _d_val(d: dict[str, str], *keys: str, default: str = "") -> str:
         for k in keys:
@@ -1272,8 +1355,8 @@ def _parse_mmcif_records(
                         else:
                             is_poly_atom = rec == "ATOM" or resname in STANDARD_AA
                             padded_name = f" {aname}" if (is_poly_atom and aname != "SE") else aname
-                            elem = _pdb_element_from_name(padded_name, is_hetatm=(rec == "HETATM"))
-                        records.append((rec, aname, resname, chain, resseq, icode, coord, elem, bf, ""))
+                            elem = pdb_element_from_name(padded_name, is_hetatm=(rec == "HETATM"))
+                        records.append(_AtomRecord(rec, aname, resname, chain, resseq, icode, coord, elem, bf, ""))
                     continue
                 if cat in ("_struct_conf", "_struct_sheet_range"):
                     sub_cols = [c.split(".", 1)[1] if "." in c else c for c in loop_cols]
@@ -1297,29 +1380,24 @@ def _parse_mmcif_records(
     return records, ss_ranges
 
 
-def _load_mmcif(p: Path) -> ProteinData:
-    records, ss_ranges = _parse_mmcif_records(p)
-    return _assemble_protein(p.stem, records, ss_ranges, conect_map={})
-
-
 def load_mmcif_atoms(path: str | os.PathLike) -> list[tuple[str, tuple[float, float, float]]]:
     """Parse all Cartesian ``_atom_site`` atoms from an mmCIF file for atomistic rendering."""
     records, _ = _parse_mmcif_records(Path(path))
-    return [
-        (elem, (float(coord[0]), float(coord[1]), float(coord[2]))) for _, _, _, _, _, _, coord, elem, _, _ in records
-    ]
+    return [(r.elem, (float(r.coord[0]), float(r.coord[1]), float(r.coord[2]))) for r in records]
 
 
 def load_protein(path: str | os.PathLike) -> ProteinData:
     """Parse a PDB or mmCIF protein structure into :class:`ProteinData`."""
     p = Path(path)
     if p.suffix.lower() in (".cif", ".mmcif"):
-        return _load_mmcif(p)
+        records, ss_ranges = _parse_mmcif_records(p)
+        return _assemble_protein(p.stem, records, ss_ranges, conect_map={})
 
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     ss_ranges: list[tuple[str, int, int, str]] = []
     conect_map: dict[int, list[int]] = {}
-    records: list[tuple[str, str, str, str, int, str, np.ndarray, str, float, str]] = []
+    modres_keys: set[tuple[str, int, str, str]] = set()
+    records: list[_AtomRecord] = []
 
     in_model = False
     model_done = False
@@ -1348,6 +1426,16 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
                 ss_ranges.append((ch, int(ln[22:26]), int(ln[33:37]), "E"))
             except ValueError:
                 pass
+        elif rec == "MODRES" and len(ln) >= 27:
+            ch = ln[16:17].strip() or "A"
+            m_res = ln[12:15].strip().upper()
+            std_res = ln[24:27].strip().upper()
+            ic = ln[22:23].strip()
+            if std_res in STANDARD_AA and m_res:
+                try:
+                    modres_keys.add((ch, int(ln[18:22]), ic, m_res))
+                except ValueError:
+                    pass
         elif rec == "CONECT" and len(ln) >= 16:
             try:
                 s0 = int(ln[6:11])
@@ -1370,7 +1458,8 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
             if not np.all(np.isfinite(coord)):
                 continue
             seen_coord = True
-            if not alt_filter.accept(rec, chain, resseq, icode, resname, aname, alt):
+            is_modres = (chain, resseq, icode, resname) in modres_keys
+            if not alt_filter.accept(rec, chain, resseq, icode, resname, aname, alt, is_modres=is_modres):
                 continue
             bf = 0.0
             if len(ln) > 60:
@@ -1381,7 +1470,7 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
                 except ValueError:
                     pass
             raw_elem = ln[76:78].strip() if len(ln) > 76 else ""
-            elem = raw_elem.capitalize() if raw_elem else _pdb_element_from_name(raw_aname, is_hetatm=(rec == "HETATM"))
-            records.append((rec, aname, resname, chain, resseq, icode, coord, elem, bf, ln[6:11].strip()))
+            elem = raw_elem.capitalize() if raw_elem else pdb_element_from_name(raw_aname, is_hetatm=(rec == "HETATM"))
+            records.append(_AtomRecord(rec, aname, resname, chain, resseq, icode, coord, elem, bf, ln[6:11].strip()))
 
-    return _assemble_protein(p.stem, records, ss_ranges, conect_map)
+    return _assemble_protein(p.stem, records, ss_ranges, conect_map, modres_keys=modres_keys)

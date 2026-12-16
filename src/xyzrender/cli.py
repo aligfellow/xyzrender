@@ -625,7 +625,7 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         default=None,
         help=(
             "Protein colouring: auto (default: ss for 1 chain, chain for >=2), "
-            "ss, chain, rainbow, plddt, a continuous palette (viridis, batlow, roma, vik, …), "
+            "ss, chain, rainbow, plddt, bfactor, a continuous palette (viridis, batlow, roma, vik, …), "
             "a color name/hex, or comma-separated chain colors"
         ),
     )
@@ -635,11 +635,13 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         default=None,
         help="Protein ribbon opacity 0-1 (default: 1.0 full, auto 0.65 under --focus)",
     )
+    from xyzrender.types import DEFAULT_PROTEIN_OUTLINE_WIDTH
+
     prot_g.add_argument(
         "--protein-outline-width",
         type=float,
         nargs="?",
-        const=1.5,
+        const=DEFAULT_PROTEIN_OUTLINE_WIDTH,
         default=None,
         dest="protein_outline_width",
         help="Protein ribbon outline width in px (default: 1.5; bare = 1.5, 0 = off)",

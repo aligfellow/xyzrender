@@ -297,9 +297,8 @@ class Molecule:
     _trajectory_sources: tuple[SourceInput, ...] = field(default=(), init=False, repr=False, compare=False)
     _trajectory_reference_idx: int = field(default=0, init=False, repr=False, compare=False)
     _vibration: VibrationFrames | None = field(default=None, init=False, repr=False, compare=False)
-    _protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
-    _nci_detect: bool = field(default=False, init=False, repr=False, compare=False)
-    _nci_types: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
+    protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
+    protein_nci_types: frozenset[str] | None = field(default=frozenset(), init=False, repr=False, compare=False)
 
     @property
     def lattice(self) -> np.ndarray | None:
@@ -345,13 +344,13 @@ class Molecule:
             self.ensemble = moved
         pose.apply(self.graph, self.cell_data, positions=positions)
         if self.protein is not None:
-            self._protein_pose = self._protein_pose.then(pose) if self._protein_pose is not None else pose
+            self.protein_pose = self.protein_pose.then(pose) if self.protein_pose is not None else pose
         self._source_frame = source.moved(pose)
 
     def _surface_pose(self, cube: CubeData) -> RigidTransform:
         """Register an attached volume against the trusted physical source."""
         if self.protein is not None:
-            return self._protein_pose or RigidTransform(
+            return self.protein_pose or RigidTransform(
                 np.eye(3, dtype=float), np.zeros(3, dtype=float), np.zeros(3, dtype=float)
             )
         return self._source().volume_pose(cube)
@@ -382,12 +381,9 @@ class Molecule:
             return None
 
         if self.protein is not None:
-            from xyzrender.protein_scene import protein_pca_pose
-
-            pose = protein_pca_pose(
-                self.protein,
+            pose = self.protein.pca_pose(
                 self.graph,
-                self._protein_pose,
+                self.protein_pose,
                 use_focus=bool(self.protein.focus_ligand_nodes),
                 tilt_degrees=tilt_degrees,
             )
@@ -593,7 +589,8 @@ DEFAULT_NCI_ISOVALUE: float = 0.3
 DEFAULT_NCI_MODE: str = "mapped"
 DEFAULT_NCI_OPACITY: float = 0.9
 
-_DEFAULT_PROTEIN_OUTLINE_COLOR: str = "darkslategray"
+DEFAULT_PROTEIN_OUTLINE_COLOR: str = "darkslategray"
+DEFAULT_PROTEIN_OUTLINE_WIDTH: float = 1.5
 
 
 # ---------------------------------------------------------------------------
@@ -720,10 +717,11 @@ class NCIParams:
 
 @dataclass
 class HighlightGroup:
-    """A group of atoms to highlight with a specific color."""
+    """A group of atoms (and optionally protein residues) to highlight with a specific color."""
 
     indices: list[int]  # 0-indexed atom indices
     color: str  # resolved hex color
+    residue_keys: frozenset[tuple[str, int, str]] = frozenset()
     _index_set: set[int] = field(default_factory=set, repr=False, init=False)
 
     def __post_init__(self) -> None:
@@ -976,7 +974,7 @@ class RenderConfig:
     protein_colors: list[str] | None = None  # optional palette for ss (H, E, C) or chain cycling
     protein_opacity: float | None = None  # ribbon opacity (None = 1.0 full, auto-softens to 0.65 under --focus)
     protein_outline_width: float | None = None  # ribbon outline px (None = default 1.5, 0 = off)
-    protein_outline_color: str = _DEFAULT_PROTEIN_OUTLINE_COLOR  # ribbon outline color (independent of surface outline)
+    protein_outline_color: str = DEFAULT_PROTEIN_OUTLINE_COLOR  # ribbon outline color (independent of surface outline)
     protein_focus: str | None = None  # None (full protein) | "ligand" | specific resname e.g. "6IC"
     protein_pocket_labels: bool = False  # clean haloed residue labels on pocket side chains
     sidechain_blend: bool = True  # softly mute pocket/sidechain heteroatoms (50% toward ribbon colour)
