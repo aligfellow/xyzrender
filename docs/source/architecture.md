@@ -13,9 +13,9 @@ output then uses the selected model, including any later viewer edits.
 | `api.load` and `readers` | Raw input → canonical Angstrom geometry, resolved state/cell intent and an actual chemical reference. Readers parse, construct chemistry and bind source geometry to models. Declared analysis graphs retain their chemistry. |
 | `api.measure` and `measure._measure_graph` | Admitted graph + canonical modes → numeric result dict; the formatter only adds symbols, 1-based display labels and table text. |
 | `config.build_config` and `build_render_config` | Preset/mapping/typed base + explicit overrides → owned working config. Normalize incoming layers once; preserve omitted typed values and share read-only assets. |
-| `scene._prepare_source_style` | Actual primary model + raw requests → owned config, contextual defaults and bound primary-source indices. |
-| `scene._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
-| `scene._finish_scene` | Admitted model/config → one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
+| `api._prepare_style_and_protein` and `scene._prepare_source_style` | Actual primary model + raw config/option groups → single config load, protein graph assembly, owned `RenderConfig` preferences, contextual defaults and bound primary-source indices. |
+| `api._resolve_render_molecule` | Fixed-render input → owned working model, with source selection applied. Selection owns its result; otherwise this boundary copies the model. |
+| `scene._finish_scene` | Admitted model/config → `PreparedScene` with separated `RenderConfig` preferences and runtime `SceneState`, in one fixed-scene feature order: reference, annotations, composition, hulls, appearance, visibility and view. |
 | Dynamic GIF producers | Admitted frame sources → actual frame topology/contacts, followed by shared appearance and drawing conversion. |
 | `appearance.bind_appearance` | Scientific graph + config → display bond rules, manual pairs, concrete atom/bond appearance and scalar legend. |
 | `align` and `utils.RigidTransform` | Explicit view/motion → one transform for atom positions, cell origins/directions and attached geometry. |
@@ -72,8 +72,11 @@ The retained values describe different data, rather than successive validity fla
 |-------|----------------|
 | `types.SourceInput` | Canonical builder input and charge/spin, connectivity, cell and detection intent. |
 | `types.SourceFrame` | Full physical source atoms, current primary-node correspondence and known pose; filtering remaps correspondence without cropping the source. |
-| `types.PreparedScene` | Owned model/config/legend, retaining source and volume assets needed before projection. |
-| `renderer.DrawingScene` | Drawing graph/config/legend with scientific metadata removed from the graph. This is the terminal worker input. |
+| `types.PreparedScene` | Owned model, reusable `RenderConfig` preferences, scalar legend, and runtime `SceneState` needed before projection. |
+| `types.SceneState` | Per-render runtime geometry and computed surface/crystal/pore/protein payloads, kept separate from JSON-serializable `RenderConfig` preferences. |
+| `types.ElementStyle` | Frozen subset of atom/bond drawing scalars carried on bound `AtomAppearance`/`BondAppearance` records, keeping per-node/edge appearance decoupled from `RenderConfig` and `SceneState`. |
+| `types.SurfaceCache` | Typed operation-scoped cache shared across rotation GIF frames for refined cubes, active cells, lobe batches, cavity volumes, and frame bounds. |
+| `renderer.DrawingScene` | Drawing graph, `RenderConfig`, legend, and `SceneState` with scientific metadata removed from the graph. This is the terminal worker input. |
 | `BoundSurface` | Admitted scalar field, resolved parameters and known volume pose. |
 
 ## Trust and mutation
@@ -99,10 +102,10 @@ frame producers retain their own geometry ownership. This ownership boundary
 precedes style validation; an invalid request can therefore fail during copying
 before a later style error is reported.
 
-Raw SVG, rotation and diffuse entrypoints also own their working graph/config
+Raw SVG, rotation and diffuse entrypoints also own their working graph/config/state
 before applying a view. Callers that need changed coordinates should orient
-explicitly. `compute_*_surface` helpers intentionally store results on the
-supplied model/config.
+explicitly. `compute_*_surface` helpers populate an optional `SceneState` and return
+the computed surface object without mutating reusable `RenderConfig` preferences.
 Raw vibration/trajectory adapters admit their limited file/frame inputs through
 shared producers; they do not provide every API load or feature option.
 

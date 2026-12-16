@@ -1,15 +1,11 @@
-"""Library-callable surface builders.
+"""Internal surface orchestration and low-level surface builders.
 
-Each ``compute_*_surface()`` function handles the full surface pipeline:
-
-1. Apply PCA auto-orientation (if ``cfg.auto_orient`` is set) and resolve
-   the volume pose through the molecule-owned source binding.
-2. Build the 2-D surface contours / raster.
-3. Store the result on *cfg* (mutates in-place).
-
-These are the entry points for programmatic use (notebooks, scripts).
-The high-level API prepares the view before calling the internal contour
-consumers; these public entry points retain standalone view preparation.
+High-level callers render surfaces through :func:`xyzrender.render` and
+:func:`xyzrender.render_gif`.  The ``compute_*_surface()`` helpers in this
+module resolve standalone view orientation, project volumetric or molecular
+surfaces, populate an optional :class:`~xyzrender.types.SceneState`, and return
+the computed surface object without mutating reusable :class:`RenderConfig`
+preferences.
 """
 
 from __future__ import annotations

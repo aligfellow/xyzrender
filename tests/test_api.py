@@ -1589,3 +1589,67 @@ def test_greedy_nn_exact_parity_and_subcubic_on_translated_clouds():
     assert len(pr_big) == 400
     assert len(set(pm_big)) == 400
     assert np.isfinite(rmsd_big)
+
+
+def test_option_groups_scene_state_element_style_and_single_config_load(tmp_path, monkeypatch):
+    """Verify option-group parity, SceneState separation, ElementStyle decoupling, and single config load."""
+    import inspect
+    import json
+    from dataclasses import fields
+
+    from xyzrender import api, build_config, load, render
+    from xyzrender import config as cfg_mod
+    from xyzrender.appearance import bind_appearance, capture_hydrogen_visibility
+    from xyzrender.scene import CellOptions, HullOptions, ProteinOptions, StyleOptions, SurfaceOptions
+    from xyzrender.types import ATOM_APPEARANCE, BOND_APPEARANCE, ElementStyle, RenderConfig, SceneState
+
+    # 1. Option groups match render() and render_gif() parameter contracts exactly.
+    render_params = inspect.signature(api.render).parameters
+    gif_params = inspect.signature(api.render_gif).parameters
+    build_params = inspect.signature(build_config).parameters
+    for cls in (StyleOptions, ProteinOptions, SurfaceOptions, CellOptions):
+        for f in fields(cls):
+            assert f.name in render_params
+            assert f.name in gif_params
+            assert render_params[f.name].default == gif_params[f.name].default
+    assert set(StyleOptions().build_config_kwargs()) <= set(build_params)
+    # Smoke-test HullOptions.from_namespace against default parameter dicts.
+    default_ns = {name: p.default for name, p in render_params.items() if p.default is not inspect.Parameter.empty}
+    assert HullOptions.from_namespace(default_ns) == HullOptions()
+
+    # 2. Runtime SceneState fields do not exist on RenderConfig and are rejected in JSON presets.
+    state_names = {f.name for f in fields(SceneState)}
+    cfg_names = {f.name for f in fields(RenderConfig)}
+    assert state_names.isdisjoint(cfg_names)
+    for key in ("protein_data", "mo_contours", "cell_data", "mol_surfaces"):
+        with pytest.raises(ValueError, match="Unrecognized config key"):
+            build_config({key: None})
+
+    # 3. Bound graph appearance holds frozen ElementStyle rather than RenderConfig.
+    eth = load(STRUCTURES / "ethanol.xyz")
+    g = eth.graph.copy()
+    cfg_def = build_config("default")
+    capture_hydrogen_visibility(g, cfg_def)
+    bind_appearance(g, cfg_def)
+    atom_app = g.nodes[0][ATOM_APPEARANCE]
+    bond_app = next(iter(g.edges.values()))[BOND_APPEARANCE]
+    assert isinstance(atom_app.style, ElementStyle)
+    assert isinstance(bond_app.config, ElementStyle)
+
+    # 4. Rendering a protein with a JSON config file loads that file strictly once.
+    preset_path = tmp_path / "prot_preset.json"
+    preset_path.write_text(json.dumps({"protein_color": "steelblue", "protein_style": "cartoon"}))
+    load_calls = 0
+    orig_load = cfg_mod.load_config
+
+    def _counting_load(name_or_path, *, merge_defaults=True):
+        nonlocal load_calls
+        if isinstance(name_or_path, str) and name_or_path == str(preset_path):
+            load_calls += 1
+        return orig_load(name_or_path, merge_defaults=merge_defaults)
+
+    monkeypatch.setattr(cfg_mod, "load_config", _counting_load)
+    monkeypatch.setattr(api, "load_config", _counting_load)
+    svg = str(render(STRUCTURES / "7rpz.pdb", config=str(preset_path), canvas_size=200))
+    assert "<svg" in svg
+    assert load_calls == 1

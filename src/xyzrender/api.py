@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from xyzrender.mol_surface import CavityVolume3D
     from xyzrender.types import VectorArrow, VoidParams
 
-from xyzrender.config import SurfaceOverrides, load_config
+from xyzrender.config import load_config
 from xyzrender.readers import (
     _molecule_from_analysis,
     _molecule_from_source,
@@ -60,6 +60,9 @@ from xyzrender.scene import (
     CellOptions,
     HullOptions,
     OverlayOptions,
+    ProteinOptions,
+    StyleOptions,
+    SurfaceOptions,
     _apply_hull_pore_workflow,
     _apply_reference,
     _filter_molecule_atoms,
@@ -273,41 +276,93 @@ def _admit_and_finish_scene(
     )
 
 
+def _resolve_raw_config(
+    config: str | Mapping[str, Any] | RenderConfig,
+) -> RenderConfig | dict[str, Any]:
+    """Load preset/file config at most once for protein pre-resolution and style building."""
+    if isinstance(config, RenderConfig):
+        return config
+    return load_config(config, merge_defaults=False)
+
+
+def _prepare_style_and_protein(
+    mol: Molecule,
+    config: str | Mapping[str, Any] | RenderConfig,
+    *,
+    style: StyleOptions,
+    protein: ProteinOptions,
+    active_surfaces: tuple[str, ...],
+    no_cell: bool,
+    detect_nci: bool | str | list[str],
+    overlay_mols: list[Molecule] | None,
+    explicit_align: bool,
+    only: AtomSelector | list[AtomSelector] | None = None,
+    exclude: AtomSelector | list[AtomSelector] | None = None,
+    apply_atom_filter: bool = True,
+    normal_mode: bool = False,
+) -> tuple[Molecule, RenderConfig]:
+    """Resolve raw config once, build protein inputs, apply atom filters, and bind source style."""
+    from xyzrender.protein_scene import prepare_protein_inputs
+
+    raw_config: RenderConfig | Mapping[str, Any] = _resolve_raw_config(config) if isinstance(config, str) else config
+    mol, eff_focus = prepare_protein_inputs(
+        mol,
+        config=raw_config,
+        focus=protein.focus,
+        protein_style=style.protein_style,
+        pocket=protein.pocket,
+        sidechains=protein.sidechains,
+        ligand_color=protein.ligand_color,
+        pocket_waters=protein.pocket_waters,
+        show_ligands=protein.show_ligands,
+        detect_nci=detect_nci,
+        overlay_mols=overlay_mols,
+        explicit_align=explicit_align,
+    )
+    if apply_atom_filter and mol.protein is not None and (only is not None or exclude is not None):
+        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
+    cfg = _prepare_source_style(
+        raw_config,
+        mol,
+        style,
+        surface_modes=active_surfaces,
+        no_cell=no_cell,
+        normal_mode=normal_mode,
+        protein_focus=eff_focus,
+        protein_pocket_labels=protein.pocket_labels,
+        suppress_surface_opacity=overlay_mols is not None or mol.ensemble is not None,
+    )
+    if protein.focus is False:
+        cfg.protein_focus = None
+    return mol, cfg
+
+
 def _warn_ignored_surface_params(
+    surfaces: SurfaceOptions,
+    style: StyleOptions,
+    hull: HullOptions,
     *,
     has_cube_any: bool,
-    cube_color: object,
-    has_nci: bool,
-    nci_mode: str | None,
-    nci_cutoff: float | None,
-    hull: object,
-    hull_color: object,
-    hull_opacity: float | None,
-    hull_edge: bool | None,
-    has_surf: bool,
-    surf_color: str | None,
-    surf_probe: float | None,
-    surf_layer: str | None,
-    surf_opacity: float | None,
-    has_void: bool,
-    void_color: str | None,
-    void_probe: float | None,
-    void_opacity: float | None,
 ) -> None:
     """Emit consistent warnings when surface-specific kwargs are passed without their parent surface."""
-    if not has_cube_any and cube_color is not None:
+    if not has_cube_any and surfaces.cube_color is not None:
         logger.warning("cube_color ignored (no cube surface active)")
-    if not has_nci and nci_mode is not None:
+    if not surfaces.has_nci and surfaces.nci_mode is not None:
         logger.warning("nci_mode ignored (no NCI surface)")
-    if not has_nci and nci_cutoff is not None:
+    if not surfaces.has_nci and surfaces.nci_cutoff is not None:
         logger.warning("nci_cutoff ignored (no NCI surface)")
-    if hull is None and (hull_color is not None or hull_opacity is not None or hull_edge is not None):
+    if hull.hull is None and (hull.color is not None or hull.opacity is not None or hull.edge is not None):
         logger.warning("hull params ignored (hull not active)")
-    if not has_surf and (
-        surf_color is not None or surf_probe is not None or surf_layer is not None or surf_opacity is not None
+    if not surfaces.has_surf and (
+        style.surf_color is not None
+        or style.surf_probe is not None
+        or style.surf_layer is not None
+        or style.surf_opacity is not None
     ):
         logger.warning("surf params ignored (surf not active)")
-    if not has_void and (void_color is not None or void_probe is not None or void_opacity is not None):
+    if not surfaces.has_void and (
+        style.void_color is not None or style.void_probe is not None or style.void_opacity is not None
+    ):
         logger.warning("void params ignored (void not active)")
 
 
@@ -1508,142 +1563,35 @@ def render(
     SVGResult
         Wrapper around the SVG string.  Displays inline in Jupyter.
     """
-    from xyzrender.protein_scene import prepare_protein_inputs
+    ns = locals()
     from xyzrender.renderer import _paint_svg, drawing_scene
-    from xyzrender.surfaces import cube_supplies_density
 
     output_path = Path(output) if output is not None else None
     converter = _output_converter(output_path) if output_path is not None else None
+    style = StyleOptions.from_namespace(ns)
+    protein = ProteinOptions.from_namespace(ns)
+    surfaces = SurfaceOptions.from_namespace(ns)
+    cell_opts = CellOptions.from_namespace(ns)
+    hull_opts = HullOptions.from_namespace(ns)
+
     mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
-    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
-    has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
-    active_surfaces = tuple(
-        name
-        for name, active in (
-            ("cube", has_cube),
-            ("mo", mo),
-            ("dens", dens),
-            ("esp", esp is not None),
-            ("nci", nci is not None),
-        )
-        if active
-    )
+    active_surfaces = surfaces.active_cube_modes()
     has_surface = bool(active_surfaces)
     explicit_align = auto_align is True or align_atoms is not None
     overlay_mols = _admit_overlay_mols(mol, overlay, has_surfaces=has_surface)
-    mol, eff_focus = prepare_protein_inputs(
+    mol, cfg = _prepare_style_and_protein(
         mol,
-        config=config,
-        focus=focus,
-        protein_style=protein_style,
-        pocket=pocket,
-        sidechains=sidechains,
-        ligand_color=ligand_color,
-        pocket_waters=pocket_waters,
-        show_ligands=show_ligands,
+        config,
+        style=style,
+        protein=protein,
+        active_surfaces=active_surfaces,
+        no_cell=cell_opts.no_cell,
         detect_nci=detect_nci,
         overlay_mols=overlay_mols,
         explicit_align=explicit_align,
+        only=only,
+        exclude=exclude,
     )
-    if mol.protein is not None and (only is not None or exclude is not None):
-        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
-    cfg = _prepare_source_style(
-        config,
-        mol,
-        vector=vector,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        surface_modes=active_surfaces,
-        no_cell=no_cell,
-        cell_color=cell_color,
-        cell_width=cell_width,
-        ghost_opacity=ghost_opacity,
-        canvas_size=canvas_size,
-        atom_scale=atom_scale,
-        bond_width=bond_width,
-        atom_stroke_width=atom_stroke_width,
-        bond_color=bond_color,
-        bond_outline_color=bond_outline_color,
-        bond_outline_width=bond_outline_width,
-        ts_color=ts_color,
-        ts_element=ts_element,
-        ts_dash=ts_dash,
-        ts_width=ts_width,
-        nci_color=nci_color,
-        nci_element=nci_element,
-        nci_dash=nci_dash,
-        nci_width=nci_width,
-        background=background,
-        transparent=transparent,
-        gradient=gradient,
-        gradient_bands=gradient_bands,
-        hue_shift_factor=hue_shift_factor,
-        light_shift_factor=light_shift_factor,
-        saturation_shift_factor=saturation_shift_factor,
-        fog=fog,
-        fog_strength=fog_strength,
-        fog_color=fog_color,
-        label_font_size=label_font_size,
-        vdw_opacity=vdw_opacity,
-        vdw_scale=vdw_scale,
-        atom_gradient_strength=atom_gradient_strength,
-        bond_gradient_strength=bond_gradient_strength,
-        vdw_gradient_strength=vdw_gradient_strength,
-        hide_bonds=hide_bonds,
-        unbond=unbond,
-        bond=bond,
-        ts_bonds=ts_bonds,
-        nci_bonds=nci_bonds,
-        vdw=vdw,
-        idx=idx,
-        atom_opacity=atom_opacity,
-        cmap=cmap,
-        bond_cmap=bond_cmap,
-        cmap_range=cmap_range,
-        cmap_palette=cmap_palette,
-        cmap_symm=cmap_symm,
-        cbar=cbar,
-        mol_color=mol_color,
-        highlight=highlight,
-        regions=regions,
-        bond_color_by_element=bond_color_by_element,
-        bond_gradient=bond_gradient,
-        dof=dof,
-        dof_strength=dof_strength,
-        glow=glow,
-        glow_strength=glow_strength,
-        radius_scale=radius_scale,
-        surface_style=surface_style,
-        surface_bands=surface_bands,
-        surface_gradient_strength=surface_gradient_strength,
-        surface_outline_width=surface_outline_width,
-        surface_outline_color=surface_outline_color,
-        surf_color=surf_color,
-        surf_probe=surf_probe,
-        surf_layer=surf_layer,
-        surf_opacity=surf_opacity,
-        void_color=void_color,
-        void_probe=void_probe,
-        void_opacity=void_opacity,
-        protein_style=protein_style,
-        protein_color=protein_color,
-        protein_opacity=protein_opacity,
-        protein_outline_width=protein_outline_width,
-        protein_outline_color=protein_outline_color,
-        protein_pocket_labels=pocket_labels,
-        sidechain_blend=sidechain_blend,
-        protein_focus=eff_focus,
-        haptic=haptic,
-        hy=hy,
-        no_hy=no_hy,
-        bo=bo,
-        orient=orient,
-        overlay_config=overlay_config,
-        auto_align=auto_align,
-        opacity=None if (overlay_mols is not None or mol.ensemble is not None) else opacity,
-    )
-    if focus is False:
-        cfg.protein_focus = None
     scene = _admit_and_finish_scene(
         mol,
         cfg,
@@ -1655,77 +1603,32 @@ def render(
         stereo=stereo,
         stereo_style=stereo_style,
         has_surface=has_surface,
-        mo=mo,
+        mo=surfaces.mo,
         rot=rot,
         hide_metals=hide_metals,
-        cell=CellOptions(
-            no_cell=no_cell,
-            axes=axes,
-            axis=axis,
-            supercell=supercell,
-            ghosts=ghosts,
-            unwrap=unwrap,
-        ),
+        cell=cell_opts,
         overlay_mols=overlay_mols,
         overlay_color=overlay_color,
-        opacity=opacity,
+        opacity=style.opacity,
         align_atoms=align_atoms,
         explicit_align=explicit_align,
-        show_ligands=show_ligands,
-        hull=HullOptions(
-            hull=hull,
-            color=hull_color,
-            opacity=hull_opacity,
-            edge=hull_edge,
-            edge_width_ratio=hull_edge_width_ratio,
-            color_type=hull_color_type,
-            pore=pore,
-            pore_color=pore_color,
-            pore_opacity=pore_opacity,
-            ring_max_size=ring_max_size,
-            ring_min_size=ring_min_size,
-            face_planarity=face_planarity,
-        ),
+        show_ligands=protein.show_ligands,
+        hull=hull_opts,
     )
 
-    # --- Warn about ignored surface-specific params ---
-    _warn_ignored_surface_params(
-        has_cube_any=has_surface,
-        cube_color=cube_color,
-        has_nci=nci is not None,
-        nci_mode=nci_mode,
-        nci_cutoff=nci_cutoff,
-        hull=hull,
-        hull_color=hull_color,
-        hull_opacity=hull_opacity,
-        hull_edge=hull_edge,
-        has_surf=surf is not None and surf is not False,
-        surf_color=surf_color,
-        surf_probe=surf_probe,
-        surf_layer=surf_layer,
-        surf_opacity=surf_opacity,
-        has_void=void is not None and void is not False,
-        void_color=void_color,
-        void_probe=void_probe,
-        void_opacity=void_opacity,
-    )
+    _warn_ignored_surface_params(surfaces, style, hull_opts, has_cube_any=has_surface)
 
     _validate_and_compute_surfaces(
         scene,
-        cube=cube,
-        cube_map=cube_map,
-        mo=mo,
-        dens=dens,
-        esp=esp,
-        nci=nci,
-        surf=surf,
-        void=void,
-        overrides=SurfaceOverrides(
-            iso=iso,
-            cube_color=cube_color,
-            nci_mode=nci_mode,
-            nci_cutoff=nci_cutoff,
-        ),
+        cube=surfaces.cube,
+        cube_map=surfaces.cube_map,
+        mo=surfaces.mo,
+        dens=surfaces.dens,
+        esp=surfaces.esp,
+        nci=surfaces.nci,
+        surf=surfaces.surf,
+        void=surfaces.void,
+        overrides=surfaces.overrides(),
     )
 
     svg = _paint_svg(drawing_scene(scene.model.graph, scene.config, scene.legend, scene.state))
@@ -2034,6 +1937,7 @@ def render_gif(
     GIFResult
         Wrapper with path to the written GIF file.
     """
+    ns = locals()
     from xyzrender.gif import (
         _render_diffuse_gif,
         _render_rotation_gif,
@@ -2060,53 +1964,18 @@ def render_gif(
         diffuse_frames=diffuse_frames,
     )
 
-    from xyzrender.protein_scene import prepare_protein_inputs
-    from xyzrender.surfaces import cube_supplies_density
+    style = StyleOptions.from_namespace(ns)
+    protein = ProteinOptions.from_namespace(ns)
+    surfaces = SurfaceOptions.from_namespace(ns)
+    cell_opts = CellOptions.from_namespace(ns)
+    hull_opts = HullOptions.from_namespace(ns)
 
-    has_esp = esp is not None
-    has_nci = nci is not None
-    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
-    has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
-    has_surf = surf is not None and surf is not False
-    has_void = void is not None and void is not False
+    active_surfaces = surfaces.active_cube_modes()
+    gif_has_surface = bool(active_surfaces)
+    _warn_ignored_surface_params(surfaces, style, hull_opts, has_cube_any=gif_has_surface)
 
-    _warn_ignored_surface_params(
-        has_cube_any=bool(has_cube or mo or dens or has_esp or has_nci),
-        cube_color=cube_color,
-        has_nci=has_nci,
-        nci_mode=nci_mode,
-        nci_cutoff=nci_cutoff,
-        hull=hull,
-        hull_color=hull_color,
-        hull_opacity=hull_opacity,
-        hull_edge=hull_edge,
-        has_surf=has_surf,
-        surf_color=surf_color,
-        surf_probe=surf_probe,
-        surf_layer=surf_layer,
-        surf_opacity=surf_opacity,
-        has_void=has_void,
-        void_color=void_color,
-        void_probe=void_probe,
-        void_opacity=void_opacity,
-    )
-
-    if (has_cube or mo or dens or has_esp or has_nci or has_surf or has_void) and (
-        has_vibration or gif_trj or gif_diffuse
-    ):
-        active_surf = next(
-            name
-            for name, on in (
-                ("cube", has_cube),
-                ("mo", mo),
-                ("dens", dens),
-                ("esp", has_esp),
-                ("nci", has_nci),
-                ("surf", has_surf),
-                ("void", has_void),
-            )
-            if on
-        )
+    if (gif_has_surface or surfaces.has_surf or surfaces.has_void) and (has_vibration or gif_trj or gif_diffuse):
+        active_surf = active_surfaces[0] if active_surfaces else ("surf" if surfaces.has_surf else "void")
         active_gif = next(
             name
             for name, on in (
@@ -2124,7 +1993,7 @@ def render_gif(
         msg = "render_gif: overlay= is only supported with gif_rot"
         raise ValueError(msg)
 
-    if overlay is not None and (has_cube or mo or dens or has_esp or has_nci):
+    if overlay is not None and gif_has_surface:
         msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)"
         raise ValueError(msg)
 
@@ -2142,17 +2011,17 @@ def render_gif(
         logger.warning("vib_label has no effect without gif_ts or gif_vib")
 
     # Resolve input once; source-specific binding follows actual admission.
-    if isinstance(molecule, Molecule):
-        mol_path = None
-    else:
-        mol_path = Path(str(molecule))
+    mol_path = None if isinstance(molecule, Molecule) else Path(str(molecule))
     trajectory_sources = None
     trajectory_reference = None
+    raw_config: str | Mapping[str, Any] | RenderConfig = config
     if has_vibration:
-        # Read preset syntax before admission; contextual defaults/selectors
-        # still bind once below, against the actual generated reference.
-        config = config if isinstance(config, RenderConfig) else load_config(config, merge_defaults=False)
-        configured_pairs = config.ts_bonds if isinstance(config, RenderConfig) else config.get("ts_bonds", ())
+        # Read preset syntax once before admission; contextual defaults/selectors
+        # bind below against the actual generated reference.
+        raw_config = _resolve_raw_config(config)
+        configured_pairs = (
+            raw_config.ts_bonds if isinstance(raw_config, RenderConfig) else raw_config.get("ts_bonds", ())
+        )
         analyse = _needs_ts_detection(gif_ts, ts_bonds, configured_pairs)
         mode = gif_vib if gif_vib is not None else 0
         if isinstance(molecule, Molecule):
@@ -2230,131 +2099,25 @@ def render_gif(
 
     if gif_diffuse and mol.protein is not None:
         raise ValueError("render_gif: gif_diffuse is not supported for protein structures")
-    gif_has_surface = bool(has_cube or mo or dens or has_esp or has_nci)
     gif_explicit_align = auto_align is True or align_atoms is not None
     overlay_mols = (
         None if (has_vibration or gif_trj) else _admit_overlay_mols(mol, overlay, has_surfaces=gif_has_surface)
     )
-    mol, eff_focus = prepare_protein_inputs(
+    mol, cfg = _prepare_style_and_protein(
         mol,
-        config=config,
-        focus=focus,
-        protein_style=protein_style,
-        pocket=pocket,
-        sidechains=sidechains,
-        ligand_color=ligand_color,
-        pocket_waters=pocket_waters,
-        show_ligands=show_ligands,
+        raw_config,
+        style=style,
+        protein=protein,
+        active_surfaces=active_surfaces,
+        no_cell=cell_opts.no_cell,
         detect_nci=detect_nci,
         overlay_mols=overlay_mols,
         explicit_align=gif_explicit_align,
-    )
-    if not (has_vibration or gif_trj) and mol.protein is not None and (only is not None or exclude is not None):
-        mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
-
-    active_surfaces = tuple(
-        name
-        for name, active in (("cube", has_cube), ("mo", mo), ("dens", dens), ("esp", has_esp), ("nci", has_nci))
-        if active
-    )
-    cfg = _prepare_source_style(
-        config,
-        mol,
-        vector=vector,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        surface_modes=active_surfaces,
-        no_cell=no_cell,
-        cell_color=cell_color,
-        cell_width=cell_width,
-        ghost_opacity=ghost_opacity,
-        canvas_size=canvas_size,
-        atom_scale=atom_scale,
-        bond_width=bond_width,
-        atom_stroke_width=atom_stroke_width,
-        bond_color=bond_color,
-        bond_outline_color=bond_outline_color,
-        bond_outline_width=bond_outline_width,
-        ts_color=ts_color,
-        ts_element=ts_element,
-        ts_dash=ts_dash,
-        ts_width=ts_width,
-        nci_color=nci_color,
-        nci_element=nci_element,
-        nci_dash=nci_dash,
-        nci_width=nci_width,
-        background=background,
-        transparent=transparent,
-        gradient=gradient,
-        gradient_bands=gradient_bands,
-        hue_shift_factor=hue_shift_factor,
-        light_shift_factor=light_shift_factor,
-        saturation_shift_factor=saturation_shift_factor,
-        fog=fog,
-        fog_strength=fog_strength,
-        fog_color=fog_color,
-        label_font_size=label_font_size,
-        vdw_opacity=vdw_opacity,
-        vdw_scale=vdw_scale,
-        atom_gradient_strength=atom_gradient_strength,
-        bond_gradient_strength=bond_gradient_strength,
-        vdw_gradient_strength=vdw_gradient_strength,
-        hide_bonds=hide_bonds,
-        unbond=unbond,
-        bond=bond,
-        ts_bonds=ts_bonds,
-        nci_bonds=nci_bonds,
-        vdw=vdw,
-        idx=idx,
-        atom_opacity=atom_opacity,
-        cmap=cmap,
-        bond_cmap=bond_cmap,
-        cmap_range=cmap_range,
-        cmap_palette=cmap_palette,
-        cmap_symm=cmap_symm,
-        cbar=cbar,
-        mol_color=mol_color,
-        highlight=highlight,
-        regions=regions,
-        bond_color_by_element=bond_color_by_element,
-        bond_gradient=bond_gradient,
-        dof=dof,
-        dof_strength=dof_strength,
-        glow=glow,
-        glow_strength=glow_strength,
-        radius_scale=radius_scale,
-        surface_style=surface_style,
-        surface_bands=surface_bands,
-        surface_gradient_strength=surface_gradient_strength,
-        surface_outline_width=surface_outline_width,
-        surface_outline_color=surface_outline_color,
-        surf_color=surf_color,
-        surf_probe=surf_probe,
-        surf_layer=surf_layer,
-        surf_opacity=surf_opacity,
-        void_color=void_color,
-        void_probe=void_probe,
-        void_opacity=void_opacity,
-        protein_style=protein_style,
-        protein_color=protein_color,
-        protein_opacity=protein_opacity,
-        protein_outline_width=protein_outline_width,
-        protein_outline_color=protein_outline_color,
-        protein_pocket_labels=pocket_labels,
-        sidechain_blend=sidechain_blend,
-        protein_focus=eff_focus,
-        haptic=haptic,
-        hy=hy,
-        no_hy=no_hy,
-        bo=bo,
-        orient=orient,
-        overlay_config=overlay_config,
-        auto_align=auto_align,
-        opacity=None if (overlay_mols is not None or mol.ensemble is not None) else opacity,
+        only=only,
+        exclude=exclude,
+        apply_atom_filter=not (has_vibration or gif_trj),
         normal_mode=gif_vib is not None,
     )
-    if focus is False:
-        cfg.protein_focus = None
 
     if cfg.skeletal_style:
         raise ValueError("render_gif: skeletal_style is not supported with GIF rendering")
@@ -2481,37 +2244,17 @@ def render_gif(
         stereo=stereo,
         stereo_style=stereo_style,
         has_surface=gif_has_surface,
-        mo=mo,
+        mo=surfaces.mo,
         rot=rot,
         hide_metals=hide_metals,
-        cell=CellOptions(
-            no_cell=no_cell,
-            axes=axes,
-            axis=axis,
-            supercell=supercell,
-            ghosts=ghosts,
-            unwrap=unwrap,
-        ),
+        cell=cell_opts,
         overlay_mols=overlay_mols,
         overlay_color=overlay_color,
-        opacity=opacity,
+        opacity=style.opacity,
         align_atoms=align_atoms,
         explicit_align=gif_explicit_align,
-        show_ligands=show_ligands,
-        hull=HullOptions(
-            hull=hull,
-            color=hull_color,
-            opacity=hull_opacity,
-            edge=hull_edge,
-            edge_width_ratio=hull_edge_width_ratio,
-            color_type=hull_color_type,
-            pore=pore,
-            pore_color=pore_color,
-            pore_opacity=pore_opacity,
-            ring_max_size=ring_max_size,
-            ring_min_size=ring_min_size,
-            face_planarity=face_planarity,
-        ),
+        show_ligands=protein.show_ligands,
+        hull=hull_opts,
     )
 
     if gif_diffuse:
@@ -2550,32 +2293,27 @@ def render_gif(
     from xyzrender.surfaces import BoundSurface
 
     bound: list[BoundSurface] = []
-    if has_cube or mo or dens or has_esp or has_nci:
+    if gif_has_surface:
         from xyzrender.surfaces import resolve_cube_surface
 
         bound_cube = resolve_cube_surface(
             rmol,
             cfg,
-            SurfaceOverrides(
-                iso=iso,
-                cube_color=cube_color,
-                nci_mode=nci_mode,
-                nci_cutoff=nci_cutoff,
-            ),
-            cube=cube,
-            cube_map=cube_map,
-            mo=mo,
-            dens=dens,
-            esp=esp,
-            nci=nci,
+            surfaces.overrides(),
+            cube=surfaces.cube,
+            cube_map=surfaces.cube_map,
+            mo=surfaces.mo,
+            dens=surfaces.dens,
+            esp=surfaces.esp,
+            nci=surfaces.nci,
         )
         if bound_cube is not None:
             bound.append(bound_cube)
-    if has_surf or has_void:
+    if surfaces.has_surf or surfaces.has_void:
         from xyzrender.surfaces import bind_surface, build_mol_surface_params
 
         s_params, v_params = build_mol_surface_params(
-            cfg, rmol.graph, state=scene.state, surf=surf, void=void, has_cube=bool(bound)
+            cfg, rmol.graph, state=scene.state, surf=surfaces.surf, void=surfaces.void, has_cube=bool(bound)
         )
         for m_params in (s_params, v_params):
             if m_params is not None:

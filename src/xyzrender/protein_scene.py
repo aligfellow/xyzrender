@@ -689,9 +689,12 @@ def resolve_protein_pre_config(
             cfg_focus = config.protein_focus
             cfg_style = config.protein_style
         else:
-            from xyzrender.config import load_config
+            if isinstance(config, str):
+                from xyzrender.config import load_config
 
-            raw = load_config(config, merge_defaults=False)
+                raw: Mapping[str, Any] = load_config(config, merge_defaults=False)
+            else:
+                raw = config
             raw_focus = raw.get("protein_focus")
             raw_style = raw.get("protein_style")
             cfg_focus = raw_focus if isinstance(raw_focus, str) else None
