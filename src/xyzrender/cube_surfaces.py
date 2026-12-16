@@ -82,7 +82,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.surfaces import BoundSurface
-    from xyzrender.types import ESPParams, MOParams, NCIParams, RenderConfig, SurfaceCache
+    from xyzrender.types import ESPParams, MOParams, NCIParams, RenderConfig, SceneState, SurfaceCache
     from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
@@ -1846,10 +1846,11 @@ def project_cube_surface(
     cfg: RenderConfig,
     surface: BoundSurface,
     *,
+    state: SceneState,
     cache: SurfaceCache | None = None,
     surface_mode: str = _SURFACE_MODE_AUTO,
 ) -> None:
-    """Project a volumetric :class:`BoundSurface` onto *cfg* (shared by static renders and GIF frames)."""
+    """Project a volumetric :class:`BoundSurface` onto *state* (shared by static renders and GIF frames)."""
     from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
     from xyzrender.config import effective_surface_opacity
     from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
@@ -1871,7 +1872,7 @@ def project_cube_surface(
             cube_in = surface.cube
             lobes_3d = lobe_pos_list = lobe_batch = None
         rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(cube_in, graph, pose, cache)
-        cfg.mo_contours = build_mo_contours(
+        state.mo_contours = build_mo_contours(
             cube_in,
             params,
             rot=rot,
@@ -1893,7 +1894,7 @@ def project_cube_surface(
             prime_esp_cache(surface.cube, surface.aux_cube, params, cfg, cache)
         esp_range = cfg.cmap_range if cfg.cmap_range is not None else (cache.esp_range if cache is not None else None)
         surf_op = effective_surface_opacity(cfg)
-        cfg.esp_surface = build_esp_surface(
+        state.esp_surface = build_esp_surface(
             surface.cube,
             surface.aux_cube,
             params,
@@ -1953,7 +1954,7 @@ def project_cube_surface(
             regions = field_cube = batch = lobe_pos_list = color_range = None
             eff_mode = surface_mode
             eff_iso_explicit = surface.iso_was_explicit
-        cfg.nci_contours = build_nci_contours(
+        state.nci_contours = build_nci_contours(
             surface.aux_cube,
             dens_in,
             resolved_params,
@@ -1976,7 +1977,7 @@ def project_cube_surface(
         rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(surface.cube, graph, pose, cache)
         if cache is not None:
             prime_dens_cache(surface.cube, params.isovalue, cfg.surface_style, cache)
-        cfg.dens_contours = build_density_contours(
+        state.dens_contours = build_density_contours(
             surface.cube,
             isovalue=params.isovalue,
             color=resolve_color(params.color),
@@ -1997,6 +1998,7 @@ def project_cube_surface(
 
 def cube_surface_overlays(
     cfg: RenderConfig,
+    state: SceneState,
     scale: float,
     cx: float,
     cy: float,
@@ -2010,14 +2012,14 @@ def cube_surface_overlays(
     atom_radii: np.ndarray,
     fog_col: Color,
 ) -> list[tuple[float, list[str]]]:
-    """Emit depth-sortable ``(z_depth, svg_lines)`` items for all active cube surfaces on *cfg*."""
+    """Emit depth-sortable ``(z_depth, svg_lines)`` items for all active cube surfaces on *state*."""
     from xyzrender.config import effective_surface_opacity
 
     overlays: list[tuple[float, list[str]]] = []
-    if cfg.nci_contours is not None:
+    if state.nci_contours is not None:
         overlays.extend(
             nci_lobe_svg_items(
-                cfg.nci_contours,
+                state.nci_contours,
                 effective_surface_opacity(cfg, default=cfg.nci_opacity),
                 scale,
                 cx,
@@ -2034,12 +2036,12 @@ def cube_surface_overlays(
                 config=cfg,
             )
         )
-    if cfg.mo_contours is not None:
+    if state.mo_contours is not None:
         mo_fog_z_front = float(atom_pos[:, 2].max()) if len(atom_pos) > 0 else 0.0
         mo_fog_z_range = float(max(atom_pos[:, 2].max() - atom_pos[:, 2].min(), 1e-6)) if len(atom_pos) > 0 else 1.0
         overlays.extend(
             mo_lobe_svg_items(
-                cfg.mo_contours,
+                state.mo_contours,
                 effective_surface_opacity(cfg),
                 scale,
                 cx,
@@ -2061,9 +2063,9 @@ def cube_surface_overlays(
                 config=cfg,
             )
         )
-    if cfg.dens_contours is not None and cfg.dens_contours.lobes:
+    if state.dens_contours is not None and state.dens_contours.lobes:
         dens_lines = dens_layers_svg(
-            cfg.dens_contours,
+            state.dens_contours,
             effective_surface_opacity(cfg),
             scale,
             cx,
@@ -2078,10 +2080,10 @@ def cube_surface_overlays(
             config=cfg,
         )
         if dens_lines:
-            overlays.append((cfg.dens_contours.lobes[0].z_depth, dens_lines))
-    if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
+            overlays.append((state.dens_contours.lobes[0].z_depth, dens_lines))
+    if state.esp_surface is not None and state.esp_surface.outer_loops:
         esp_lines = esp_surface_svg(
-            cfg.esp_surface,
+            state.esp_surface,
             scale,
             cx,
             cy,
@@ -2095,5 +2097,5 @@ def cube_surface_overlays(
             clip_id="esp",
         )
         if esp_lines:
-            overlays.append((cfg.esp_surface.z_depth, esp_lines))
+            overlays.append((state.esp_surface.z_depth, esp_lines))
     return overlays

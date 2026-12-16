@@ -759,6 +759,7 @@ class TestProteinRibbonsAndStyling:
 
     def test_focus_bystander_demotion_tubes_and_sidechain_blend(self, tmp_path: Path) -> None:
         from xyzrender.align import prepare_view
+        from xyzrender.types import SceneState
 
         pdb = _write_synthetic_protein_pdb(tmp_path / "focus_demote.pdb")
         mol = xr.load(pdb)
@@ -766,7 +767,8 @@ class TestProteinRibbonsAndStyling:
         # Focused PCA orients open pocket toward +Z & demotes bystander COF to 0.55 tube (atoms AND bonds)
         foc_mol = build_protein_molecule(xr.load(pdb), pocket=4.5, ligand_color="teal", focus="LIG")
         foc_cfg = build_config("default", protein_focus="LIG")
-        foc_mol = apply_protein_workflow(foc_mol, foc_cfg)
+        foc_state = SceneState()
+        foc_mol = apply_protein_workflow(foc_mol, foc_cfg, foc_state)
         cof_ids = [n for n, d in foc_mol.graph.nodes(data=True) if d.get("resname") == "COF"]
         lig_c_ids = [n for n, d in foc_mol.graph.nodes(data=True) if d.get("resname") == "LIG" and d["symbol"] == "C"]
         assert all(foc_mol.graph.nodes[n].get("file_color") == "#008080" for n in lig_c_ids)
@@ -774,10 +776,12 @@ class TestProteinRibbonsAndStyling:
         assert all(foc_mol.graph.nodes[n].get("structure_opacity") == pytest.approx(0.55) for n in cof_ids)
         assert any(set(cof_ids) <= set(reg.indices) for reg in foc_cfg.style_regions)
         assert 'opacity="0.55"' in str(xr.render(mol, focus="LIG", pocket=4.5, fog=False))
-        prepare_view(foc_mol, foc_cfg)
-        assert foc_cfg.protein_data is not None
+        prepare_view(foc_mol, foc_cfg, state=foc_state)
+        assert foc_state.protein_data is not None
         assert (
-            float(transform_protein_points(foc_cfg.protein_data.all_ca_positions(), foc_cfg.protein_pose)[:, 2].mean())
+            float(
+                transform_protein_points(foc_state.protein_data.all_ca_positions(), foc_state.protein_pose)[:, 2].mean()
+            )
             <= 1e-6
         )
 
@@ -831,14 +835,15 @@ class TestProteinSurfacesCubesAndGifs:
 
     def test_surf_selectors_defaults_layers_and_rot(self, tmp_path: Path) -> None:
         from xyzrender.surfaces import build_mol_surface_params
+        from xyzrender.types import SceneState
 
         mol = xr.load(_write_synthetic_protein_pdb(tmp_path / "surf.pdb", include_ligand=True))
         apo = xr.load(_write_synthetic_protein_pdb(tmp_path / "apo_surf.pdb", include_ligand=False))
+        mol_state = SceneState(protein_data=mol.protein)
 
         # Default protein --surf: back layer, lightgray @ 0.35; sole --opacity overrides; cube coexistence keeps 0.35
         cfg_def = build_config("default")
-        cfg_def.protein_data = mol.protein
-        s_def, _ = build_mol_surface_params(cfg_def, mol.graph, surf=True, has_cube=False)
+        s_def, _ = build_mol_surface_params(cfg_def, mol.graph, state=mol_state, surf=True, has_cube=False)
         assert s_def is not None
         assert s_def.layer == "back"
         assert s_def.color == "lightgray"
@@ -846,20 +851,17 @@ class TestProteinSurfacesCubesAndGifs:
         assert s_def.include_polymer is True
 
         cfg_sb = build_config("default", surf_color="steelblue")
-        cfg_sb.protein_data = mol.protein
-        s_sb, _ = build_mol_surface_params(cfg_sb, mol.graph, surf=True, has_cube=False)
+        s_sb, _ = build_mol_surface_params(cfg_sb, mol.graph, state=mol_state, surf=True, has_cube=False)
         assert s_sb is not None
         assert s_sb.color == "#4682b4"
 
         cfg_sole = build_config("default", opacity=0.55)
-        cfg_sole.protein_data = mol.protein
-        s_sole, _ = build_mol_surface_params(cfg_sole, mol.graph, surf=True, has_cube=False)
+        s_sole, _ = build_mol_surface_params(cfg_sole, mol.graph, state=mol_state, surf=True, has_cube=False)
         assert s_sole is not None
         assert s_sole.opacity == pytest.approx(0.55)
 
         cfg_co = build_config("default", opacity=1.0)
-        cfg_co.protein_data = mol.protein
-        s_co, _ = build_mol_surface_params(cfg_co, mol.graph, surf=True, has_cube=True)
+        s_co, _ = build_mol_surface_params(cfg_co, mol.graph, state=mol_state, surf=True, has_cube=True)
         assert s_co is not None
         assert s_co.opacity == pytest.approx(0.35)
 
@@ -1478,8 +1480,10 @@ class TestProteinOverlaysAndCli:
             pocket=4.5,
             extra_pocket_coords=np.array([d["position"] for _, d in ov_pose_mol.graph.nodes(data=True)]),
         )
+        from xyzrender.types import SceneState
+
         apo_cfg = build_config("default")
-        apply_protein_workflow(apo_built, apo_cfg, has_overlay=True)
+        apply_protein_workflow(apo_built, apo_cfg, SceneState(), has_overlay=True)
         assert apo_built.protein is not None
         assert len(apo_built.protein.sidechain_nodes) > 0
         assert any(set(apo_built.protein.sidechain_nodes) <= set(r.indices) for r in apo_cfg.style_regions)
@@ -1577,23 +1581,41 @@ class TestProteinOverlaysAndCli:
     def test_overlay_opacity_cylinder_ramp_and_apo_focus_camera(self, tmp_path: Path) -> None:
         from xyzrender.colors import Color
         from xyzrender.protein import build_protein_overlays
+        from xyzrender.types import SceneState
 
         # build_protein_overlays inherits cfg.protein_opacity + cylinders/coil ramp_cache has no collision
         pdb = _write_synthetic_protein_pdb(tmp_path / "ov_op.pdb")
         p_syn = load_protein(pdb)
         cfg_op = build_config("default", protein_style="cylinders", protein_color="#4682b4", protein_opacity=0.45)
-        cfg_op.protein_data = p_syn
-        cfg_op.overlay_proteins = [(p_syn, None, OverlayConfig(color="#c85a53", opacity=None))]
+        state_op = SceneState(
+            protein_data=p_syn,
+            overlay_proteins=[(p_syn, None, OverlayConfig(color="#c85a53", opacity=None))],
+        )
         ov_elems = build_protein_overlays(
-            cfg_op, scale=10.0, cx=0.0, cy=0.0, canvas_w=200, canvas_h=200, fog_col=Color(255, 255, 255), svg_defs=[]
+            cfg_op,
+            state_op,
+            scale=10.0,
+            cx=0.0,
+            cy=0.0,
+            canvas_w=200,
+            canvas_h=200,
+            fog_col=Color(255, 255, 255),
+            svg_defs=[],
         )
         ov_svg = "\n".join(line for _, lines in ov_elems for line in lines)
         assert 'opacity="0.45"' in ov_svg
 
         cfg_cyl = build_config("default", protein_style="cylinders", protein_color="#4682b4")
-        cfg_cyl.protein_data = p_syn
         cyl_elems = build_protein_overlays(
-            cfg_cyl, scale=10.0, cx=0.0, cy=0.0, canvas_w=200, canvas_h=200, fog_col=Color(255, 255, 255), svg_defs=[]
+            cfg_cyl,
+            SceneState(protein_data=p_syn),
+            scale=10.0,
+            cx=0.0,
+            cy=0.0,
+            canvas_w=200,
+            canvas_h=200,
+            fog_col=Color(255, 255, 255),
+            svg_defs=[],
         )
         cap_fills = {
             m
@@ -1729,10 +1751,11 @@ class TestProteinOverlaysAndCli:
         dimer_pdb = tmp_path / "dimer.pdb"
         dimer_pdb.write_text("\n".join(dimer_lines) + "\n", encoding="utf-8")
 
+        from xyzrender.types import SceneState
+
         mol = xr.load(dimer_pdb)
         cfg = build_config("default", protein_color="crimson,teal")
-        cfg.protein_data = mol.protein
-        sa = protein_surf_arrays(cfg, mode="chain")
+        sa = protein_surf_arrays(cfg, SceneState(protein_data=mol.protein), mode="chain")
         assert isinstance(sa, SurfaceAtoms)
         assert sa.atom_groups is not None
         assert sa.group_colors == ("#dc143c", "#008080")

@@ -83,6 +83,7 @@ from xyzrender.types import (
     PreparedScene,
     ProteinSourcePolicy,
     RenderConfig,
+    SceneState,
     SourceFrame,
     SourceInput,
     SVGResult,
@@ -1727,7 +1728,7 @@ def render(
         ),
     )
 
-    svg = _paint_svg(drawing_scene(scene.model.graph, scene.config, scene.legend))
+    svg = _paint_svg(drawing_scene(scene.model.graph, scene.config, scene.legend, scene.state))
 
     # --- Write output ---
     if output_path is not None:
@@ -2378,11 +2379,13 @@ def render_gif(
     # rotation and diffusion share static feature preparation below.
     if has_vibration or gif_trj:
         rmol = mol if has_vibration else mol.copy()
+        dyn_state = SceneState()
 
         # --- Convex hull / pore (detection + config) ---
         _apply_hull_pore_workflow(
             cfg,
             rmol.graph,
+            state=dyn_state,
             hull=hull,
             hull_color=hull_color,
             hull_opacity=hull_opacity,
@@ -2401,14 +2404,14 @@ def render_gif(
 
         # Resolve the caller's reference once, before dispatching any GIF mode.
         if ref is not None:
-            _apply_reference(rmol, cfg, Path(ref), ref_mol=_admit_reference_mol(rmol, ref))
+            _apply_reference(rmol, cfg, Path(ref), ref_mol=_admit_reference_mol(rmol, ref), state=dyn_state)
             reference_graph = None  # The explicit file view now owns the pose.
         if rot is not None:
             from xyzrender.align import ROTATION_VIEW, apply_camera_rotation, prepare_view
 
             if cfg.auto_orient and not rmol.oriented:
-                prepare_view(rmol, cfg, ROTATION_VIEW)
-            apply_camera_rotation(rmol, cfg, rot)
+                prepare_view(rmol, cfg, ROTATION_VIEW, state=dyn_state)
+            apply_camera_rotation(rmol, cfg, rot, state=dyn_state)
             reference_graph = None
 
         if gif_trj:
@@ -2429,6 +2432,7 @@ def render_gif(
                 mol=rmol,
                 config=vib_cfg,
                 output=str(gif_path),
+                state=dyn_state,
                 gif_vib=gif_vib,
                 vib_scale=vib_scale,
                 vib_label=vib_label,
@@ -2453,6 +2457,7 @@ def render_gif(
             frames=frames,
             config=cfg,
             output=str(gif_path),
+            state=dyn_state,
             fps=gif_fps,
             reference_graph=reference_graph,
             reference_frame=trajectory_reference,
@@ -2569,7 +2574,9 @@ def render_gif(
     if has_surf or has_void:
         from xyzrender.surfaces import bind_surface, build_mol_surface_params
 
-        s_params, v_params = build_mol_surface_params(cfg, rmol.graph, surf=surf, void=void, has_cube=bool(bound))
+        s_params, v_params = build_mol_surface_params(
+            cfg, rmol.graph, state=scene.state, surf=surf, void=void, has_cube=bool(bound)
+        )
         for m_params in (s_params, v_params):
             if m_params is not None:
                 bound.append(bind_surface(rmol, None, m_params))

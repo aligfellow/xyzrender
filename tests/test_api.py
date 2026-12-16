@@ -1390,9 +1390,10 @@ def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
     cfg_ax = build_config("default", cell_width=8.0)
     cfg_ax.axis_width_scale = 2.5
     from xyzrender.scene import _apply_cell_config
+    from xyzrender.types import SceneState
 
     c_copy = cryst.copy()
-    _apply_cell_config(c_copy, cfg_ax, axes=True, axis=None, supercell=(1, 1, 1), ghosts=False)
+    _apply_cell_config(c_copy, cfg_ax, SceneState(), axes=True, axis=None, supercell=(1, 1, 1), ghosts=False)
     assert any(v.is_axis and v.width == pytest.approx(20.0) for v in cfg_ax.vectors)
 
     # 5. NCI '*' dummy nodes do not crash hull='rings' or break overlay align_atoms

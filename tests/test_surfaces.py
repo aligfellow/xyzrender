@@ -293,9 +293,9 @@ def test_compute_dens_surface_sets_contours(caffeine_mol, caffeine_dens_cube):
     mol._apply_camera(np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
     before = np.array([data["position"] for _, data in mol.graph.nodes(data=True)])
     cfg = RenderConfig(auto_orient=True)
-    compute_dens_surface(mol, caffeine_dens_cube, cfg, DensParams())
-    assert cfg.dens_contours is not None
-    assert len(cfg.dens_contours.lobes) > 0
+    contours = compute_dens_surface(mol, caffeine_dens_cube, cfg, DensParams())
+    assert contours is not None
+    assert len(contours.lobes) > 0
     np.testing.assert_array_equal([data["position"] for _, data in mol.graph.nodes(data=True)], before)
     assert not cfg.auto_orient
 
@@ -304,9 +304,9 @@ def test_dens_layers_svg_returns_paths(caffeine_mol, caffeine_dens_cube):
     from xyzrender.cube_surfaces import dens_layers_svg
 
     cfg = RenderConfig(auto_orient=False)
-    compute_dens_surface(caffeine_mol, caffeine_dens_cube, cfg, DensParams())
-    assert cfg.dens_contours is not None
-    elems = dens_layers_svg(cfg.dens_contours, 0.7, 100.0, 400.0, 400.0, 800, 800)
+    contours = compute_dens_surface(caffeine_mol, caffeine_dens_cube, cfg, DensParams())
+    assert contours is not None
+    elems = dens_layers_svg(contours, 0.7, 100.0, 400.0, 400.0, 800, 800)
     assert len(elems) > 0
     assert all("<" in e for e in elems)
 
@@ -318,10 +318,10 @@ def test_dens_layers_svg_returns_paths(caffeine_mol, caffeine_dens_cube):
 
 def test_compute_mo_surface_sets_contours(caffeine_mol, caffeine_homo_cube):
     cfg = RenderConfig(auto_orient=False)
-    compute_mo_surface(caffeine_mol, caffeine_homo_cube, cfg, MOParams())
-    assert cfg.mo_contours is not None
-    assert cfg.mo_contours.lobes
-    for lobe in cfg.mo_contours.lobes:
+    contours = compute_mo_surface(caffeine_mol, caffeine_homo_cube, cfg, MOParams())
+    assert contours is not None
+    assert contours.lobes
+    for lobe in contours.lobes:
         assert lobe.loops
         assert all(np.isfinite(loop).all() for loop in lobe.loops)
 
@@ -333,44 +333,47 @@ def test_compute_mo_surface_sets_contours(caffeine_mol, caffeine_homo_cube):
 
 def test_compute_esp_surface_sets_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     cfg = RenderConfig(auto_orient=False)
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    assert cfg.esp_surface is not None
-    assert len(cfg.esp_surface.outer_loops) > 0
-    assert len(cfg.esp_surface.esp_bands) > 0
+    esp = compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
+    assert esp is not None
+    assert len(esp.outer_loops) > 0
+    assert len(esp.esp_bands) > 0
 
 
 def test_esp_surface_svg_returns_elements(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     from xyzrender.cube_surfaces import esp_surface_svg
 
     cfg = RenderConfig(auto_orient=False)
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    assert cfg.esp_surface is not None
-    elems = esp_surface_svg(cfg.esp_surface, 100.0, 400.0, 400.0, 800, 800, 0.9)
+    esp = compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
+    assert esp is not None
+    elems = esp_surface_svg(esp, 100.0, 400.0, 400.0, 800, 800, 0.9)
     assert len(elems) > 0
     assert all(isinstance(e, str) for e in elems)
 
 
 def test_render_svg_includes_esp_colorbar(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     cfg = RenderConfig(auto_orient=False, cbar=True)
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    svg = render_svg(caffeine_mol.graph, cfg)
+    state = SceneState()
+    esp = compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams(), state=state)
+    svg = render_svg(caffeine_mol.graph, cfg, state=state)
 
     assert "linearGradient" in svg
     assert "\u2212" in svg
     # Preserve the scale of caffeine's shell potential (a few 1e-2 a.u.).
-    assert cfg.esp_surface is not None
-    assert cfg.esp_surface.esp_vmin < -0.01
-    assert cfg.esp_surface.esp_vmax > 0.01
+    assert esp.esp_vmin < -0.01
+    assert esp.esp_vmax > 0.01
 
 
 def test_render_svg_esp_palette_changes_colorbar(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     cfg = RenderConfig(auto_orient=False, cbar=True, cmap_palette="coolwarm")
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    svg = render_svg(caffeine_mol.graph, cfg)
+    state = SceneState()
+    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams(), state=state)
+    svg = render_svg(caffeine_mol.graph, cfg, state=state)
 
     assert "#b40426" in svg
     assert "#3b4cc0" in svg
@@ -379,19 +382,22 @@ def test_render_svg_esp_palette_changes_colorbar(caffeine_mol, caffeine_dens_cub
 def test_render_svg_esp_colorbar_uses_actual_range(caffeine_mol):
     from xyzrender.cube_surfaces import ESPSurface
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     cfg = RenderConfig(auto_orient=False, cbar=True)
-    cfg.esp_surface = ESPSurface(
-        resolution=10,
-        x_min=0.0,
-        x_max=1.0,
-        y_min=0.0,
-        y_max=1.0,
-        esp_vmin=-0.029,
-        esp_vmax=0.185,
+    state = SceneState(
+        esp_surface=ESPSurface(
+            resolution=10,
+            x_min=0.0,
+            x_max=1.0,
+            y_min=0.0,
+            y_max=1.0,
+            esp_vmin=-0.029,
+            esp_vmax=0.185,
+        )
     )
 
-    svg = render_svg(caffeine_mol.graph, cfg)
+    svg = render_svg(caffeine_mol.graph, cfg, state=state)
 
     assert ">0</text>" in svg
     assert ">.185</text>" in svg
@@ -425,25 +431,25 @@ def test_esp_surface_preserves_shell_potential_scale():
 
 def test_esp_surface_uses_manual_cmap_range(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     cfg = RenderConfig(auto_orient=False, cmap_range=(-0.003, 0.003))
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    assert cfg.esp_surface is not None
-    assert cfg.esp_surface.esp_vmin == pytest.approx(-0.003)
-    assert cfg.esp_surface.esp_vmax == pytest.approx(0.003)
+    esp = compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
+    assert esp.esp_vmin == pytest.approx(-0.003)
+    assert esp.esp_vmax == pytest.approx(0.003)
 
 
 def test_esp_surface_uses_symmetric_cmap_range(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     cfg = RenderConfig(auto_orient=False, cmap_symm=True)
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    assert cfg.esp_surface is not None
-    assert cfg.esp_surface.esp_vmin == pytest.approx(-cfg.esp_surface.esp_vmax)
+    esp = compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
+    assert esp.esp_vmin == pytest.approx(-esp.esp_vmax)
 
 
 def test_render_svg_esp_colorbar_uses_manual_cmap_range(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube):
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     cfg = RenderConfig(auto_orient=False, cbar=True, cmap_range=(-0.003, 0.003))
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-    svg = render_svg(caffeine_mol.graph, cfg)
+    state = SceneState()
+    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams(), state=state)
+    svg = render_svg(caffeine_mol.graph, cfg, state=state)
 
     assert "\u22120</text>" in svg
     assert ">.003</text>" in svg
@@ -464,17 +470,17 @@ def test_esp_cmap_range_and_symm_are_mutually_exclusive():
 
 def test_compute_nci_surface_sets_contours(nci_mol, nci_dens_cube, nci_grad_cube):
     cfg = RenderConfig(auto_orient=False)
-    compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams())
-    assert cfg.nci_contours is not None
+    nci = compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams())
+    assert nci is not None
 
 
 def test_nci_lobe_svg_items_returns_paths(nci_mol, nci_dens_cube, nci_grad_cube):
     from xyzrender.cube_surfaces import nci_lobe_svg_items
 
     cfg = RenderConfig(auto_orient=False)
-    compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams())
-    assert cfg.nci_contours is not None
-    items = nci_lobe_svg_items(cfg.nci_contours, 0.7, 100.0, 400.0, 400.0, 800, 800, surface_style="flat")
+    nci = compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams())
+    assert nci is not None
+    items = nci_lobe_svg_items(nci, 0.7, 100.0, 400.0, 400.0, 800, 800, surface_style="flat")
     assert len(items) > 0
     assert any("<path" in line for _, lines in items for line in lines)
 
@@ -487,10 +493,10 @@ def test_compute_nci_surface_supports_explicit_igmh_mode():
     dg = cube_from_array(np.pad(np.full((4, 4, 4), 0.02, dtype=float), 4))
     mol = Molecule(graph=graph_from_cube(sl2r))
 
-    compute_nci_surface(mol, sl2r, dg, cfg, NCIParams(), surface_mode="high_field")
+    nci = compute_nci_surface(mol, sl2r, dg, cfg, NCIParams(), surface_mode="high_field")
 
-    assert cfg.nci_contours is not None
-    assert cfg.nci_contours.lobes
+    assert nci is not None
+    assert nci.lobes
 
 
 def test_compute_nci_surface_auto_classifies_high_field_surface():
@@ -501,10 +507,10 @@ def test_compute_nci_surface_auto_classifies_high_field_surface():
     dg = cube_from_array(np.pad(np.full((4, 4, 4), 0.02, dtype=float), 4))
     mol = Molecule(graph=graph_from_cube(sl2r))
 
-    compute_nci_surface(mol, sl2r, dg, cfg, NCIParams())
+    nci = compute_nci_surface(mol, sl2r, dg, cfg, NCIParams())
 
-    assert cfg.nci_contours is not None
-    assert cfg.nci_contours.lobes
+    assert nci is not None
+    assert nci.lobes
 
 
 def test_density_contour_inner_rings_match_cropped_bounds():
@@ -610,11 +616,13 @@ def test_esp_pure_vector_pdf_preserves_translucency(caffeine_mol, caffeine_dens_
     import cairosvg
 
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     for style in ("schematic", "flat", "banded", "smooth"):
         cfg = RenderConfig(auto_orient=False, surface_style=style, surface_opacity=0.75)
-        compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams())
-        svg = render_svg(caffeine_mol.graph, cfg)
+        state = SceneState()
+        compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg, ESPParams(), state=state)
+        svg = render_svg(caffeine_mol.graph, cfg, state=state)
         assert "<image" not in svg
         assert 'fill="none" stroke="' not in svg.split("</defs>")[-1] or style not in ("banded", "smooth", "flat")
         pdf_bytes = cairosvg.svg2pdf(bytestring=svg.encode("utf-8"))
@@ -629,8 +637,9 @@ def test_esp_pure_vector_pdf_preserves_translucency(caffeine_mol, caffeine_dens_
         surface_outline_width=2.5,
         surface_outline_color="#112233",
     )
-    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg_out, ESPParams())
-    svg_out = render_svg(caffeine_mol.graph, cfg_out)
+    state_out = SceneState()
+    compute_esp_surface(caffeine_mol, caffeine_dens_cube, caffeine_esp_cube, cfg_out, ESPParams(), state=state_out)
+    svg_out = render_svg(caffeine_mol.graph, cfg_out, state=state_out)
     assert 'stroke="#112233"' in svg_out
 
 
@@ -832,18 +841,18 @@ def test_pore_sphere_respects_surface_style_and_outline(caffeine_mol):
     from dataclasses import replace
 
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
-    base_cfg = RenderConfig(
-        auto_orient=False,
-        pore_spheres=True,
+    base_cfg = RenderConfig(auto_orient=False, pore_spheres=True)
+    pore_state = SceneState(
         pore_node_ids=[[0, 1, 2, 3]],
         pore_centroids=[(0.0, 0.0, 0.0)],
         pore_radii=[1.5],
     )
-    svg_flat = render_svg(caffeine_mol.graph, replace(base_cfg, surface_style="flat"))
+    svg_flat = render_svg(caffeine_mol.graph, replace(base_cfg, surface_style="flat"), state=pore_state)
     assert "pore_" not in svg_flat
 
-    svg_default = render_svg(caffeine_mol.graph, replace(base_cfg, surface_style="banded"))
+    svg_default = render_svg(caffeine_mol.graph, replace(base_cfg, surface_style="banded"), state=pore_state)
     assert "pore_" in svg_default
     assert "<radialGradient" in svg_default
     # Default pore spheres use the shared 3-stop sphere radialGradient (hi -> base -> lo)
@@ -858,13 +867,16 @@ def test_pore_sphere_respects_surface_style_and_outline(caffeine_mol):
             surface_outline_width=2.0,
             surface_outline_color="#334455",
         ),
+        state=pore_state,
     )
     assert "pore_" in svg_band
     assert "<radialGradient" in svg_band
     assert svg_band.count("<stop offset=") >= 10
     assert 'stroke="#334455"' in svg_band
 
-    svg_cartoon = render_svg(caffeine_mol.graph, replace(base_cfg, gradient="bands", gradient_bands=4))
+    svg_cartoon = render_svg(
+        caffeine_mol.graph, replace(base_cfg, gradient="bands", gradient_bands=4), state=pore_state
+    )
     assert svg_cartoon.count("<stop offset=") >= 8
 
     # Named CSS4 colour resolves cleanly in both schematic and banded pore-sphere modes
@@ -872,6 +884,7 @@ def test_pore_sphere_respects_surface_style_and_outline(caffeine_mol):
         svg_named = render_svg(
             caffeine_mol.graph,
             replace(base_cfg, pore_sphere_color="gold", surface_style=style),
+            state=pore_state,
         )
         assert 'pore_ffd700"' in svg_named
 
@@ -961,26 +974,27 @@ def test_surface_gradient_strength_controls_contrast(
 
 
 def test_mol_surface_inherits_config_surface_outline(caffeine_mol):
-    """cfg.surface_outline_width applies to RenderConfig.mol_surfaces when ms.outline_width == 0."""
+    """cfg.surface_outline_width applies to SceneState.mol_surfaces when ms.outline_width is None."""
     from xyzrender.mol_surface import build_molecular_surface
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     pos = np.array([d["position"] for _, d in caffeine_mol.graph.nodes(data=True)], dtype=float)
     rad = np.full(len(pos), 1.5)
     ms = build_molecular_surface(pos, rad, surface_style="banded", grid_res=64)
     assert ms.outline_width is None
 
-    svg_no_out = render_svg(caffeine_mol.graph, RenderConfig(auto_orient=False, mol_surfaces=[ms]))
+    svg_no_out = render_svg(caffeine_mol.graph, RenderConfig(auto_orient=False), state=SceneState(mol_surfaces=[ms]))
     assert 'stroke="#112233"' not in svg_no_out
 
     svg_out = render_svg(
         caffeine_mol.graph,
         RenderConfig(
             auto_orient=False,
-            mol_surfaces=[ms],
             surface_outline_width=2.0,
             surface_outline_color="#112233",
         ),
+        state=SceneState(mol_surfaces=[ms]),
     )
     assert 'stroke="#112233"' in svg_out
 
@@ -988,12 +1002,14 @@ def test_mol_surface_inherits_config_surface_outline(caffeine_mol):
 def test_recompute_surface_esp_without_aux_cube_raises(caffeine_mol, caffeine_dens_cube):
     """recompute_surface raises ValueError (even under python -O) if ESP aux_cube is missing."""
     from xyzrender.surfaces import BoundSurface, recompute_surface
-    from xyzrender.types import RigidTransform, SurfaceCache
+    from xyzrender.types import RigidTransform, SceneState, SurfaceCache
 
     pose = RigidTransform(np.eye(3), np.zeros(3), np.zeros(3))
     bound = BoundSurface(caffeine_dens_cube, ESPParams(), pose, aux_cube=None)
     with pytest.raises(ValueError, match="auxiliary potential cube"):
-        recompute_surface(bound, caffeine_mol.graph, RenderConfig(auto_orient=False), SurfaceCache())
+        recompute_surface(
+            bound, caffeine_mol.graph, RenderConfig(auto_orient=False), SurfaceCache(), state=SceneState()
+        )
 
 
 def test_stitch_gif_opaque_global_palette(tmp_path):
@@ -1158,10 +1174,11 @@ def test_surface_edge_cases_and_selector_guards(caffeine_mol, tmp_path):
     from xyzrender.mol_surface import compute_cavity_volume
     from xyzrender.surfaces import resolve_surface_nodes
 
-    # 1. Reusing RenderConfig with surf=True must not mutate caller's mol_surfaces
+    # 1. Reusing RenderConfig with surf=True leaves the reusable preference config unchanged
     shared_cfg = RenderConfig(auto_orient=False)
-    render(caffeine_mol, config=shared_cfg, surf=True)
-    assert shared_cfg.mol_surfaces == []
+    svg_shared = str(render(caffeine_mol, config=shared_cfg, surf=True))
+    assert "<svg" in svg_shared
+    assert not hasattr(shared_cfg, "mol_surfaces")
 
     # 2. Extreme pale, dark, and high-strength colours stay strictly monotonic and preserve blue hue
     for col in ("ivory", "aliceblue", "#f5f5f5", "#1a1a2e", "#000000"):
@@ -1444,17 +1461,18 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
     g_rep.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
     g_rep.add_node(1, symbol="C", position=(2.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
     cfg_rep = RenderConfig(atom_cmap={0: 0.75})
-    from xyzrender.types import SurfaceCache
+    from xyzrender.types import SceneState, SurfaceCache
 
     surf_b = BoundSurface(None, SurfParams(indices=(1,)), RigidTransform(np.eye(3), np.zeros(3), np.zeros(3)))
     cache = SurfaceCache()
-    recompute_surface(surf_b, g_rep, cfg_rep, cache, prime_only=True)
+    state_rep = SceneState()
+    recompute_surface(surf_b, g_rep, cfg_rep, cache, state=state_rep, prime_only=True)
     g_stripped = g_rep.copy()
     del g_stripped.nodes[1][STYLE_SOURCE]
-    recompute_surface(surf_b, g_stripped, cfg_rep, cache, prime_only=False)
-    assert cfg_rep.mol_surfaces
-    assert cfg_rep.mol_surfaces[0].lobe is not None
-    assert cfg_rep.mol_surfaces[0].lobe.prop_base_color != ""
+    recompute_surface(surf_b, g_stripped, cfg_rep, cache, state=state_rep, prime_only=False)
+    assert state_rep.mol_surfaces
+    assert state_rep.mol_surfaces[0].lobe is not None
+    assert state_rep.mol_surfaces[0].lobe.prop_base_color != ""
 
 
 def test_gif_stitch_preserves_mid_trajectory_new_colour(tmp_path):
@@ -2089,14 +2107,18 @@ def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, nci_mol, nci_den
     from xyzrender.contours import lobe_effective_z
     from xyzrender.cube_surfaces import nci_lobe_svg_items
     from xyzrender.renderer import render_svg
+    from xyzrender.types import SceneState
 
     assert NCIParams().color_mode == "mapped"
+    nci_last = None
     for mode in ("mapped", "avg"):
         cfg = RenderConfig(auto_orient=False, surface_style="banded")
-        compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams(color_mode=mode))
-        assert cfg.nci_contours is not None
-        assert all(lb.voxel_pos is not None for lb in cfg.nci_contours.lobes)
-        svg = render_svg(nci_mol.graph, cfg)
+        state = SceneState()
+        nci_last = compute_nci_surface(
+            nci_mol, nci_dens_cube, nci_grad_cube, cfg, NCIParams(color_mode=mode), state=state
+        )
+        assert all(lb.voxel_pos is not None for lb in nci_last.lobes)
+        svg = render_svg(nci_mol.graph, cfg, state=state)
         assert "<image" not in svg
         assert "<path" in svg
         assert "<clipPath" in svg
@@ -2104,10 +2126,10 @@ def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, nci_mol, nci_den
     # Tilted NCI lobe uses per-atom 2D occlusion constraints (lobe_effective_z) rather than raw mean z
     pos = np.array([nci_mol.graph.nodes[n]["position"] for n in nci_mol.graph.nodes()])
     rads = np.full(len(pos), 0.35)
-    assert cfg.nci_contours is not None
-    items = nci_lobe_svg_items(cfg.nci_contours, 0.7, 50.0, 0.0, 0.0, 400, 400, atom_pos=pos, atom_radii=rads)
-    assert len(items) == len(cfg.nci_contours.lobes)
-    assert all(np.isfinite(lobe_effective_z(lb, pos, rads)) for lb in cfg.nci_contours.lobes)
+    assert nci_last is not None
+    items = nci_lobe_svg_items(nci_last, 0.7, 50.0, 0.0, 0.0, 400, 400, atom_pos=pos, atom_radii=rads)
+    assert len(items) == len(nci_last.lobes)
+    assert all(np.isfinite(lobe_effective_z(lb, pos, rads)) for lb in nci_last.lobes)
 
     gif_out = tmp_path / "nci_rot.gif"
     res = render_gif(
@@ -2350,7 +2372,7 @@ def test_cavity_tight_dimer_and_unprimed_void_pose():
 
     from xyzrender.mol_surface import compute_cavity_volume
     from xyzrender.surfaces import BoundSurface, recompute_surface
-    from xyzrender.types import RenderConfig, SurfaceCache, VoidParams
+    from xyzrender.types import RenderConfig, SceneState, SurfaceCache, VoidParams
     from xyzrender.utils import RigidTransform, axis_angle_matrix
 
     dirs = np.array(
@@ -2382,10 +2404,11 @@ def test_cavity_tight_dimer_and_unprimed_void_pose():
         g_rot.add_node(i, symbol="C", position=tuple(float(v) for v in p))
 
     cfg_unprimed = RenderConfig(auto_orient=False)
+    state_unprimed = SceneState()
     bound = BoundSurface(None, VoidParams(), pose)
-    recompute_surface(bound, g_rot, cfg_unprimed, cache=SurfaceCache())
-    assert len(cfg_unprimed.mol_surfaces) == 1
-    ms = cfg_unprimed.mol_surfaces[0]
+    recompute_surface(bound, g_rot, cfg_unprimed, cache=SurfaceCache(), state=state_unprimed)
+    assert len(state_unprimed.mol_surfaces) == 1
+    ms = state_unprimed.mol_surfaces[0]
     # Center of rotated cage is at (0, +4, 0), NOT (-4, 0, 0) from double-rotating by 180 deg!
     cx_ms = 0.5 * (ms.x_min + ms.x_max)
     cy_ms = 0.5 * (ms.y_min + ms.y_max)

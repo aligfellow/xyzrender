@@ -608,7 +608,7 @@ def test_render_hull_pore_with_pore_color_kwarg_propagates_to_cfg():
     def _spy(scene, **_kwargs):
         captured["color"] = scene.config.pore_sphere_color
         captured["opacity"] = scene.config.pore_sphere_opacity
-        captured["pore_node_ids"] = scene.config.pore_node_ids
+        captured["pore_node_ids"] = scene.state.pore_node_ids
         return "<svg/>"
 
     with patch("xyzrender.renderer._paint_svg", side_effect=_spy):

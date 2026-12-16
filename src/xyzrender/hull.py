@@ -21,7 +21,7 @@ import numpy as np
 if TYPE_CHECKING:
     import networkx as nx
 
-    from xyzrender.types import CellData, RenderConfig
+    from xyzrender.types import CellData, RenderConfig, SceneState
 
 logger = logging.getLogger(__name__)
 
@@ -442,7 +442,7 @@ def _metal_shell_colors(
 
 def resolve_hull_pores(
     graph: nx.Graph,
-    cfg: RenderConfig,
+    state: SceneState,
     *,
     max_size: int = 100,
     min_size: int = 0,
@@ -452,7 +452,7 @@ def resolve_hull_pores(
     """Detect 3D pores and return real atom node IDs for hull drawing.
 
     Maps each pore vertex position back to the nearest real graph node.
-    Stores pore geometry on *cfg* for sphere rendering.
+    Stores pore geometry on *state* for sphere rendering.
     """
     from xyzrender.pore import find_pores
 
@@ -488,11 +488,11 @@ def resolve_hull_pores(
         # would overestimate the visual pore size.
         radii.append(coarse_radius)
 
-    cfg.pore_node_ids = hull_subsets
-    cfg.pore_centroids = centroids
-    cfg.pore_radii = radii
+    state.pore_node_ids = hull_subsets
+    state.pore_centroids = centroids
+    state.pore_radii = radii
     if set_hull_vertices:
-        cfg.hull_vertex_sets = [verts for _, _, verts in pore_data]
+        state.hull_vertex_sets = [verts for _, _, verts in pore_data]
     return hull_subsets
 
 
@@ -524,7 +524,7 @@ def resolve_hull_faces(
 def resolve_hull_flag_and_indices(
     hull: bool | str | list[int] | list[list[int]] | None,
     graph: nx.Graph | None,
-    cfg: RenderConfig | None = None,
+    state: SceneState | None = None,
     *,
     ring_max_size: int = 100,
     ring_min_size: int = 0,
@@ -551,15 +551,15 @@ def resolve_hull_flag_and_indices(
         if hull in {"pores", "pore"}:
             if graph is None:
                 return None, None
-            from xyzrender.types import RenderConfig
+            from xyzrender.types import SceneState
 
-            _cfg = cfg if cfg is not None else RenderConfig()
+            _state = state if state is not None else SceneState()
             pore_indices = resolve_hull_pores(
                 graph,
-                _cfg,
+                _state,
                 max_size=ring_max_size,
                 min_size=ring_min_size,
-                cell_data=_cfg.cell_data,
+                cell_data=_state.cell_data,
                 set_hull_vertices=True,
             )
             if not pore_indices:
@@ -572,7 +572,7 @@ def resolve_hull_flag_and_indices(
                 graph,
                 max_size=ring_max_size,
                 min_size=ring_min_size,
-                cell_data=cfg.cell_data if cfg is not None else None,
+                cell_data=state.cell_data if state is not None else None,
                 face_planarity=face_planarity,
             )
             if not face_indices:
@@ -595,6 +595,7 @@ def apply_hull_to_config(
     hull_edge_width_ratio: float | None,
     graph: nx.Graph | None,
     *,
+    state: SceneState | None = None,
     ring_max_size: int = 100,
     ring_min_size: int = 0,
     face_planarity: float = 0.25,
@@ -613,7 +614,7 @@ def apply_hull_to_config(
         show_hull, hull_idx = resolve_hull_flag_and_indices(
             hull,
             graph,
-            cfg,
+            state,
             ring_max_size=ring_max_size,
             ring_min_size=ring_min_size,
             face_planarity=face_planarity,

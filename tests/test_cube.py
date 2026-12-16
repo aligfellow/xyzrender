@@ -453,14 +453,17 @@ def test_coarse_nci_recompute_handles_refined_grid():
         aux_cube=grad_cube,
         iso_was_explicit=True,
     )
+    from xyzrender.types import SceneState
+
     cache = SurfaceCache()
-    project_cube_surface(g, cfg, surf, cache=cache)
-    assert cfg.nci_contours is not None
-    assert cfg.nci_contours.lobes
+    state = SceneState()
+    project_cube_surface(g, cfg, surf, state=state, cache=cache)
+    assert state.nci_contours is not None
+    assert state.nci_contours.lobes
     # Second frame reuses cached refined cubes cleanly
-    project_cube_surface(g, cfg, surf, cache=cache)
-    assert cfg.nci_contours is not None
-    assert cfg.nci_contours.lobes
+    project_cube_surface(g, cfg, surf, state=state, cache=cache)
+    assert state.nci_contours is not None
+    assert state.nci_contours.lobes
 
 
 def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
@@ -555,7 +558,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     from xyzrender.contours import cube_corners_ang, cube_frame_bounds, gaussian_blur_2d
     from xyzrender.raycast import _get_isosurface_active_cells
     from xyzrender.surfaces import bind_surface, prime_surface_rotation_bounds, recompute_surface
-    from xyzrender.types import DensParams, MOParams, RenderConfig, SurfaceCache
+    from xyzrender.types import DensParams, MOParams, RenderConfig, SceneState, SurfaceCache
 
     mol_mo = load("examples/structures/caffeine_homo.cube")
     mol_d = load("examples/structures/caffeine_dens.cube")
@@ -569,7 +572,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
         pivot = np.array([d["position"] for _, d in mol.graph.nodes(data=True)], dtype=float).mean(axis=0)
         surf = bind_surface(mol, mol.cube_data, params)
         cache = SurfaceCache()
-        recompute_surface(surf, mol.graph, cfg, cache, prime_only=True)
+        recompute_surface(surf, mol.graph, cfg, cache, state=SceneState(), prime_only=True)
         prime_surface_rotation_bounds((surf,), pivot, (cache,))
         assert cache.fixed_bounds is not None
         _, ac, _, fb = cube_frame_bounds(mol.cube_data, mol.graph, cache, surf.pose)
@@ -619,7 +622,7 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
     from xyzrender.cube_surfaces import ESPSurface, build_mo_contours, prime_mo_cache, project_cube_surface
     from xyzrender.renderer import drawing_scene, scene_bounds
     from xyzrender.surfaces import BoundSurface, resolve_surface_nodes
-    from xyzrender.types import STYLE_SOURCE, MOParams, RenderConfig, SurfaceCache
+    from xyzrender.types import STYLE_SOURCE, MOParams, RenderConfig, SceneState, SurfaceCache
     from xyzrender.utils import RigidTransform
 
     # 1. MO cube with step=0.90 Bohr (> 2 * 0.40): must refine once, never crash or drop lobes in project_cube_surface
@@ -652,21 +655,23 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
         cube=cube,
     )
     cfg1 = RenderConfig(auto_orient=False)
-    project_cube_surface(g, cfg1, surf_mo, cache=SurfaceCache())
-    assert cfg1.mo_contours is not None
-    assert len(cfg1.mo_contours.lobes) == 2
+    state1 = SceneState()
+    project_cube_surface(g, cfg1, surf_mo, state=state1, cache=SurfaceCache())
+    assert state1.mo_contours is not None
+    assert len(state1.mo_contours.lobes) == 2
 
     cfg2 = RenderConfig(auto_orient=False)
+    state2 = SceneState()
     cache2 = SurfaceCache()
     prime_mo_cache(cube, params.isovalue, cache2)
-    project_cube_surface(g, cfg2, surf_mo, cache=cache2)
-    assert cfg2.mo_contours is not None
-    assert len(cfg2.mo_contours.lobes) == 2
+    project_cube_surface(g, cfg2, surf_mo, state=state2, cache=cache2)
+    assert state2.mo_contours is not None
+    assert len(state2.mo_contours.lobes) == 2
 
     # 1b. scene_bounds unions multiple cube surfaces and uses MO grid-bounds fallback when lobe_x_min is None
     loop = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
-    cfg_multi = RenderConfig(
-        auto_orient=False,
+    cfg_multi = RenderConfig(auto_orient=False)
+    state_multi = SceneState(
         mo_contours=SurfaceContours(
             lobes=[LobeContour2D(loops=[loop], phase="pos", z_depth=0.0)],
             resolution=10,
@@ -687,7 +692,7 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
     from xyzrender.appearance import bind_appearance
 
     leg_multi = bind_appearance(g, cfg_multi)
-    lo_b, hi_b = scene_bounds(drawing_scene(g, cfg_multi, leg_multi))
+    lo_b, hi_b = scene_bounds(drawing_scene(g, cfg_multi, leg_multi, state_multi))
     assert lo_b[0] <= -8.0
     assert hi_b[0] >= 9.0
     assert lo_b[1] <= -4.0
@@ -714,8 +719,8 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
     cfg_off = RenderConfig(auto_orient=False)
     leg_off = bind_appearance(g_off, cfg_off)
     lo0, _ = scene_bounds(drawing_scene(g_off, cfg_off, leg_off))
-    cfg_off.dens_contours = SurfaceContours(lobes=[])
-    lo1, _ = scene_bounds(drawing_scene(g_off, cfg_off, leg_off))
+    state_off = SceneState(dens_contours=SurfaceContours(lobes=[]))
+    lo1, _ = scene_bounds(drawing_scene(g_off, cfg_off, leg_off, state_off))
     np.testing.assert_allclose(lo1, lo0, atol=1e-9)
 
     # 4. Out-of-range string selector on supercell graph validates identically to int list

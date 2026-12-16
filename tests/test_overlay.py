@@ -190,6 +190,7 @@ def test_overlay_no_align_follows_pca_orientation(caffeine):
     from xyzrender.align import OVERLAY_VIEW, prepare_view
     from xyzrender.api import Molecule
     from xyzrender.scene import _apply_overlay
+    from xyzrender.types import SceneState
 
     mol1 = caffeine
     mol2 = load(STRUCTURES / "caffeine.xyz")  # identical file
@@ -202,6 +203,7 @@ def test_overlay_no_align_follows_pca_orientation(caffeine):
         mol1,
         rmol,
         cfg,
+        SceneState(),
         mol2,
         view_pose=prepare_view(rmol, cfg, OVERLAY_VIEW),
         overlay_color=None,
@@ -231,12 +233,14 @@ def test_overlay_no_align_keeps_raw_positions(caffeine, tmp_path):
     cfg.auto_align = False
     cfg.auto_orient = False
     from xyzrender import Molecule
+    from xyzrender.types import SceneState
 
     rmol = Molecule(graph=copy.deepcopy(caffeine.graph))
     merged_mol = _apply_overlay(
         caffeine,
         rmol,
         cfg,
+        SceneState(),
         mol2,
         view_pose=None,
         overlay_color=None,

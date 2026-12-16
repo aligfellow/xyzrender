@@ -55,6 +55,7 @@ from xyzrender.types import (
     OverlayConfig,
     PreparedScene,
     RenderConfig,
+    SceneState,
     SourceFrame,
     SourceInput,
 )
@@ -193,6 +194,7 @@ def _apply_hull_pore_workflow(
     cfg: "RenderConfig",
     graph: "nx.Graph",
     *,
+    state: "SceneState | None" = None,
     hull: bool | str | list[int] | list[list[int]] | None,
     hull_color: str | list[str] | None,
     hull_opacity: float | None,
@@ -212,11 +214,14 @@ def _apply_hull_pore_workflow(
     """Detect hull faces/pores and apply hull + pore settings."""
     from xyzrender.hull import apply_hull_to_config, normalize_hull_subsets, resolve_hull_faces, resolve_hull_pores
 
+    if state is None:
+        state = SceneState()
+
     # 1. Flag Initialization (hull may also be list[list[int]] for subsets)
     is_face = isinstance(hull, str) and hull in {"face", "faces"}
     is_pore = isinstance(hull, str) and hull in {"pore", "pores"}
     is_supercell = supercell != (1, 1, 1)
-    has_pores = pore or is_pore or bool(cfg.pore_node_ids)
+    has_pores = pore or is_pore or bool(state.pore_node_ids)
     unit_cell_hull_indices = None
 
     # 2. Resolve Faces / Pores
@@ -232,7 +237,7 @@ def _apply_hull_pore_workflow(
     if is_pore or pore:
         pore_indices = resolve_hull_pores(
             graph,
-            cfg,
+            state,
             max_size=ring_max_size,
             min_size=ring_min_size,
             cell_data=cell_data,
@@ -269,24 +274,25 @@ def _apply_hull_pore_workflow(
             hull_edge,
             hull_edge_width_ratio,
             _apply_graph,
+            state=state,
             face_planarity=face_planarity,
             precomputed_indices=subsets,
             hull_color_type=hull_color_type,
         )
 
     # 5. Apply Pore Configuration (Flattened)
-    if cfg.pore_node_ids and is_supercell:
-        cfg.pore_node_ids = _tile_supercell_indices(cfg.pore_node_ids, supercell, graph.number_of_nodes())
+    if state.pore_node_ids and is_supercell:
+        state.pore_node_ids = _tile_supercell_indices(state.pore_node_ids, supercell, graph.number_of_nodes())
 
-        if cfg.pore_centroids and cell_data is not None:
-            cfg.pore_centroids, cfg.pore_radii = _tile_pore_centroids_radii(
-                cfg.pore_centroids, cfg.pore_radii, supercell, np.array(cell_data.lattice)
+        if state.pore_centroids and cell_data is not None:
+            state.pore_centroids, state.pore_radii = _tile_pore_centroids_radii(
+                state.pore_centroids, state.pore_radii, supercell, np.array(cell_data.lattice)
             )
 
-    if cfg.hull_vertex_sets and is_supercell and cell_data is not None:
-        cfg.hull_vertex_sets = _tile_vertex_sets(cfg.hull_vertex_sets, supercell, np.array(cell_data.lattice))
+    if state.hull_vertex_sets and is_supercell and cell_data is not None:
+        state.hull_vertex_sets = _tile_vertex_sets(state.hull_vertex_sets, supercell, np.array(cell_data.lattice))
 
-    if cfg.pore_node_ids:
+    if state.pore_node_ids:
         cfg.pore_spheres = True
 
     if has_pores and pore_color is not None:
@@ -351,14 +357,15 @@ def _finish_scene(
     if cell.supercell != (1, 1, 1) and mol.cell_data is None:
         raise ValueError("supercell requires an input with a unit cell (lattice).")
     rmol = mol
+    state = SceneState()
     if rmol.protein is not None:
         from xyzrender.protein_scene import apply_protein_workflow
 
-        rmol = apply_protein_workflow(rmol, cfg, has_overlay=overlay.overlay is not None)
+        rmol = apply_protein_workflow(rmol, cfg, state, has_overlay=overlay.overlay is not None)
     elif detect_nci:
         _redetect_nci(rmol, detect_nci)
     if ref is not None:
-        _apply_reference(rmol, cfg, Path(ref), ref_mol=ref_mol)
+        _apply_reference(rmol, cfg, Path(ref), ref_mol=ref_mol, state=state)
     from xyzrender.annotations import bind_annotations
 
     bind_annotations(cfg, rmol.graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style)
@@ -379,6 +386,7 @@ def _finish_scene(
         unit_graph = _apply_cell_config(
             rmol,
             cfg,
+            state,
             axis=cell.axis,
             axes=(not cell.no_cell) if cell.axes is None else cell.axes,
             supercell=cell.supercell,
@@ -389,11 +397,12 @@ def _finish_scene(
         logger.info("Lattice found in graph; use load(..., cell=True) to draw the unit cell box")
     capture_hydrogen_visibility(rmol.graph, cfg)
     if overlay.overlay is not None:
-        view_pose = prepare_view(rmol, cfg, OVERLAY_VIEW)
+        view_pose = prepare_view(rmol, cfg, OVERLAY_VIEW, state=state)
         rmol = _apply_overlay(
             mol,
             rmol,
             cfg,
+            state,
             overlay.overlay,
             view_pose=view_pose,
             overlay_color=overlay.color,
@@ -406,6 +415,7 @@ def _finish_scene(
     _apply_hull_pore_workflow(
         cfg,
         unit_graph,
+        state=state,
         hull=hull.hull,
         hull_color=hull.color,
         hull_opacity=hull.opacity,
@@ -426,25 +436,26 @@ def _finish_scene(
         raise ValueError("convex hull and surface rendering (mo/dens/esp/nci) are mutually exclusive")
     legend = bind_appearance(rmol.graph, cfg)
     if hide_metals:
-        rmol = _hide_metals(rmol, cfg)
+        rmol = _hide_metals(rmol, cfg, state=state)
     if overlay.overlay is None:
         policy = ROTATION_VIEW if animated else SURFACE_VIEW if surface_active else STATIC_VIEW
         prepare_view(
             rmol,
             cfg,
             policy,
+            state=state,
             tilt_degrees=-30.0 if (mo and rmol.cube_data is not None and rot is None) else None,
         )
     if rot is not None:
         from xyzrender.align import apply_camera_rotation
 
         pivot = None
-        if cfg.protein_data is not None:
+        if state.protein_data is not None:
             from xyzrender.protein_scene import protein_rot_pivot
 
-            pivot = protein_rot_pivot(rmol, cfg)
-        apply_camera_rotation(rmol, cfg, rot, pivot=pivot)
-    return PreparedScene(rmol, cfg, legend)
+            pivot = protein_rot_pivot(rmol, cfg, state)
+        apply_camera_rotation(rmol, cfg, rot, pivot=pivot, state=state)
+    return PreparedScene(rmol, cfg, legend, state)
 
 
 # ---------------------------------------------------------------------------
@@ -753,7 +764,7 @@ def _resolve_filter_indices(spec: AtomSelector | list[AtomSelector] | None, grap
     return resolved
 
 
-def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
+def _hide_metals(mol: Molecule, cfg: "RenderConfig", *, state: "SceneState | None" = None) -> Molecule:
     """Remove metal atoms after hull/pore detection, remapping hull indices.
 
     Unlike ``exclude="M"`` (applied before hull resolution), this keeps metals
@@ -791,19 +802,19 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
     if cfg.hull_atom_indices is not None:
         remapped = _remap_subsets(cfg.hull_atom_indices)
         cfg.hull_atom_indices = remapped
-        if remapped is None and not cfg.hull_vertex_sets:
+        if remapped is None and not (state is not None and state.hull_vertex_sets):
             cfg.show_convex_hull = False
 
-    if cfg.pore_node_ids is not None:
+    if state is not None and state.pore_node_ids is not None:
         remapped_pores: list[list[int]] = []
-        for subset in cfg.pore_node_ids:
+        for subset in state.pore_node_ids:
             news = [old_to_new[i] for i in subset if i in old_to_new]
             if news:
                 remapped_pores.append(news)
-        cfg.pore_node_ids = remapped_pores or None
+        state.pore_node_ids = remapped_pores or None
 
-    if cfg.protein_data is not None and result.protein is not None:
-        cfg.protein_data = result.protein
+    if state is not None and state.protein_data is not None and result.protein is not None:
+        state.protein_data = result.protein
 
     return result
 
@@ -1469,6 +1480,7 @@ def _apply_reference(
     ref_path: Path,
     *,
     ref_mol: Molecule | None = None,
+    state: SceneState | None = None,
 ) -> None:
     """Align *rmol* to an admitted *ref_mol*, or save the current/automatic view once.
 
@@ -1482,11 +1494,11 @@ def _apply_reference(
     if rmol.protein is not None:
         from xyzrender.protein_scene import align_protein_reference
 
-        if align_protein_reference(rmol, cfg, ref_path, ref_mol):
+        if align_protein_reference(rmol, cfg, state if state is not None else SceneState(), ref_path, ref_mol):
             return
 
     if not ref_path.is_file():
-        prepare_view(rmol, cfg, REFERENCE_VIEW)
+        prepare_view(rmol, cfg, REFERENCE_VIEW, state=state)
         rmol.to_xyz(ref_path, title="xyzrender orientation reference")
         return
 
@@ -1539,7 +1551,7 @@ def _apply_reference(
         g2_idx = [all_nodes.index(n) for n in g2_ids]
         pose = RigidTransform.fit(all_pos[g2_idx], ref_pos[g1_idx])
 
-    apply_view(rmol, cfg, pose, positions=all_pos)
+    apply_view(rmol, cfg, pose, positions=all_pos, state=state)
 
 
 _MULTI_OVERLAY_COLORS: tuple[str, ...] = (
@@ -1595,6 +1607,7 @@ def _apply_overlay(
     mol: Molecule,
     rmol: Molecule,
     cfg: "RenderConfig",
+    state: "SceneState",
     overlay: "Molecule | Sequence[Molecule]",
     *,
     view_pose: RigidTransform | None,
@@ -1651,6 +1664,7 @@ def _apply_overlay(
             merged = apply_protein_overlay(
                 rmol,
                 cfg,
+                state,
                 overlay_mol,
                 ov_slot,
                 ov_idx,
@@ -1719,8 +1733,8 @@ def _apply_overlay(
             )
             if len(aligned2) > 0:
                 if rmol.protein is not None and not overlay_mol.oriented:
-                    if cfg.protein_pose is not None:
-                        aligned2 = cfg.protein_pose.points(aligned2)
+                    if state.protein_pose is not None:
+                        aligned2 = state.protein_pose.points(aligned2)
                 elif view_pose is not None:
                     aligned2 = view_pose.points(aligned2)
 
@@ -1766,10 +1780,10 @@ def _apply_overlay(
 
             validate_gradient(ov_slot.config)
             cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=ov_slot.config)]
-        if cfg.protein_data is not None:
+        if state.protein_data is not None:
             from xyzrender.protein_scene import append_overlay_focus_nodes
 
-            append_overlay_focus_nodes(cfg, merged, mol2_nodes)
+            append_overlay_focus_nodes(cfg, state, merged, mol2_nodes)
         if len(overlay_list) == 1:
             cfg.overlay = ov_slot
 
@@ -1778,10 +1792,10 @@ def _apply_overlay(
         cube_data=None,
         cell_data=None,
         oriented=True,
-        protein=(cfg.protein_data or rmol.protein) if rmol.protein is not None else None,
+        protein=(state.protein_data or rmol.protein) if rmol.protein is not None else None,
     )
     if rmol.protein is not None:
-        out.protein_pose = cfg.protein_pose
+        out.protein_pose = state.protein_pose
     return out
 
 
@@ -1808,7 +1822,7 @@ def _validate_and_compute_surfaces(
     from xyzrender.cube_surfaces import project_cube_surface
     from xyzrender.surfaces import resolve_cube_surface
 
-    rmol, cfg = scene.model, scene.config
+    rmol, cfg, state = scene.model, scene.config, scene.state
     bound_cube = resolve_cube_surface(
         rmol,
         cfg,
@@ -1821,7 +1835,7 @@ def _validate_and_compute_surfaces(
         nci=nci,
     )
     if bound_cube is not None:
-        project_cube_surface(rmol.graph, cfg, bound_cube)
+        project_cube_surface(rmol.graph, cfg, bound_cube, state=state)
 
     has_surf = surf is not None and surf is not False
     has_void = void is not None and void is not False
@@ -1829,17 +1843,18 @@ def _validate_and_compute_surfaces(
         from xyzrender.surfaces import build_mol_surface_params, compute_surf_surface, compute_void_surface
 
         s_params, v_params = build_mol_surface_params(
-            cfg, rmol.graph, surf=surf, void=void, has_cube=bound_cube is not None
+            cfg, rmol.graph, state=state, surf=surf, void=void, has_cube=bound_cube is not None
         )
         if s_params is not None:
-            compute_surf_surface(rmol.graph, cfg, s_params, legend=scene.legend)
+            compute_surf_surface(rmol.graph, cfg, s_params, state=state, legend=scene.legend)
         if v_params is not None:
-            compute_void_surface(rmol.graph, cfg, v_params)
+            compute_void_surface(rmol.graph, cfg, v_params, state=state)
 
 
 def _apply_cell_config(
     mol: Molecule,
     cfg: RenderConfig,
+    state: SceneState,
     *,
     axis: str | None,
     axes: bool,
@@ -1850,7 +1865,7 @@ def _apply_cell_config(
     """Configure cell display and return the unexpanded graph for source analysis."""
     mol._source()
     cell_data = cast("CellData", mol.cell_data)
-    cfg.cell_data = cell_data
+    state.cell_data = cell_data
 
     if axes:
         from xyzrender.types import VectorArrow
@@ -1881,7 +1896,7 @@ def _apply_cell_config(
         from xyzrender.align import hkl_view_pose
 
         pose = hkl_view_pose(mol.graph, cell_data, axis)
-        apply_view(mol, cfg, pose)
+        apply_view(mol, cfg, pose, state=state)
 
     unit_graph = mol.graph
     # Supercell replication (must occur before adding ghost atoms)

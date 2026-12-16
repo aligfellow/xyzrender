@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-    from xyzrender.types import Molecule, OverlayConfig, RenderConfig
+    from xyzrender.types import Molecule, OverlayConfig, RenderConfig, SceneState
     from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
@@ -846,8 +846,6 @@ def _protein_tube_region_config(cfg: RenderConfig) -> RenderConfig:
         atom_scale=cfg.atom_scale * 0.65,
         bond_width=cfg.bond_width * 0.72,
         style_regions=[],
-        protein_data=None,
-        overlay_proteins=[],
     )
 
 
@@ -876,6 +874,7 @@ def demote_bystander_nodes(
 def apply_protein_workflow(
     mol: Molecule,
     cfg: RenderConfig,
+    state: SceneState,
     *,
     has_overlay: bool = False,
 ) -> Molecule:
@@ -921,9 +920,9 @@ def apply_protein_workflow(
     has_hero = bool(lig_nodes or ion_nodes or has_overlay)
     tube_nodes = [*sc_nodes, *bystander_lig_nodes] if has_hero else []
     demote_bystander_nodes(rmol.graph, cfg, (*bystander_lig_nodes, *bystander_ion_nodes), tube_nodes)
-    cfg.protein_data = pdata
-    if rmol.protein_pose is not None and cfg.protein_pose is None:
-        cfg.protein_pose = rmol.protein_pose
+    state.protein_data = pdata
+    if rmol.protein_pose is not None and state.protein_pose is None:
+        state.protein_pose = rmol.protein_pose
     return rmol
 
 
@@ -951,22 +950,23 @@ def prune_protein_metadata(
 
 def protein_scene_groups(
     cfg: RenderConfig,
+    state: SceneState,
     graph: nx.Graph,
 ) -> tuple[list[tuple[np.ndarray, float]], bool]:
     """Return ``(bounds_groups, focused)`` for primary and overlay proteins in :func:`scene_bounds`."""
     groups: list[tuple[np.ndarray, float]] = []
-    if cfg.protein_data is not None and cfg.protein_focus:
-        focus_ids = list(cfg.protein_data.active_focus_nodes())
+    if state.protein_data is not None and cfg.protein_focus:
+        focus_ids = list(state.protein_data.active_focus_nodes())
         if focus_ids:
             focus_pts = np.array([graph.nodes[nid]["position"] for nid in focus_ids if nid in graph], dtype=float)
             if len(focus_pts) > 0:
                 groups.append((focus_pts, PROTEIN_FOCUS_PAD))
                 return groups, True
-    if cfg.protein_data is not None:
-        ca_pts = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
+    if state.protein_data is not None:
+        ca_pts = transform_protein_points(state.protein_data.all_ca_positions(), state.protein_pose)
         if len(ca_pts) > 0:
             groups.append((ca_pts, 2.4))
-    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
+    for ov_prot, ov_pose, _ in state.overlay_proteins:
         ov_ca_pts = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
         if len(ov_ca_pts) > 0:
             groups.append((ov_ca_pts, 2.4))
@@ -975,19 +975,20 @@ def protein_scene_groups(
 
 def protein_z_bounds(
     cfg: RenderConfig,
+    state: SceneState,
     graph: nx.Graph,
     pos: np.ndarray,
 ) -> tuple[float, float] | None:
     """Return unified ``(z_front, z_span)`` across ribbons, overlay proteins, and active-site atoms."""
-    if cfg.protein_data is None:
+    if state.protein_data is None:
         return None
     z_parts: list[np.ndarray] = []
     if len(pos) > 0:
         z_parts.append(pos[:, 2])
-    ca_z = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
+    ca_z = transform_protein_points(state.protein_data.all_ca_positions(), state.protein_pose)
     if len(ca_z) > 0:
         z_parts.append(ca_z[:, 2])
-    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
+    for ov_prot, ov_pose, _ in state.overlay_proteins:
         ov_z = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
         if len(ov_z) > 0:
             z_parts.append(ov_z[:, 2])
@@ -1000,7 +1001,7 @@ def protein_z_bounds(
     # Under --focus, anchor fog at the front of the focused active site while preserving
     # full-protein depth span so rear-facing / 360-deg rotations never collapse z_span.
     if cfg.protein_focus:
-        foc_ids = [nid for nid in cfg.protein_data.active_focus_nodes() if nid in graph]
+        foc_ids = [nid for nid in state.protein_data.active_focus_nodes() if nid in graph]
         if foc_ids:
             z_front = float(max(graph.nodes[nid]["position"][2] for nid in foc_ids))
     return (z_front, max(z_front - z_back, full_span))
@@ -1009,6 +1010,7 @@ def protein_z_bounds(
 def align_protein_reference(
     rmol: Molecule,
     cfg: RenderConfig,
+    state: SceneState,
     ref_path: Path,
     ref_mol: Molecule | None,
 ) -> bool:
@@ -1027,7 +1029,7 @@ def align_protein_reference(
                 "pass an existing protein file as --ref or use --overlay"
             )
             raise ValueError(msg)
-        prepare_view(rmol, cfg, REFERENCE_VIEW)
+        prepare_view(rmol, cfg, REFERENCE_VIEW, state=state)
         rmol.to_xyz(ref_path, title="xyzrender orientation reference")
         return True
     if ref_mol is None:
@@ -1038,7 +1040,7 @@ def align_protein_reference(
             logger.warning("ref overrides existing orientation (ref file %s exists)", ref_path)
         target_pose = align_protein_overlay(ref_mol.protein, ref_mol.protein_pose, rmol.protein)
         delta_pose = rmol.protein_pose.inverse().then(target_pose) if rmol.protein_pose is not None else target_pose
-        apply_view(rmol, cfg, delta_pose)
+        apply_view(rmol, cfg, delta_pose, state=state)
         return True
     if len(rmol.graph) == 0:
         msg = (
@@ -1049,31 +1051,32 @@ def align_protein_reference(
     return False
 
 
-def protein_rot_pivot(rmol: Molecule, cfg: RenderConfig) -> np.ndarray | None:
+def protein_rot_pivot(rmol: Molecule, cfg: RenderConfig, state: SceneState) -> np.ndarray | None:
     """Return the camera rotation pivot for a protein scene (active focus or C-alpha centroid)."""
-    if cfg.protein_data is None:
+    if state.protein_data is None:
         return None
     if cfg.protein_focus:
-        f_pts = [rmol.graph.nodes[n]["position"] for n in cfg.protein_data.active_focus_nodes() if n in rmol.graph]
+        f_pts = [rmol.graph.nodes[n]["position"] for n in state.protein_data.active_focus_nodes() if n in rmol.graph]
         if f_pts:
             return np.mean(f_pts, axis=0)
-    ca = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
+    ca = transform_protein_points(state.protein_data.all_ca_positions(), state.protein_pose)
     return ca.mean(axis=0) if len(ca) > 0 else None
 
 
 def append_overlay_focus_nodes(
     cfg: RenderConfig,
+    state: SceneState,
     merged: nx.Graph,
     mol2_nodes: Sequence[int],
 ) -> None:
     """Extend protein ``focus_nodes`` with nearby overlay components (ignoring distant cofactors)."""
-    if cfg.protein_data is None or not mol2_nodes or not (cfg.protein_focus or cfg.protein_data.focus_nodes):
+    if state.protein_data is None or not mol2_nodes or not (cfg.protein_focus or state.protein_data.focus_nodes):
         return
-    existing = [n for n in cfg.protein_data.focus_nodes if n in merged]
+    existing = [n for n in state.protein_data.focus_nodes if n in merged]
     if not existing:
         keep = list(mol2_nodes)
     else:
-        ref_ids = [n for n in (cfg.protein_data.focus_ligand_nodes or existing) if n in merged]
+        ref_ids = [n for n in (state.protein_data.focus_ligand_nodes or existing) if n in merged]
         ref_pts = np.array([merged.nodes[n]["position"] for n in ref_ids], dtype=float)
         keep = []
         sub = merged.subgraph(mol2_nodes)
@@ -1082,12 +1085,13 @@ def append_overlay_focus_nodes(
             if float(np.linalg.norm(c_pts[:, None, :] - ref_pts[None, :, :], axis=2).min()) <= 10.0:
                 keep.extend(sorted(comp))
     if keep:
-        cfg.protein_data = replace(cfg.protein_data, focus_nodes=(*cfg.protein_data.focus_nodes, *keep))
+        state.protein_data = replace(state.protein_data, focus_nodes=(*state.protein_data.focus_nodes, *keep))
 
 
 def apply_protein_overlay(
     rmol: Molecule,
     cfg: RenderConfig,
+    state: SceneState,
     overlay_mol: Molecule,
     ov_slot: OverlayConfig,
     ov_idx: int,
@@ -1098,7 +1102,7 @@ def apply_protein_overlay(
     show_ligands: bool,
     single_overlay: bool,
 ) -> nx.Graph:
-    """Align and merge a secondary protein onto *rmol*, updating ``cfg.overlay_proteins``."""
+    """Align and merge a secondary protein onto *rmol*, updating ``state.overlay_proteins``."""
     from xyzrender.appearance import capture_hydrogen_visibility
     from xyzrender.config import resolve_protein_color_spec, validate_gradient
     from xyzrender.overlay import merge_graphs
@@ -1112,15 +1116,15 @@ def apply_protein_overlay(
         ov_slot.color = resolve_protein_color_spec(cand_col, field_name="overlay_color")
 
     if cfg.auto_align:
-        ov_pose = align_protein_overlay(rmol.protein, cfg.protein_pose, ov_prot)
+        ov_pose = align_protein_overlay(rmol.protein, state.protein_pose, ov_prot)
     elif overlay_mol.protein_pose is not None:
         ov_pose = overlay_mol.protein_pose.then(view_pose) if view_pose is not None else overlay_mol.protein_pose
     elif not overlay_mol.oriented:
-        ov_pose = cfg.protein_pose
+        ov_pose = state.protein_pose
     else:
         ov_pose = view_pose
 
-    cfg.overlay_proteins.append((ov_prot, ov_pose, ov_slot))
+    state.overlay_proteins.append((ov_prot, ov_pose, ov_slot))
 
     g2 = copy.deepcopy(overlay_mol.graph)
     g2_is_raw = False
@@ -1156,9 +1160,9 @@ def apply_protein_overlay(
 
             validate_gradient(ov_slot.config)
             cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=ov_slot.config)]
-        append_overlay_focus_nodes(cfg, merged, mol2_nodes)
-        if _is_specific_focus(cfg.protein_focus) and cfg.protein_data is not None and cfg.protein_data.focus_nodes:
-            foc_now = set(cfg.protein_data.focus_nodes)
+        append_overlay_focus_nodes(cfg, state, merged, mol2_nodes)
+        if _is_specific_focus(cfg.protein_focus) and state.protein_data is not None and state.protein_data.focus_nodes:
+            foc_now = set(state.protein_data.focus_nodes)
             ov_bystanders = [nid for nid in mol2_nodes if nid not in foc_now]
             if ov_bystanders:
                 ov_byst_ligs = [nid for nid in ov_bystanders if merged.nodes[nid].get("protein_role") != "ion"]
@@ -1176,15 +1180,16 @@ def apply_protein_overlay(
 def protein_gif_pivot_and_clip(
     graph: nx.Graph,
     cfg: RenderConfig,
+    state: SceneState,
 ) -> tuple[np.ndarray, bool, float | None]:
     """Return ``(pivot, focused_protein, focus_clip_radius)`` for rotating protein GIFs."""
-    assert cfg.protein_data is not None
-    ca_pts = transform_protein_points(cfg.protein_data.all_ca_positions(), cfg.protein_pose)
-    for ov_prot, ov_pose, _ in cfg.overlay_proteins:
+    assert state.protein_data is not None
+    ca_pts = transform_protein_points(state.protein_data.all_ca_positions(), state.protein_pose)
+    for ov_prot, ov_pose, _ in state.overlay_proteins:
         ov_ca = transform_protein_points(ov_prot.all_ca_positions(), ov_pose)
         if len(ov_ca) > 0:
             ca_pts = np.vstack([ca_pts, ov_ca]) if len(ca_pts) > 0 else ov_ca
-    f_ids = list(cfg.protein_data.active_focus_nodes()) if cfg.protein_focus else []
+    f_ids = list(state.protein_data.active_focus_nodes()) if cfg.protein_focus else []
     if f_ids:
         f_pts = np.array([graph.nodes[nid]["position"] for nid in f_ids if nid in graph], dtype=float)
         if len(f_pts) > 0:

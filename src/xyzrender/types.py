@@ -504,13 +504,40 @@ class Molecule:
         Path(path).write_text("".join(lines))
 
 
+@dataclass
+class SceneState:
+    """Computed, scene-specific geometry, surfaces, and macromolecular poses.
+
+    Separated from reusable :class:`RenderConfig` style preferences so configs
+    stay lightweight, JSON-aligned, and never carry per-render computed state.
+    """
+
+    # Computed surfaces
+    mo_contours: SurfaceContours | None = None
+    dens_contours: SurfaceContours | None = None
+    esp_surface: ESPSurface | None = None
+    nci_contours: NCIContours | None = None
+    mol_surfaces: list[MolecularSurface] = field(default_factory=list)
+    # Crystal & hull/pore runtime geometry
+    cell_data: CellData | None = None
+    pore_node_ids: list[list[int]] | None = None
+    pore_centroids: list[tuple[float, float, float]] | None = None
+    pore_radii: list[float] | None = None
+    hull_vertex_sets: list[list[tuple[float, float, float]]] | None = None
+    # Protein macromolecular structures & poses
+    protein_data: ProteinData | None = None
+    protein_pose: RigidTransform | None = None
+    overlay_proteins: list[tuple[ProteinData, RigidTransform | None, OverlayConfig]] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class PreparedScene:
-    """Owned molecular geometry and config ready for projection or frame motion."""
+    """Owned molecular geometry, style config, legend, and runtime scene state."""
 
     model: Molecule
     config: RenderConfig
     legend: ScalarLegend | None
+    state: SceneState = field(default_factory=SceneState)
 
 
 @dataclass(frozen=True)
@@ -960,11 +987,6 @@ class RenderConfig:
     color_overrides: dict[str, str] | None = None  # element symbol → hex color
     mol_color: str | None = None  # flat color for all atoms + bonds (overrides CPK; highlight paints on top)
     # Surface rendering (shared styling; per-layer opacities optional when surfaces coexist)
-    mo_contours: SurfaceContours | None = None
-    dens_contours: SurfaceContours | None = None
-    esp_surface: ESPSurface | None = None
-    nci_contours: NCIContours | None = None
-    mol_surfaces: list[MolecularSurface] = field(default_factory=list)
     surface_opacity: float | None = None  # None = per-wrapper default (0.7 cubes/void/small-mol surf, nci_opacity NCI)
     surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "creased" | "schematic" | "mesh" | "contour" | "dot"
     surface_bands: int | None = None  # optional override for shaded bands / stylised contour ring count
@@ -1033,7 +1055,6 @@ class RenderConfig:
     skeletal_style: bool = False
     skeletal_label_color: str | None = None  # override all element labels (None = per-element CPK)
     # Crystal / periodic structure
-    cell_data: CellData | None = None
     show_cell: bool = True
     cell_color: str = "#333333"
     cell_line_width: float = 2.0
@@ -1074,22 +1095,11 @@ class RenderConfig:
     pore_spheres: bool = False  # draw inscribed sphere at each pore centroid
     pore_sphere_opacity: float = 0.5
     pore_sphere_color: str = "darkgoldenrod"  # warm antique gold default
-    # Pore geometry: node-ID lists per pore (for hull drawing).
-    pore_node_ids: list[list[int]] | None = None
-    # Pore sphere placement: true centroid + radius from coarse-grained detection.
-    # Transformed by PCA rotation in the renderer for correct placement.
-    pore_centroids: list[tuple[float, float, float]] | None = None
-    pore_radii: list[float] | None = None
-    # Explicit unwrapped 3D vertex sets for hulls that cross periodic boundaries (e.g. hull="pores").
-    hull_vertex_sets: list[list[tuple[float, float, float]]] | None = None
     # Style regions: render subsets of atoms with a different preset/config
     style_regions: list[StyleRegion] = field(default_factory=list)
     # Preset-defined regions: {"M": "flat"} or {"M": {"atom_scale": 4.0}} resolved at render time
     region_specs: dict[str, str | dict] | None = None
     # Protein macromolecular rendering (native ribbons + depth-interleaved ligands/pocket)
-    protein_data: ProteinData | None = None
-    protein_pose: RigidTransform | None = None
-    overlay_proteins: list[tuple[ProteinData, RigidTransform | None, OverlayConfig]] = field(default_factory=list)
     protein_style: str = "cartoon"  # cartoon | cylinders | tube
     protein_color: str = "auto"  # auto | ss | chain | rainbow | plddt | <palette> | <color(s)>
     protein_colors: list[str] | None = None  # optional palette for ss (H, E, C) or chain cycling

@@ -101,7 +101,7 @@ def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
     original = load_trajectory_frames(path)
     captured = {}
 
-    def capture(graph, frames, config, **_):
+    def capture(graph, frames, config, _state, **_):
         captured["frames"] = frames
         captured["graph"] = graph
         captured["config"] = config
@@ -225,17 +225,18 @@ def test_raw_gif_owns_input_and_emits_requested_orientation(tmp_path, motion):
     cfg = RenderConfig(
         auto_orient=True,
         canvas_size=128,
-        cell_data=CellData(lattice=lattice.copy(), cell_origin=origin.copy()),
         show_cell=False,
     )
-    mol = Molecule(graph=graph, cell_data=None)
+    mol = Molecule(graph=graph, cell_data=CellData(lattice=lattice.copy(), cell_origin=origin.copy()))
     out = tmp_path / f"{motion}.gif"
     if motion == "rotation":
-        render_gif(mol, config=cfg, gif_rot="y", rot_frames=4, gif_fps=5, output=out)
+        render_gif(mol, config=cfg, orient=True, ghosts=False, gif_rot="y", rot_frames=4, gif_fps=5, output=out)
     else:
         render_gif(
             mol,
             config=cfg,
+            orient=True,
+            ghosts=False,
             gif_diffuse=True,
             diffuse_frames=4,
             gif_fps=5,
@@ -250,9 +251,9 @@ def test_raw_gif_owns_input_and_emits_requested_orientation(tmp_path, motion):
     assert np.ptp(x) > 2 * np.ptp(y)
     assert [graph.nodes[node]["position"] for node in graph] == [(0.0, -2.0, 0.0), (0.0, 2.0, 0.0)]
     assert "lattice" not in graph.graph
-    assert cfg.cell_data is not None
-    np.testing.assert_array_equal(cfg.cell_data.lattice, lattice)
-    np.testing.assert_array_equal(cfg.cell_data.cell_origin, origin)
+    assert mol.cell_data is not None
+    np.testing.assert_array_equal(mol.cell_data.lattice, lattice)
+    np.testing.assert_array_equal(mol.cell_data.cell_origin, origin)
     assert cfg.auto_orient is True
 
 
@@ -403,7 +404,7 @@ def test_render_gif_normal_mode_selection_and_scale(tmp_path, normal_mode_render
 
     assert mock_load.call_args.kwargs["mode"] == 1
     assert mock_load.call_args.kwargs["save_to_disk"] is False
-    graph, rendered_frames, config = mock_render.call_args.args
+    graph, rendered_frames, config, _state = mock_render.call_args.args
     assert np.allclose(rendered_frames[1]["positions"], [[0.5, 0.0, 0.0], [0.9, 0.0, 0.0]])
     assert not any(data.get("TS") for _i, _j, data in graph.edges(data=True))
     assert config.ts_bonds == []
@@ -503,7 +504,7 @@ def test_render_gif_ts_detection_mode(tmp_path, ts_bonds, auto_detect, expected)
         assert mock_analysis.call_args.kwargs["save_displacement"] is False
     else:
         assert mock_load.call_args.kwargs["save_to_disk"] is False
-    graph, _frames, config = mock_render.call_args.args
+    graph, _frames, config, _state = mock_render.call_args.args
     assert any(data.get("TS") for _i, _j, data in graph.edges(data=True)) is auto_detect
     assert config.ts_bonds == expected
 
@@ -527,7 +528,7 @@ def test_render_gif_normal_mode_keeps_shared_camera_center(tmp_path, normal_mode
         output=tmp_path / "vib.gif",
     )
 
-    _graph, rendered_frames, config = mock_render.call_args.args
+    _graph, rendered_frames, config, _state = mock_render.call_args.args
     initial = np.asarray(rendered_frames[0]["positions"])
     displaced = np.asarray(rendered_frames[1]["positions"])
     np.testing.assert_allclose(initial.mean(axis=0), np.zeros(3), atol=1e-12)
@@ -672,11 +673,11 @@ def test_vibration_admission_binds_generated_geometry_cell_and_nci(tmp_path):
 
     fixed_ncis = mock_render.call_args.kwargs["fixed_ncis"]
     assert [nci.type for nci in fixed_ncis] == ["hbond"]
-    graph, rendered_frames, config = mock_render.call_args.args
-    frame_config = _frame_config(graph, rendered_frames[0], config)
-    assert frame_config.cell_data is not None
-    np.testing.assert_allclose(frame_config.cell_data.lattice, np.diag([8.0, 9.0, 10.0]))
-    np.testing.assert_allclose(frame_config.cell_data.cell_origin, [1.0, 2.0, 3.0])
+    graph, rendered_frames, config, state = mock_render.call_args.args
+    _frame_cfg, frame_state = _frame_config(graph, rendered_frames[0], config, state)
+    assert frame_state.cell_data is not None
+    np.testing.assert_allclose(frame_state.cell_data.lattice, np.diag([8.0, 9.0, 10.0]))
+    np.testing.assert_allclose(frame_state.cell_data.cell_origin, [1.0, 2.0, 3.0])
 
 
 @pytest.mark.parametrize("ts_bonds", [[(1, 1)], [(1, 999)]])
@@ -749,7 +750,7 @@ def test_render_trajectory_gif_trj_bonds(tmp_path):
     frames = load_trajectory_frames(STRUCTURES / "sn2.v000.xyz")
     captured: dict = {}
 
-    def _spy(graph, frames, config, **_):
+    def _spy(graph, frames, config, _state, **_):
         captured["frames"] = frames
         return [b""] * len(frames)
 
@@ -826,7 +827,7 @@ def test_render_gif_variable_atoms_opt_in_reaches_public_renderer(tmp_path):
     trajectory.write_text(_VARIABLE_ATOM_XYZ)
     captured: dict = {}
 
-    def _spy(graph, frames, config, **_):
+    def _spy(graph, frames, config, _state, **_):
         captured["frames"] = frames
         return [b""] * len(frames)
 
@@ -855,7 +856,7 @@ def test_render_trajectory_gif_auto_enables_trj_bonds_for_variable_atoms(tmp_pat
 
     captured: dict = {}
 
-    def _spy(graph, frames, config, **_):
+    def _spy(graph, frames, config, _state, **_):
         captured["frames"] = frames
         return [b""] * len(frames)
 
@@ -902,7 +903,7 @@ def test_render_trajectory_gif_orients_from_matching_reference_frame(tmp_path):
 
     captured: dict = {}
 
-    def _spy(graph, rendered_frames, config, **_):
+    def _spy(graph, rendered_frames, config, _state, **_):
         captured["frames"] = rendered_frames
         return [b""] * len(rendered_frames)
 
@@ -952,7 +953,7 @@ def test_render_trajectory_frame_filters_detected_nci_types(tmp_path):
     from xyzgraph.nci import NCIData
 
     from xyzrender.gif import _render_traj_frame
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph = nx.Graph()
     graph.add_nodes_from(
@@ -981,6 +982,7 @@ def test_render_trajectory_frame_filters_detected_nci_types(tmp_path):
             (0, frame, None),
             graph,
             RenderConfig(),
+            SceneState(),
             analyzer,
             None,
             False,
@@ -1342,15 +1344,15 @@ def test_render_gif_loads_once(tmp_path, mode, renderer):
     from unittest.mock import patch
 
     from xyzrender import gif, readers, render_gif
-    from xyzrender.types import CellData, RenderConfig
 
     source = tmp_path / "charged.xyz"
-    source.write_text("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n" * 2)
-    config = (
-        RenderConfig(cell_data=CellData(lattice=np.array([[0.0, 2.0, 0.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 4.0]])))
+    header = (
+        'Lattice="0 2 0 -3 1 0 0 0 4" charge=-1 multiplicity=1'
         if renderer == "_render_diffuse_gif"
-        else "default"
+        else "charge=-1 multiplicity=1"
     )
+    source.write_text(f"1\n{header}\nCl 0 0 0\n" * 2)
+    config = "default"
     with (
         patch(
             f"xyzrender.gif.{renderer}",
@@ -1475,16 +1477,16 @@ def test_rotation_preserves_molecule_data(tmp_path, monkeypatch, from_path):
     captured = {}
 
     def render(scene, **kwargs):
-        captured.update(graph=scene.model.graph, config=scene.config)
+        captured.update(graph=scene.model.graph, config=scene.config, state=scene.state)
         scene.model.graph.nodes[0]["position"] = (9.0, 9.0, 9.0)
-        scene.config.cell_data.lattice[:] = 9.0
+        scene.state.cell_data.lattice[:] = 9.0
 
     monkeypatch.setattr(gif, "_render_rotation_gif", render)
     monkeypatch.setattr(api, "load", lambda _, **_options: mol)
     api.render_gif(source if from_path else mol, gif_rot=True, ghosts=False, output=tmp_path / "path.gif")
 
     assert captured["graph"] is not mol.graph
-    assert captured["config"].cell_data is not mol.cell_data
+    assert captured["state"].cell_data is not mol.cell_data
     assert captured["config"].show_cell
     np.testing.assert_array_equal(mol.graph.nodes[0]["position"], (0.0, 0.0, 0.0))
     np.testing.assert_array_equal(mol.cell_data.lattice, np.eye(3) * 5)
@@ -1607,7 +1609,7 @@ def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
     from xyzrender.appearance import bind_appearance
     from xyzrender.gif import _axis_angle_matrix, _frame_center, _rotation_axis
     from xyzrender.renderer import animation_viewport, drawing_scene, fit_scene, scene_bounds
-    from xyzrender.types import CellData, RenderConfig
+    from xyzrender.types import CellData, RenderConfig, SceneState
 
     frames = [
         {"symbols": ["C", "C"], "positions": [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]]},
@@ -1622,14 +1624,16 @@ def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
         if reference
         else np.mean([frame["positions"] for frame in frames], axis=(0, 1))
     )
-    center = _frame_center(frames, RenderConfig(cell_data=cell), rotation_axis=axis, reference_frame=reference)
+    center = _frame_center(
+        frames, RenderConfig(), SceneState(cell_data=cell), rotation_axis=axis, reference_frame=reference
+    )
     np.testing.assert_allclose(center, expected_center[:2])
     bounds = []
     for frame in frames:
         graph = nx.Graph()
         graph.add_nodes_from((i, {"symbol": "C", "position": p}) for i, p in enumerate(frame["positions"]))
-        cfg = RenderConfig(cell_data=cell)
-        scene = drawing_scene(graph, cfg, bind_appearance(graph, cfg))
+        cfg = RenderConfig()
+        scene = drawing_scene(graph, cfg, bind_appearance(graph, cfg), SceneState(cell_data=cell))
         pivot = (
             np.asarray(reference["positions"], dtype=float).mean(axis=0)
             if reference
@@ -1660,7 +1664,7 @@ def test_frame_motion_uses_physical_pivot_for_attached_geometry(tmp_path):
 
     from xyzrender.gif import _render_traj_frame
     from xyzrender.renderer import drawing_scene
-    from xyzrender.types import CellData, RenderConfig, VectorArrow
+    from xyzrender.types import CellData, RenderConfig, SceneState, VectorArrow
 
     positions = [[2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]
     graph = nx.Graph()
@@ -1669,7 +1673,8 @@ def test_frame_motion_uses_physical_pivot_for_attached_geometry(tmp_path):
     graph.add_nodes_from((i, {"symbol": "C", "position": tuple(p)}) for i, p in enumerate(positions))
     vector = VectorArrow(origin=np.array([4.0, 0.0, 0.0]), vector=np.array([1.0, 0.0, 0.0]))
     cell = CellData(lattice=np.array([[2.0, 0.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 4.0]]))
-    cfg = RenderConfig(vectors=[vector], pore_centroids=[(4.0, 2.0, 0.0)], cell_data=cell)
+    cfg = RenderConfig(vectors=[vector])
+    state = SceneState(pore_centroids=[(4.0, 2.0, 0.0)], cell_data=cell)
 
     def decorated(source, _ncis):
         result = source.copy()
@@ -1684,6 +1689,7 @@ def test_frame_motion_uses_physical_pivot_for_attached_geometry(tmp_path):
             (0, {"symbols": ["C", "C"], "positions": positions}, 90.0),
             graph,
             cfg,
+            state,
             nci_analyzer=None,
             fixed_ncis=[],
             detect_nci_per_frame=False,
@@ -1704,14 +1710,14 @@ def test_frame_motion_uses_physical_pivot_for_attached_geometry(tmp_path):
     )
     np.testing.assert_allclose(scene.config.vectors[0].origin, [3, 1, 0], atol=1e-12)
     np.testing.assert_allclose(scene.config.vectors[0].vector, [0, 1, 0], atol=1e-12)
-    np.testing.assert_allclose(scene.config.pore_centroids, [[1, 1, 0]], atol=1e-12)
-    np.testing.assert_allclose(scene.config.cell_data.lattice, [[0, 2, 0], [-3, 1, 0], [0, 0, 4]], atol=1e-12)
-    np.testing.assert_allclose(scene.config.cell_data.cell_origin, [3, -3, 0], atol=1e-12)
+    np.testing.assert_allclose(scene.state.pore_centroids, [[1, 1, 0]], atol=1e-12)
+    np.testing.assert_allclose(scene.state.cell_data.lattice, [[0, 2, 0], [-3, 1, 0], [0, 0, 4]], atol=1e-12)
+    np.testing.assert_allclose(scene.state.cell_data.cell_origin, [3, -3, 0], atol=1e-12)
     assert scene.config.vectors[0] is not vector
     np.testing.assert_array_equal(vector.origin, [4, 0, 0])
     np.testing.assert_array_equal(vector.vector, [1, 0, 0])
     np.testing.assert_array_equal(cell.cell_origin, [0, 0, 0])
-    assert cfg.pore_centroids == [(4.0, 2.0, 0.0)]
+    assert state.pore_centroids == [(4.0, 2.0, 0.0)]
 
 
 @pytest.mark.parametrize(("width", "background"), [(240, None), (800, "#ffffff")])

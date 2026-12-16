@@ -478,11 +478,8 @@ def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -
     validate_surface_config(cfg)
     validate_protein_config(cfg)
     cfg.vectors = deepcopy(cfg.vectors)
-    cfg.cell_data = deepcopy(cfg.cell_data)
     cfg.annotations = list(cfg.annotations)
     cfg.style_regions = list(cfg.style_regions)
-    cfg.mol_surfaces = list(cfg.mol_surfaces)
-    cfg.overlay_proteins = list(cfg.overlay_proteins)
     cfg.overlay = copy(cfg.overlay)
     return cfg
 

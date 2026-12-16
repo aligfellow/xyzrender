@@ -302,11 +302,11 @@ def test_add_crystal_images_supercell_matches_generic():
 def test_render_crystal_cell_box(vasp_crystal):
     """render_svg with cell_data + show_cell=True produces exactly 12 cell edges."""
     from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph, cell_data = vasp_crystal
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True)
-    svg = render_svg(graph, cfg)
+    cfg = RenderConfig(show_cell=True)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
 
     # Count lines tagged as cell edges
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
@@ -316,11 +316,11 @@ def test_render_crystal_cell_box(vasp_crystal):
 def test_render_no_cell(vasp_crystal):
     """render_svg with show_cell=False produces no cell-edge lines."""
     from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph, cell_data = vasp_crystal
-    cfg = RenderConfig(cell_data=cell_data, show_cell=False)
-    svg = render_svg(graph, cfg)
+    cfg = RenderConfig(show_cell=False)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
 
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
     assert len(cell_lines) == 0
@@ -341,12 +341,12 @@ def test_render_crystal_with_images(vasp_crystal):
     """Image atoms render with opacity and produce a valid SVG."""
     from xyzrender.crystal import add_crystal_images
     from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     add_crystal_images(graph, cell_data)
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True, periodic_image_opacity=0.5)
-    svg = render_svg(graph, cfg)
+    cfg = RenderConfig(show_cell=True, periodic_image_opacity=0.5)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
     assert svg.startswith("<svg")
     assert "</svg>" in svg
     assert 'opacity="0.50"' in svg
@@ -355,11 +355,11 @@ def test_render_crystal_with_images(vasp_crystal):
 def test_render_crystal_no_images(vasp_crystal):
     """Without add_crystal_images, no opacity attributes appear in atoms/bonds."""
     from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph, cell_data = vasp_crystal
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True, periodic_image_opacity=0.5)
-    svg = render_svg(graph, cfg)
+    cfg = RenderConfig(show_cell=True, periodic_image_opacity=0.5)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
     assert 'opacity="0.50"' not in svg
 
 
@@ -394,13 +394,11 @@ def test_extxyz_lattice_values(extxyz_graph):
 def test_extxyz_cell_box_renders(extxyz_graph):
     """extXYZ --cell path: CellData from graph.graph produces 12 cell edges."""
     from xyzrender.renderer import render_svg
-    from xyzrender.types import CellData, RenderConfig
+    from xyzrender.types import CellData, RenderConfig, SceneState
 
-    cfg = RenderConfig(
-        cell_data=CellData(lattice=np.array(extxyz_graph.graph["lattice"], dtype=float)),
-        show_cell=True,
-    )
-    svg = render_svg(extxyz_graph, cfg)
+    cfg = RenderConfig(show_cell=True)
+    state = SceneState(cell_data=CellData(lattice=np.array(extxyz_graph.graph["lattice"], dtype=float)))
+    svg = render_svg(extxyz_graph, cfg, state=state)
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
     assert len(cell_lines) == 12
 
@@ -460,17 +458,17 @@ def test_orient_hkl_cell_corotates_with_atoms(vasp_crystal):
     import copy
 
     from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     lat_before = cell_data.lattice.copy()
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True)
+    cfg = RenderConfig(show_cell=True)
     _apply_hkl(graph, cell_data, "100", cfg)
 
     # Lattice must have been rotated
     assert not np.allclose(cell_data.lattice, lat_before, atol=1e-6)
     # Render must still produce exactly 12 cell edges
-    svg = render_svg(graph, cfg)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
     assert len(cell_lines) == 12
 
@@ -525,17 +523,17 @@ def test_orient_hkl_cell_corotates_with_ghost_atoms(vasp_crystal):
 
     from xyzrender.crystal import add_crystal_images
     from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     n_real = graph.number_of_nodes()
     add_crystal_images(graph, cell_data)
     assert graph.number_of_nodes() > n_real, "Ghost atoms must have been added"
 
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True, auto_orient=False)
+    cfg = RenderConfig(show_cell=True, auto_orient=False)
     _apply_hkl(graph, cell_data, "110", cfg)
 
-    svg = render_svg(graph, cfg)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
     assert len(cell_lines) == 12
 
