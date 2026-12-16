@@ -1018,7 +1018,7 @@ _POOL_WORKER_FN: Callable | None = None
 
 
 def _init_pool_worker(fn: Callable | None) -> None:
-    """Install the per-pool phase-1 frame worker once so CubeData weakref caches persist across frames."""
+    """Install the per-pool phase-1 frame worker once so per-worker surface caches persist across frames."""
     global _POOL_WORKER_FN  # noqa: PLW0603
     _POOL_WORKER_FN = fn
 
@@ -1042,7 +1042,7 @@ def _parallel_render(
     Preparation returns only bounds; graph/contour payloads stay in temporary
     files until their paint task consumes them. Installing *worker* via the pool
     initializer avoids re-pickling cube grids on every frame and keeps per-worker
-    weakref cube caches warm across frames on both ``fork`` and ``spawn``.
+    surface caches warm across frames on both ``fork`` and ``spawn``.
     """
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor

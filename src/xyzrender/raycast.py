@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d, weak_cube_cache_get, weak_cube_cache_put
+from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d
 from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
-    import weakref
     from collections.abc import Callable
 
 
@@ -677,22 +675,16 @@ class _ActiveIsosurfaceCells:
     cell_radius: float
 
 
-class _Missing(Enum):
-    TOKEN = 0
-
-
-_ISOSURFACE_ACTIVE_CACHE: dict[tuple, tuple[weakref.ref[CubeData], _ActiveIsosurfaceCells | None]] = {}
-
-
 def _get_isosurface_active_cells(
     cube: CubeData,
     isovalue: float,
+    *,
+    cache: dict | None = None,
 ) -> _ActiveIsosurfaceCells | None:
-    """Return GC-safe cached active-cell mask, AABB corners, and surface-shell centers for ``cube >= isovalue``."""
-    key = (id(cube), id(cube.grid_data), float(isovalue))
-    cached = weak_cube_cache_get(_ISOSURFACE_ACTIVE_CACHE, key, cube, _Missing.TOKEN)
-    if cached is not _Missing.TOKEN:
-        return cached
+    """Return active-cell mask, AABB corners, and surface-shell centers for ``cube >= isovalue``."""
+    key = ("_active_cells", id(cube), id(cube.grid_data), float(isovalue))
+    if cache is not None and key in cache:
+        return cache[key]
 
     vflat, vshape = _as_f32_flat(cube.grid_data)
     if vshape[0] < 2 or vshape[1] < 2 or vshape[2] < 2:
@@ -724,7 +716,8 @@ def _get_isosurface_active_cells(
                 surf_centers=surf_centers,
                 cell_radius=r_cell,
             )
-    weak_cube_cache_put(_ISOSURFACE_ACTIVE_CACHE, key, cube, result)
+    if cache is not None:
+        cache[key] = result
     return result
 
 
@@ -741,9 +734,10 @@ def raycast_cube_isosurface(
     full_max: bool = False,
     res: int = 140,
     fixed_bounds: tuple[float, float, float, float] | None = None,
+    cache: dict | None = None,
 ) -> CubeRaycast2D | None:
     """March orthographic rays front-to-back through a 3D cube via exact active-cell 3D DDA."""
-    active_info = _get_isosurface_active_cells(dens_cube, isovalue)
+    active_info = _get_isosurface_active_cells(dens_cube, isovalue, cache=cache)
     if active_info is None:
         return None
     ca_flat = active_info.active_flat

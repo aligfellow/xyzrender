@@ -352,10 +352,8 @@ def test_render_rot_frame_reused_worker_does_not_mutate_scene(tmp_path):
 
 
 def test_refine_coarse_cube_accuracy_per_axis_and_gc():
-    """refine_coarse_cube refines only coarse axes with exact cubic/boundary accuracy and GC-safe caching."""
-    import gc
-
-    from xyzrender.cube import _REFINED_CUBE_CACHE, refine_coarse_cube
+    """refine_coarse_cube refines only coarse axes with exact cubic/boundary accuracy and operation-scoped caching."""
+    from xyzrender.cube import refine_coarse_cube
 
     # Fine cube (all steps <= 0.40 Bohr): zero-copy identity fast path
     fine = CubeData(
@@ -401,13 +399,14 @@ def test_refine_coarse_cube_accuracy_per_axis_and_gc():
     capped = refine_coarse_cube(coarse, max_voxels=500)
     assert capped.grid_shape == (8, 5, 11)
 
-    # Per-process cache hit & weakref GC eviction
-    assert refine_coarse_cube(coarse) is refined
-    key = (id(coarse), id(coarse.grid_data), 0.40, 1_500_000)
-    assert key in _REFINED_CUBE_CACHE
-    del coarse, refined, capped
-    gc.collect()
-    assert key not in _REFINED_CUBE_CACHE
+    # Operation-scoped cache hit (GIF worker reuse) vs fresh computation without cache (in-place mutation safety)
+    op_cache: dict = {}
+    cached_ref = refine_coarse_cube(coarse, cache=op_cache)
+    assert refine_coarse_cube(coarse, cache=op_cache) is cached_ref
+    coarse.grid_data[:] += 10.0
+    mutated = refine_coarse_cube(coarse)
+    np.testing.assert_allclose(mutated.grid_data[0::2, :, 0::2], coarse.grid_data, atol=1e-6)
+    assert not np.allclose(mutated.grid_data, refined.grid_data)
 
 
 def test_coarse_nci_recompute_handles_refined_grid():
@@ -462,10 +461,8 @@ def test_coarse_nci_recompute_handles_refined_grid():
 
 
 def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
-    """Negative voxel counts convert Angstrom steps to Bohr, and _WORKER_NCI_DATA never pins fine cubes."""
-    import gc
-
-    from xyzrender.cube_surfaces import _WORKER_NCI_DATA, _get_nci_worker_data, find_nci_regions
+    """Negative voxel counts convert Angstrom steps to Bohr, and NCI worker data caches per operation."""
+    from xyzrender.cube_surfaces import _get_nci_worker_data, find_nci_regions
 
     # 1. Angstrom step vectors (negative N_i on 1, 2, or 3 axes)
     for signs in ((-2, 2, 2), (-2, -2, 2), (-2, -2, -2)):
@@ -487,8 +484,7 @@ def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
             expected = 0.5 / BOHR_TO_ANG if s < 0 else 0.5
             np.testing.assert_allclose(c.steps[ax, ax], expected, rtol=1e-6)
 
-    # 2. _WORKER_NCI_DATA evicts cleanly on GC when dens_r is dens_cube (even if dens_cube is grad_cube)
-    before = len(_WORKER_NCI_DATA)
+    # 2. _get_nci_worker_data reuses within an operation cache and never retains global state
     n = 10
     coords = np.linspace(-1.2, 1.2, n, dtype=np.float32)
     xx, yy, zz = np.meshgrid(coords, coords, coords, indexing="ij")
@@ -503,20 +499,56 @@ def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
     )
     regions = find_nci_regions(fine.grid_data, fine.steps, isovalue=0.04, mode="high_field")
     assert regions
-    _get_nci_worker_data(fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions)
-    assert len(_WORKER_NCI_DATA) >= before + 1
-    del fine, regions
-    gc.collect()
-    assert len(_WORKER_NCI_DATA) == before
+    op_cache: dict = {}
+    d1 = _get_nci_worker_data(
+        fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
+    )
+    d2 = _get_nci_worker_data(
+        fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
+    )
+    assert d1 is d2
+    d3 = _get_nci_worker_data(fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions)
+    assert d3 is not d1
+
+
+def test_inplace_cube_mutation_renders_fresh_continuous_and_binary():
+    """Mutating cube.grid_data[:] in place between renders must never return stale cached geometry."""
+    import networkx as nx
+
+    from xyzrender.api import render
+    from xyzrender.types import Molecule
+
+    def _sphere_field(cx: float, *, binary: bool) -> np.ndarray:
+        ax = np.linspace(-3.0, 3.0, 13, dtype=np.float32)
+        xx, yy, zz = np.meshgrid(ax, ax, ax, indexing="ij")
+        r2 = (xx - cx) ** 2 + yy**2 + zz**2
+        if binary:
+            return (r2 <= 1.2**2).astype(np.float32)
+        return np.exp(-r2 / 1.0).astype(np.float32)
+
+    for binary in (False, True):
+        g = nx.Graph()
+        g.add_node(0, symbol="C", atomic_number=6, position=(0.0, 0.0, 0.0))
+        cube = CubeData(
+            atoms=[("C", (0.0, 0.0, 0.0))],
+            origin=np.full(3, -3.0),
+            steps=np.eye(3) * 0.5,  # > 0.40 Bohr triggers coarse refinement too
+            grid_shape=(13, 13, 13),
+            grid_data=_sphere_field(-1.2, binary=binary),
+            mo_index=None,
+        )
+        mol = Molecule(graph=g, cube_data=cube)
+        svg1 = str(render(mol, cube=True, iso=0.5, orient=False))
+        cube.grid_data[:] = _sphere_field(1.2, binary=binary)
+        svg2 = str(render(mol, cube=True, iso=0.5, orient=False))
+        assert svg1 != svg2
 
 
 def test_centralized_tight_bounds_fast_blur_and_active_cache():
-    """All cube routes get tight rotation bounds, fast blur matches edge-pad, and active cache evicts on GC."""
-    import gc
-
+    """All cube routes get tight rotation bounds, fast blur matches edge-pad, and active cells cache per operation."""
     from xyzrender.api import load
     from xyzrender.contours import cube_corners_ang, cube_frame_bounds, gaussian_blur_2d
-    from xyzrender.raycast import _ISOSURFACE_ACTIVE_CACHE, _get_isosurface_active_cells
+    from xyzrender.raycast import _get_isosurface_active_cells
     from xyzrender.surfaces import bind_surface, prime_surface_rotation_bounds, recompute_surface
     from xyzrender.types import DensParams, MOParams, RenderConfig
 
@@ -555,7 +587,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     ref = sliding_window_view(np.pad(ref, ((pad, pad), (0, 0)), mode="edge"), size, axis=0) @ k
     np.testing.assert_allclose(got, ref, atol=1e-6)
 
-    # 3. _get_isosurface_active_cells caches and evicts on cube GC
+    # 3. _get_isosurface_active_cells caches inside an explicit operation dict and skips global caching
     tmp = CubeData(
         atoms=[("H", (0.0, 0.0, 0.0))],
         origin=np.zeros(3),
@@ -564,14 +596,12 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
         grid_data=np.ones((5, 5, 5), dtype=np.float32),
         mo_index=None,
     )
-    key = (id(tmp), id(tmp.grid_data), 0.5)
-    res1 = _get_isosurface_active_cells(tmp, 0.5)
+    op_cache: dict = {}
+    res1 = _get_isosurface_active_cells(tmp, 0.5, cache=op_cache)
     assert res1 is not None
-    assert _get_isosurface_active_cells(tmp, 0.5) is res1
-    assert key in _ISOSURFACE_ACTIVE_CACHE
-    del tmp, res1
-    gc.collect()
-    assert key not in _ISOSURFACE_ACTIVE_CACHE
+    assert _get_isosurface_active_cells(tmp, 0.5, cache=op_cache) is res1
+    tmp.grid_data[:] = 0.0
+    assert _get_isosurface_active_cells(tmp, 0.5) is None
 
 
 def test_ocr_audit_regression_fixes():

@@ -1924,14 +1924,12 @@ def test_cavity_immutability_wireframe_and_fast_sweeping():
 
 
 def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
-    """Verify negative-min cube oob_val, pad_and_contour_levels edge cases, MO weakref GC, and supercell+hide_metals."""
-    import gc
-
+    """Verify negative-min oob_val, pad_and_contour_levels edge cases, MO cache reuse, and supercell+hide_metals."""
     import networkx as nx
 
     from xyzrender.contours import CropWindow, pad_and_contour_levels
     from xyzrender.cube import CubeData
-    from xyzrender.cube_surfaces import _WORKER_LOBE_BATCHES, _get_mo_lobe_batch, find_3d_lobes
+    from xyzrender.cube_surfaces import _get_mo_lobe_batch, find_3d_lobes
     from xyzrender.raycast import raycast_cube_isosurface
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import resolve_surface_nodes
@@ -2024,8 +2022,7 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
     assert unsorted[2] == []
     assert pad_and_contour_levels(np.empty((0, 0), dtype=np.float32), [0.5], crop) == [[]]
 
-    # 3. MO worker batch cache evicts cleanly via weakref when CubeData is garbage-collected
-    before = len(_WORKER_LOBE_BATCHES)
+    # 3. MO lobe batch reuses within an explicit operation cache without retaining global state
     tmp_cube = CubeData(
         atoms=[],
         origin=np.full(3, -3.0),
@@ -2035,11 +2032,10 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
         mo_index=1,
     )
     lobes = find_3d_lobes(tmp_cube.grid_data, 0.2, steps=tmp_cube.steps)
-    _get_mo_lobe_batch(tmp_cube, 0.2, lobes)
-    assert len(_WORKER_LOBE_BATCHES) >= before + 1
-    del tmp_cube
-    gc.collect()
-    assert len(_WORKER_LOBE_BATCHES) == before
+    op_cache: dict = {}
+    b1 = _get_mo_lobe_batch(tmp_cube, 0.2, lobes, cache=op_cache)
+    assert _get_mo_lobe_batch(tmp_cube, 0.2, lobes, cache=op_cache) is b1
+    assert _get_mo_lobe_batch(tmp_cube, 0.2, lobes) is not b1
 
     # 4. _hide_metals remaps _STYLE_SOURCE on supercell replicas so surf & atom_cmap still match
     g = nx.Graph()
@@ -2254,11 +2250,12 @@ def test_pore_cube_binary_and_sdf_spacings_auto_interleaved_dens(tmp_path, caffe
 
         parsed_bin = parse_cube(bin_cube)
         assert is_binary_grid(parsed_bin.grid_data) is True
-        sm = smooth_binary_cube(parsed_bin, 0.5)
+        op_cache: dict = {}
+        sm = smooth_binary_cube(parsed_bin, 0.5, cache=op_cache)
         assert sm is not parsed_bin
         assert is_binary_grid(sm.grid_data) is False
-        # Cached via weakref on repeated call
-        assert smooth_binary_cube(parsed_bin, 0.5) is sm
+        # Cached within an explicit operation cache on repeated call
+        assert smooth_binary_cube(parsed_bin, 0.5, cache=op_cache) is sm
 
         # Non-enclosing cubes resolve z_depth strictly between back and front cage atoms
         dc_bin = build_density_contours(parsed_bin, isovalue=0.5, color="#cd853f")

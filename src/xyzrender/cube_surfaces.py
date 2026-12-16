@@ -17,7 +17,6 @@ two underlying 3D DDA pipelines built on :mod:`xyzrender.contours` and
 from __future__ import annotations
 
 import logging
-import weakref
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import TYPE_CHECKING
@@ -66,7 +65,7 @@ from xyzrender.contours import (
     tight_loop_bounds,
     voxel_positions_ang,
 )
-from xyzrender.cube import CubeData, prepare_cube, refine_coarse_cube, weak_cube_cache_get, weak_cube_cache_put
+from xyzrender.cube import CubeData, prepare_cube, refine_coarse_cube
 from xyzrender.raycast import (
     CubeRaycast2D,
     MOLobeBatch,
@@ -443,9 +442,10 @@ def build_density_contours(
     surface_bands: int | None = None,
     surface_gradient_strength: float = 1.25,
     upper_dens: float | None = None,
+    cache: dict | None = None,
 ) -> SurfaceContours:
     """Build monochrome density isosurface contours from a cube via 3D ray-casting."""
-    cube = prepare_cube(cube, isovalue)
+    cube = prepare_cube(cube, isovalue, cache=cache)
     want_shade = surface_style in SHADED_STYLES and surface_gradient_strength > 0
     rc = raycast_cube_isosurface(
         cube,
@@ -458,6 +458,7 @@ def build_density_contours(
         full_max=(surface_style == "schematic"),
         res=120 if fixed_bounds is not None else 135,
         fixed_bounds=fixed_bounds,
+        cache=cache,
     )
     if rc is None or not rc.hit.any():
         logger.warning("No density contours at isovalue %.4g", isovalue)
@@ -758,10 +759,11 @@ def build_esp_surface(
     surface_bands: int | None = None,
     surface_gradient_strength: float = 1.25,
     upper_dens: float | None = None,
+    cache: dict | None = None,
 ) -> ESPSurface:
     """Build a pure-vector scalar-mapped surface via exact 3D cube ray-casting."""
-    dens_cube = prepare_cube(dens_cube, params.isovalue)
-    esp_cube = prepare_cube(esp_cube)
+    dens_cube = prepare_cube(dens_cube, params.isovalue, cache=cache)
+    esp_cube = prepare_cube(esp_cube, cache=cache)
     isovalue = params.isovalue
 
     rc = raycast_cube_isosurface(
@@ -776,6 +778,7 @@ def build_esp_surface(
         full_max=(surface_style == "schematic"),
         res=125 if fixed_bounds is not None else 140,
         fixed_bounds=fixed_bounds,
+        cache=cache,
     )
     if rc is None or not rc.hit.any() or rc.esp_front is None:
         x_min, x_max, y_min, y_max = fixed_bounds if fixed_bounds is not None else (0.0, 0.0, 0.0, 0.0)
@@ -1349,17 +1352,20 @@ def mo_lobe_svg_items(
     )
 
 
-_WORKER_LOBE_BATCHES: dict[tuple[int, int, float], tuple[weakref.ref[CubeData], MOLobeBatch]] = {}
-
-
-def _get_mo_lobe_batch(cube: CubeData, isovalue: float, lobes_3d: list[Lobe3D]) -> MOLobeBatch:
-    """Lazily build and cache multi-lobe ownership/halo tables per worker process."""
-    key = (id(cube), id(cube.grid_data), float(isovalue))
-    cached = weak_cube_cache_get(_WORKER_LOBE_BATCHES, key, cube)
-    if cached is not None:
-        return cached
+def _get_mo_lobe_batch(
+    cube: CubeData,
+    isovalue: float,
+    lobes_3d: list[Lobe3D],
+    *,
+    cache: dict | None = None,
+) -> MOLobeBatch:
+    """Lazily build and cache multi-lobe ownership/halo tables within an operation cache."""
+    key = ("_mo_lobe_batch", id(cube), id(cube.grid_data), float(isovalue))
+    if cache is not None and key in cache:
+        return cache[key]
     batch = prepare_mo_lobe_batch(cube, isovalue, [lb.flat_indices for lb in lobes_3d], [lb.phase for lb in lobes_3d])
-    weak_cube_cache_put(_WORKER_LOBE_BATCHES, key, cube, batch, max_entries=4)
+    if cache is not None:
+        cache[key] = batch
     return batch
 
 
@@ -1673,19 +1679,6 @@ def build_nci_contours(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _NCIWorkerEntry:
-    """Cached per-worker refined NCI cubes and DDA batch (weak-referenced to *dens_cube*)."""
-
-    dens_ref: weakref.ref[CubeData]
-    field_cube: CubeData
-    refined_dens: CubeData | None
-    batch: MOLobeBatch | None
-
-
-_WORKER_NCI_DATA: dict[tuple[object, ...], tuple[weakref.ref[CubeData], _NCIWorkerEntry]] = {}
-
-
 def _get_nci_worker_data(
     grad_cube: CubeData,
     dens_cube: CubeData,
@@ -1694,9 +1687,11 @@ def _get_nci_worker_data(
     surface_mode: str,
     dens_cutoff: float | None,
     regions: list[Lobe3D],
+    cache: dict | None = None,
 ) -> tuple[CubeData, CubeData, MOLobeBatch | None]:
-    """Lazily build and cache refined NCI cubes + DDA batch per worker process."""
+    """Lazily build and cache refined NCI cubes + DDA batch within an operation cache."""
     key = (
+        "_nci_worker_data",
         id(grad_cube),
         id(grad_cube.grid_data),
         id(dens_cube),
@@ -1705,9 +1700,8 @@ def _get_nci_worker_data(
         float(isovalue),
         dens_cutoff,
     )
-    entry = weak_cube_cache_get(_WORKER_NCI_DATA, key, grad_cube)
-    if entry is not None and entry.dens_ref() is dens_cube:
-        return entry.field_cube, (entry.refined_dens if entry.refined_dens is not None else dens_cube), entry.batch
+    if cache is not None and key in cache:
+        return cache[key]
     field_cube, dens_r = _prepare_nci_cubes(
         grad_cube, dens_cube, isovalue, surface_mode=surface_mode, dens_cutoff=dens_cutoff
     )
@@ -1716,16 +1710,10 @@ def _get_nci_worker_data(
         if regions
         else None
     )
-    # Never hold a strong reference to dens_cube itself inside the weak-keyed cache entry.
-    cached = _NCIWorkerEntry(
-        dens_ref=weakref.ref(dens_cube),
-        field_cube=field_cube,
-        refined_dens=None if dens_r is dens_cube else dens_r,
-        batch=batch,
-    )
-    weak_cube_cache_put(_WORKER_NCI_DATA, key, grad_cube, cached, max_entries=4)
-    weakref.finalize(dens_cube, _WORKER_NCI_DATA.pop, key, None)
-    return field_cube, dens_r, batch
+    result = (field_cube, dens_r, batch)
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
 def prime_nci_cache(
@@ -1870,10 +1858,10 @@ def project_cube_surface(
     if isinstance(params, MOParams):
         if cache is not None:
             prime_mo_cache(surface.cube, params.isovalue, cache)
-            cube_in = prepare_cube(surface.cube, params.isovalue)
+            cube_in = prepare_cube(surface.cube, params.isovalue, cache=cache)
             lobes_3d = cache["lobes_3d"]
             lobe_pos_list = cache.get("lobe_pos_list")
-            lobe_batch = _get_mo_lobe_batch(cube_in, params.isovalue, lobes_3d)
+            lobe_batch = _get_mo_lobe_batch(cube_in, params.isovalue, lobes_3d, cache=cache)
         else:
             cube_in = surface.cube
             lobes_3d = lobe_pos_list = lobe_batch = None
@@ -1919,6 +1907,7 @@ def project_cube_surface(
             surface_bands=cfg.surface_bands,
             surface_gradient_strength=cfg.surface_gradient_strength,
             upper_dens=cache.get("_upper_dens") if cache is not None else None,
+            cache=cache,
         )
     elif isinstance(params, NCIParams):
         if surface.aux_cube is None:
@@ -1943,6 +1932,7 @@ def project_cube_surface(
                     surface_mode=cache["nci_mode"],
                     dens_cutoff=params.dens_cutoff,
                     regions=regions,
+                    cache=cache,
                 )
             else:
                 field_cube, dens_in, batch = None, surface.cube, None
@@ -1992,6 +1982,7 @@ def project_cube_surface(
             surface_bands=cfg.surface_bands,
             surface_gradient_strength=cfg.surface_gradient_strength,
             upper_dens=cache.get("_upper_dens") if cache is not None else None,
+            cache=cache,
         )
     else:
         raise TypeError(f"Unsupported cube surface params: {type(params).__name__}")
