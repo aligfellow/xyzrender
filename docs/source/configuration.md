@@ -274,7 +274,7 @@ If you find yourself repeating the same `--config + flag` combination across man
    ```python
    cfg = build_config("./my_style.json")
    cfg.surface_style = "mesh"
-   cfg.mo_outline_width = 5.0
+   cfg.surface_outline_width = 2.0
    cfg.overlay.color = "teal"
    render(mol, config=cfg)
    ```

@@ -560,7 +560,7 @@ def compute_cavity_volume(
        topological prominence ``D(x*) - B(x*)``, preventing both large-pore
        hollowing (MOFs, large cages) and exterior false positives (flat sheets,
        parallel plates, crevices between separated cages).
-    3. Two-probe SES subtraction using exact O(N) ``edt_3d``: an outer rolling
+    3. Two-probe SES subtraction using exact anisotropic ``edt_3d``: an outer rolling
        probe (automatic proportional minimax ``max(b_pk + 0.25, min(4.0, 2.5*b_pk))``
        or explicit *probe_out*) seals open windows with exact additive 6-face BC,
        while an inner probe rolls strictly inside the sealed zone and dilates back
@@ -729,21 +729,51 @@ def compute_cavity_volume(
     if not emitted:
         return None
 
-    f_cav = np.full((nx, ny, nz), -3.0, dtype=np.float32)
-    best_depth = 0.0
-    for _, (i0, i1, j0, j1, k0, k1), f_loc, d_pk in emitted:
-        best_depth = max(best_depth, d_pk)
-        f_cav[i0:i1, j0:j1, k0:k1] = np.maximum(
-            f_cav[i0:i1, j0:j1, k0:k1],
-            np.maximum(f_loc, np.float32(-3.0)),
-        )
+    def _assemble_smoothed_field(
+        selected: list[tuple[int, tuple[int, int, int, int, int, int], np.ndarray, float]],
+    ) -> tuple[np.ndarray, float]:
+        f_out = np.full((nx, ny, nz), -3.0, dtype=np.float32)
+        depth = 0.0
+        for _, (i0, i1, j0, j1, k0, k1), f_loc, d_pk in selected:
+            depth = max(depth, d_pk)
+            f_out[i0:i1, j0:j1, k0:k1] = np.maximum(
+                f_out[i0:i1, j0:j1, k0:k1],
+                np.maximum(f_loc, np.float32(-3.0)),
+            )
+        if smooth_sigma > 0:
+            f_blurred = gaussian_blur_3d(f_out, sigma=smooth_sigma)
+            if (f_blurred > 0.0).any():
+                f_out = f_blurred
+        return f_out, depth
 
-    if smooth_sigma > 0:
-        f_blurred = gaussian_blur_3d(f_cav, sigma=smooth_sigma)
-        if (f_blurred > 0.0).any():
-            f_cav = f_blurred
+    f_cav, best_depth = _assemble_smoothed_field(emitted)
+    if min_volume > 0.0:
+        pos_mask = f_cav > 0.0
+        comps = connected_components_3d_flat(pos_mask)
+        passing = [cc for cc in comps if len(cc) * vox_vol >= min_volume]
+        if not passing:
+            return None
+        if len(passing) < len(comps):
+            passing_mask = np.zeros(n_vox, dtype=bool)
+            for cc in passing:
+                passing_mask[cc] = True
+            passing_3d = passing_mask.reshape(nx, ny, nz)
+            emitted = [
+                cand
+                for cand in emitted
+                if (
+                    passing_3d[cand[1][0] : cand[1][1], cand[1][2] : cand[1][3], cand[1][4] : cand[1][5]]
+                    & (cand[2] > 0.0)
+                ).any()
+            ]
+            if not emitted:
+                return None
+            f_cav, best_depth = _assemble_smoothed_field(emitted)
     pos_idx = np.argwhere(f_cav > 0.0)
     if pos_idx.size == 0:
+        return None
+    approx_vol = float(len(pos_idx)) * vox_vol
+    if approx_vol < min_volume:
         return None
     cube = CubeData(
         atoms=[],
@@ -755,7 +785,6 @@ def compute_cavity_volume(
     )
     voxels = np.column_stack([gx[pos_idx[:, 0]], gy[pos_idx[:, 1]], gz[pos_idx[:, 2]]])
     voxels.setflags(write=False)
-    approx_vol = float(len(pos_idx)) * (step**3)
     logger.info(
         "Void cavity: %d pocket(s), ~%.0f A^3 (max clearance %.2f A, voxel %.2f A)",
         len(emitted),

@@ -2353,12 +2353,13 @@ def test_cavity_tight_dimer_and_unprimed_void_pose():
     )
     dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
 
-    # Two identical tiny cages (R=3.2 A, vdw=1.7 -> ~1.5 A cavity radius each, small volume) separated by 12 A
+    # Two identical tiny cages (R=3.1 A, vdw=1.7 -> ~3.4 A^3 reported each) separated by 12 A
     cage_a = dirs * 3.1 + np.array([-6.0, 0.0, 0.0])
     cage_b = dirs * 3.1 + np.array([6.0, 0.0, 0.0])
     dimer_pos = np.vstack([cage_a, cage_b])
     dimer_rad = np.full(len(dimer_pos), 1.7)
-    vol = compute_cavity_volume(dimer_pos, dimer_rad, grid_n=40)
+    assert compute_cavity_volume(dimer_pos, dimer_rad, grid_n=40, min_volume=4.0) is None
+    vol = compute_cavity_volume(dimer_pos, dimer_rad, grid_n=40, min_volume=2.0)
     assert vol is not None
     assert vol.approx_volume > 0.0
     assert vol.r_max > 0.0
@@ -2887,6 +2888,13 @@ def test_compute_void_enforces_min_volume_and_explicit_grid_n():
     # High min_volume must return None — never restore rejected cavities, even with explicit probe.
     assert xr.compute_void(mol, min_volume=1000.0) is None
     assert xr.compute_void(mol, min_volume=1000.0, probe=0.5) is None
+
+    # Threshold applies to the final reported (post-smoothing) volume: a threshold above approx_volume rejects it.
+    assert xr.compute_void(mol, grid_n=48, min_volume=v_base.approx_volume + 1.0) is None
+    v_cage = xr.compute_void(STRUCTURES / "pd_cage.xyz", atoms="1-138")
+    assert v_cage is not None
+    assert v_cage.approx_volume < 250.0
+    assert xr.compute_void(STRUCTURES / "pd_cage.xyz", atoms="1-138", min_volume=250.0) is None
 
     # Explicit grid_n > 96 must genuinely refine spacing beyond the auto-supercell 96 cap.
     v_96 = xr.compute_void(mol, grid_n=96)

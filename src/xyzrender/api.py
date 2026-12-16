@@ -865,7 +865,8 @@ def compute_void(
     trim:
         Optional frontier trim distance at open windows in Å. ``None`` auto-scales.
     min_volume:
-        Minimum pocket volume noise floor in Å³ (default ``4.0``).
+        Minimum reported (post-smoothing) cavity volume in Å³ (default ``4.0``).
+        Cavities whose final smoothed volume falls below this threshold are discarded.
     grid_n:
         Base voxel resolution along the longest axis (default ``48``).
     smooth_sigma:
