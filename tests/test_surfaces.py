@@ -2980,3 +2980,30 @@ def test_prime_cube_caches_skip_redundant_prepare_cube(monkeypatch, tmp_path):
     )
     assert gif_res.path.read_bytes()[:6] == b"GIF89a"
     assert edt_calls == 2
+
+
+def test_cavity_n_cavities_matches_final_smoothed_components():
+    """n_cavities reflects surviving connected components after smoothing, not pre-smoothing candidates."""
+    from xyzrender.contours import connected_components_3d_flat
+    from xyzrender.mol_surface import compute_cavity_volume
+
+    rng = np.random.default_rng(7)
+    u = rng.normal(size=(80, 3))
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    big_cage = u * 4.2
+    small_cage = u * 2.55 + np.array([12.0, 0.0, 0.0])
+    pos = np.vstack([big_cage, small_cage])
+    rad = np.full(len(pos), 1.7)
+
+    # Without smoothing, both cages produce positive cavities; with smoothing, the tiny pocket vanishes.
+    vol_raw = compute_cavity_volume(pos, rad, grid_n=64, smooth_sigma=0.0, min_volume=0.0)
+    vol_smooth = compute_cavity_volume(pos, rad, grid_n=64, smooth_sigma=1.5, min_volume=0.0)
+    vol_default = compute_cavity_volume(pos, rad, grid_n=64, smooth_sigma=1.5)
+    assert vol_raw is not None
+    assert vol_raw.n_cavities == 2
+    for vol in (vol_smooth, vol_default):
+        assert vol is not None
+        assert vol.cube is not None
+        actual_comps = len(connected_components_3d_flat(vol.cube.grid_data > 0.0))
+        assert actual_comps == 1
+        assert vol.n_cavities == actual_comps

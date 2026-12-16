@@ -747,13 +747,15 @@ def compute_cavity_volume(
         return f_out, depth
 
     f_cav, best_depth = _assemble_smoothed_field(emitted)
+    pos_mask = f_cav > 0.0
+    final_comps = connected_components_3d_flat(pos_mask)
+    if not final_comps:
+        return None
     if min_volume > 0.0:
-        pos_mask = f_cav > 0.0
-        comps = connected_components_3d_flat(pos_mask)
-        passing = [cc for cc in comps if len(cc) * vox_vol >= min_volume]
+        passing = [cc for cc in final_comps if len(cc) * vox_vol >= min_volume]
         if not passing:
             return None
-        if len(passing) < len(comps):
+        if len(passing) < len(final_comps):
             passing_mask = np.zeros(n_vox, dtype=bool)
             for cc in passing:
                 passing_mask[cc] = True
@@ -769,12 +771,17 @@ def compute_cavity_volume(
             if not emitted:
                 return None
             f_cav, best_depth = _assemble_smoothed_field(emitted)
-    pos_idx = np.argwhere(f_cav > 0.0)
+            pos_mask = f_cav > 0.0
+            final_comps = connected_components_3d_flat(pos_mask)
+            if not final_comps:
+                return None
+    pos_idx = np.argwhere(pos_mask)
     if pos_idx.size == 0:
         return None
     approx_vol = float(len(pos_idx)) * vox_vol
     if approx_vol < min_volume:
         return None
+    n_cavities = len(final_comps)
     cube = CubeData(
         atoms=[],
         origin=lo / BOHR_TO_ANG,
@@ -787,7 +794,7 @@ def compute_cavity_volume(
     voxels.setflags(write=False)
     logger.info(
         "Void cavity: %d pocket(s), ~%.0f A^3 (max clearance %.2f A, voxel %.2f A)",
-        len(emitted),
+        n_cavities,
         approx_vol,
         best_depth,
         step,
@@ -798,7 +805,7 @@ def compute_cavity_volume(
         cube=cube,
         r_max=best_depth,
         approx_volume=approx_vol,
-        n_cavities=len(emitted),
+        n_cavities=n_cavities,
     )
 
 
