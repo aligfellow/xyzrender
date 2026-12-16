@@ -445,7 +445,7 @@ def build_density_contours(
     cache: dict | None = None,
 ) -> SurfaceContours:
     """Build monochrome density isosurface contours from a cube via 3D ray-casting."""
-    cube = prepare_cube(cube, isovalue, cache=cache)
+    cube = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
     want_shade = surface_style in SHADED_STYLES and surface_gradient_strength > 0
     rc = raycast_cube_isosurface(
         cube,
@@ -542,9 +542,10 @@ def build_density_contours(
 
 def prime_dens_cache(cube: CubeData, isovalue: float, surface_style: str, cache: dict) -> None:
     """Populate rotation-invariant schematic upper density threshold once per cube."""
-    cube_r = prepare_cube(cube, isovalue)
-    if surface_style == "schematic" and "_upper_dens" not in cache:
-        cache["_upper_dens"] = schematic_upper_density(cube_r, isovalue)
+    if surface_style != "schematic" or "_upper_dens" in cache:
+        return
+    cube_r = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
+    cache["_upper_dens"] = schematic_upper_density(cube_r, isovalue)
 
 
 def dens_layers_svg(
@@ -762,8 +763,8 @@ def build_esp_surface(
     cache: dict | None = None,
 ) -> ESPSurface:
     """Build a pure-vector scalar-mapped surface via exact 3D cube ray-casting."""
-    dens_cube = prepare_cube(dens_cube, params.isovalue, cache=cache)
-    esp_cube = prepare_cube(esp_cube, cache=cache)
+    dens_cube = prepare_cube(dens_cube, params.isovalue, cache=cache, cache_key="primary")
+    esp_cube = prepare_cube(esp_cube, cache=cache, cache_key="aux")
     isovalue = params.isovalue
 
     rc = raycast_cube_isosurface(
@@ -982,11 +983,15 @@ def prime_esp_cache(
     cache: dict,
 ) -> None:
     """Populate rotation-invariant ESP range and schematic upper density once per cube."""
-    dens_r = prepare_cube(dens_cube, params.isovalue)
-    esp_r = prepare_cube(esp_cube)
-    if config.surface_style == "schematic" and "_upper_dens" not in cache:
+    need_upper = config.surface_style == "schematic" and "_upper_dens" not in cache
+    need_range = config.cmap_range is None and "_esp_range" not in cache
+    if not (need_upper or need_range):
+        return
+    dens_r = prepare_cube(dens_cube, params.isovalue, cache=cache, cache_key="primary")
+    if need_upper:
         cache["_upper_dens"] = schematic_upper_density(dens_r, params.isovalue)
-    if config.cmap_range is None and "_esp_range" not in cache:
+    if need_range:
+        esp_r = prepare_cube(esp_cube, cache=cache, cache_key="aux")
         iso_range = esp_isosurface_range(dens_r, esp_r, params.isovalue, symm=config.cmap_symm)
         if iso_range is not None:
             cache["_esp_range"] = iso_range
@@ -1372,7 +1377,7 @@ def _get_mo_lobe_batch(
 def prime_mo_cache(cube: CubeData, isovalue: float, cache: dict) -> None:
     """Populate compact 3D lobe indices and voxel coordinates once per cube."""
     if "lobes_3d" not in cache:
-        cube_r = prepare_cube(cube, isovalue)
+        cube_r = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
         lobes = find_3d_lobes(cube_r.grid_data, isovalue, steps=cube_r.steps)
         cache["lobes_3d"] = lobes
         cache["lobe_pos_list"] = [voxel_positions_ang(cube_r, lb.flat_indices) for lb in lobes]
@@ -1858,7 +1863,7 @@ def project_cube_surface(
     if isinstance(params, MOParams):
         if cache is not None:
             prime_mo_cache(surface.cube, params.isovalue, cache)
-            cube_in = prepare_cube(surface.cube, params.isovalue, cache=cache)
+            cube_in = prepare_cube(surface.cube, params.isovalue, cache=cache, cache_key="primary")
             lobes_3d = cache["lobes_3d"]
             lobe_pos_list = cache.get("lobe_pos_list")
             lobe_batch = _get_mo_lobe_batch(cube_in, params.isovalue, lobes_3d, cache=cache)

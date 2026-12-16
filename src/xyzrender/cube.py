@@ -402,8 +402,20 @@ def smooth_binary_cube(cube: CubeData, isovalue: float, *, cache: dict | None = 
     return smoothed
 
 
-def prepare_cube(cube: CubeData, isovalue: float | None = None, *, cache: dict | None = None) -> CubeData:
+def prepare_cube(
+    cube: CubeData,
+    isovalue: float | None = None,
+    *,
+    cache: dict | None = None,
+    cache_key: str | None = None,
+) -> CubeData:
     """Prepare a volumetric cube for smooth 3D ray-casting (binary EDT smooth + Catmull-Rom 2x)."""
+    key = ("_prepared_cube", cache_key, None if isovalue is None else float(isovalue)) if cache_key else None
+    if cache is not None and key is not None and key in cache:
+        return cache[key]
     if isovalue is not None:
-        cube = smooth_binary_cube(cube, isovalue, cache=cache)
-    return refine_coarse_cube(cube, cache=cache)
+        cube = smooth_binary_cube(cube, isovalue, cache=cache if key is None else None)
+    out = refine_coarse_cube(cube, cache=cache if key is None else None)
+    if cache is not None and key is not None:
+        cache[key] = out
+    return out

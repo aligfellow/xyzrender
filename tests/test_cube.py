@@ -604,8 +604,8 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     assert _get_isosurface_active_cells(tmp, 0.5) is None
 
 
-def test_ocr_audit_regression_fixes():
-    """Regressions for OCR findings: MO double-refine, aromatic stereo metadata, empty bounds, supercell selectors."""
+def test_mo_single_refine_stereo_and_supercell_selectors():
+    """Verify MO single refinement, aromatic stereo metadata, empty bounds, and supercell selectors."""
     import networkx as nx
     import pytest
 

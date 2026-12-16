@@ -586,9 +586,9 @@ def compute_cavity_volume(
     c_mid = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
     pad = max(float(rad.max()) + 0.8, (float(probe_radius) + 0.8) if probe_radius is not None else 2.8)
     span = (pos.max(axis=0) - pos.min(axis=0)) + 2.0 * pad
-    # Keep physical voxel spacing <= ~0.65 A on elongated supercells so
-    # percolation still resolves linkers without blowing up RAM.
-    grid_n = min(96, max(grid_n, int(np.ceil(float(span.max()) / 0.65)) + 1))
+    # Keep physical voxel spacing <= ~0.65 A on elongated supercells (auto floor capped at 96),
+    # while always honoring larger explicit user grid_n requests (e.g. grid_n=160).
+    grid_n = max(grid_n, min(96, int(np.ceil(float(span.max()) / 0.65)) + 1))
     step = float(span.max()) / max(grid_n - 1, 1)
     nx = max(14, int(np.ceil(span[0] / step)) + 1)
     ny = max(14, int(np.ceil(span[1] / step)) + 1)
@@ -673,7 +673,7 @@ def compute_cavity_volume(
 
     n_vox = nx * ny * nz
     seed_mask_flat = np.zeros(n_vox, dtype=bool)
-    min_vox = max(2, round(float(min_volume) / (step**3))) if (min_volume > 0.0 and r_in_req is None) else 1
+    vox_vol = step**3
     candidates: list[tuple[int, tuple[int, int, int, int, int, int], np.ndarray, float]] = []
 
     for c_core, d_pk, r_seal_c, r_trim_c in kept_comps:
@@ -725,10 +725,9 @@ def compute_cavity_volume(
     d_ext_cache.clear()
     if not candidates:
         return None
-    emitted = [cand for cand in candidates if cand[0] >= min_vox]
+    emitted = [cand for cand in candidates if cand[0] * vox_vol >= min_volume]
     if not emitted:
-        max_pos = max(cand[0] for cand in candidates)
-        emitted = [cand for cand in candidates if cand[0] == max_pos]
+        return None
 
     f_cav = np.full((nx, ny, nz), -3.0, dtype=np.float32)
     best_depth = 0.0
@@ -789,6 +788,7 @@ def project_cavity_surface(
     fixed_bounds: tuple[float, float, float, float] | None = None,
     outline_width: float | None = None,
     outline_color: str = "",
+    cache: dict | None = None,
 ) -> MolecularSurface:
     """Project a precomputed :class:`CavityVolume3D` to a pure-vector shaded surface."""
     color = resolve_color(color)
@@ -800,7 +800,7 @@ def project_cavity_surface(
     want_shade = surface_style in SHADED_STYLES and surface_gradient_strength > 0
     rc = (
         raycast_cube_isosurface(
-            prepare_cube(volume.cube),
+            prepare_cube(volume.cube, cache=cache, cache_key="cavity"),
             iso,
             rot,
             sc,

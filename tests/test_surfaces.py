@@ -1146,8 +1146,8 @@ def test_cli_forwards_surf_and_void_flags(monkeypatch, tmp_path):
     assert captured.get("void_color") == "orange"
 
 
-def test_ocr_audit_regression_guards(caffeine_mol, tmp_path):
-    """Regression coverage for OCR audit findings across config, colors, gif, and surfaces."""
+def test_surface_edge_cases_and_selector_guards(caffeine_mol, tmp_path):
+    """Verify RenderConfig immutability, color ramps, GIF stitching, and surface selector guards."""
     from io import BytesIO
 
     from PIL import Image
@@ -1707,9 +1707,10 @@ def test_cavity_minimax_open_plates_multi_scale_and_no_bulge():
     assert cv_cube is not None
     assert float(np.abs(cv_cube.voxels_3d).max()) <= 5.0
 
-    # Small R=0.65 cage is detected
+    # Small R=0.65 cage (~0.39 A^3) is filtered by default min_volume=4.0 and detected at min_volume=0.0
     small = _sphere(2.15)
-    cv_small = compute_cavity_volume(small, np.full(len(small), 1.5))
+    assert compute_cavity_volume(small, np.full(len(small), 1.5)) is None
+    cv_small = compute_cavity_volume(small, np.full(len(small), 1.5), min_volume=0.0)
     assert cv_small is not None
     assert len(cv_small.voxels_3d) > 10
 
@@ -2161,7 +2162,7 @@ def test_two_probe_3v_void_solid_wall_small_probe_and_long_tunnel(caplog):
         | ((cand[:, 0] >= -4.0) & (cand[:, 0] <= 1.5) & (r_t >= 2.15) & (r_t <= 3.5))
     )
     two_chamber = cand[near_shell & ~in_void]
-    cv_small = compute_cavity_volume(two_chamber, np.full(len(two_chamber), 1.5), probe_radius=0.5)
+    cv_small = compute_cavity_volume(two_chamber, np.full(len(two_chamber), 1.5), probe_radius=0.5, min_volume=0.0)
     assert cv_small is not None
     # Both chamber A (x ~ -4) and smaller chamber B (x > +0.8) must be retained!
     assert float(cv_small.voxels_3d[:, 0].min()) < -4.0
@@ -2338,7 +2339,7 @@ def test_binary_grid_and_anisotropic_edt_robustness():
 
 
 def test_cavity_tight_dimer_and_unprimed_void_pose():
-    """H2/Aud3-M4: tight dimer (<4 A^3 cavities) never vanishes; unprimed VoidParams pose doesn't double-rotate."""
+    """Tight dimer cavities both survive filtering and unprimed VoidParams pose never double-rotates."""
     import networkx as nx
 
     from xyzrender.mol_surface import compute_cavity_volume
@@ -2602,8 +2603,8 @@ def test_generic_cube_and_cube_map_base_layer(tmp_path):
         xr.render(mol, cube=True)
 
 
-def test_ocr_config_compat_and_validation_guards(caffeine_mol):
-    """Aud3-M1/M2/L5/L6: removed legacy keys/pixel mode raise clear ValueError; inverted ranges & NaN/Inf rejected."""
+def test_surface_config_validation_and_error_messages(caffeine_mol):
+    """Removed legacy keys, invalid nci_mode, bad ranges, and NaN/Inf numeric parameters raise clear ValueErrors."""
     from xyzrender.config import SurfaceOverrides, build_config, build_surface_params
     from xyzrender.surfaces import resolve_surface_nodes
 
@@ -2629,7 +2630,7 @@ def test_ocr_config_compat_and_validation_guards(caffeine_mol):
 
 
 def test_surf_cmap_matches_legend_under_hide_metals():
-    """Aud3-M3: --surf scalar range preserves scene.legend bounds even when hide_metals removes extreme atoms."""
+    """Molecular surface scalar range preserves scene.legend bounds even when hide_metals removes extreme atoms."""
     import networkx as nx
 
     from xyzrender.config import bind_appearance
@@ -2860,3 +2861,114 @@ def test_flat_surface_depth_jump_creases_across_surface_types(caffeine_mol, caff
     m_sw = re.search(r'fill="#4682b4"[^>]*stroke="#000000" stroke-width="([0-9.]+)"', svg_auto_cr)
     assert m_sw is not None
     assert 1.2 <= float(m_sw.group(1)) <= 1.6
+
+
+def test_compute_void_enforces_min_volume_and_explicit_grid_n():
+    """compute_void honors min_volume (with or without explicit probe) and explicit grid_n > 96."""
+    import networkx as nx
+
+    import xyzrender as xr
+    from xyzrender.types import Molecule
+
+    dirs = np.array(
+        [[dx, dy, dz] for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) != (0, 0, 0)],
+        dtype=float,
+    )
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    g = nx.Graph()
+    for i, p in enumerate(dirs * 5.0):
+        g.add_node(i, symbol="C", position=tuple(float(v) for v in p))
+    mol = Molecule(graph=g)
+
+    v_base = xr.compute_void(mol, grid_n=48)
+    assert v_base is not None
+    assert v_base.approx_volume > 20.0
+
+    # High min_volume must return None — never restore rejected cavities, even with explicit probe.
+    assert xr.compute_void(mol, min_volume=1000.0) is None
+    assert xr.compute_void(mol, min_volume=1000.0, probe=0.5) is None
+
+    # Explicit grid_n > 96 must genuinely refine spacing beyond the auto-supercell 96 cap.
+    v_96 = xr.compute_void(mol, grid_n=96)
+    v_128 = xr.compute_void(mol, grid_n=128)
+    assert v_96 is not None
+    assert v_128 is not None
+    assert v_128.spacing < v_96.spacing * 0.85
+
+
+def test_prime_cube_caches_skip_redundant_prepare_cube(monkeypatch, tmp_path):
+    """prime_dens_cache/prime_esp_cache skip prepare_cube when unused and reuse prepared cubes across GIF frames."""
+    import networkx as nx
+
+    import xyzrender as xr
+    import xyzrender.cube as cube_mod
+    import xyzrender.cube_surfaces as cs_mod
+    from xyzrender.cube import BOHR_TO_ANG, CubeData
+    from xyzrender.types import ESPParams, Molecule, RenderConfig
+
+    n = 16
+    step_ang = 0.5
+    xs = (np.arange(n) - (n - 1) / 2.0) * step_ang
+    gx, gy, gz = np.meshgrid(xs, xs, xs, indexing="ij")
+    mask = ((gx**2 + gy**2 + gz**2) <= 2.2**2).astype(np.float32)
+    bin_cube = CubeData(
+        atoms=[("C", (0.0, 0.0, 0.0))],
+        origin=np.full(3, xs[0] / BOHR_TO_ANG),
+        steps=np.eye(3) * (step_ang / BOHR_TO_ANG),
+        grid_shape=(n, n, n),
+        grid_data=mask,
+        mo_index=None,
+    )
+    esp_cube = CubeData(
+        atoms=[("C", (0.0, 0.0, 0.0))],
+        origin=bin_cube.origin.copy(),
+        steps=bin_cube.steps.copy(),
+        grid_shape=(n, n, n),
+        grid_data=(gx * 0.05).astype(np.float32),
+        mo_index=None,
+    )
+
+    prep_calls = 0
+    orig_prep = cs_mod.prepare_cube
+
+    def _count_prep(*args, **kwargs):
+        nonlocal prep_calls
+        prep_calls += 1
+        return orig_prep(*args, **kwargs)
+
+    monkeypatch.setattr(cs_mod, "prepare_cube", _count_prep)
+
+    # Non-schematic prime_dens_cache must not call prepare_cube at all.
+    cs_mod.prime_dens_cache(bin_cube, 0.5, "banded", {})
+    assert prep_calls == 0
+
+    # ESP with explicit cmap_range + banded style needs neither _upper_dens nor _esp_range.
+    cfg_explicit = RenderConfig(surface_style="banded", cmap_range=(-0.1, 0.1))
+    cs_mod.prime_esp_cache(bin_cube, esp_cube, ESPParams(isovalue=0.5), cfg_explicit, {})
+    assert prep_calls == 0
+
+    # Inline multi-frame binary surface GIF runs edt_3d only once (2 calls: d_in + d_out) for all 4 frames.
+    edt_calls = 0
+    orig_edt = cube_mod.edt_3d
+
+    def _count_edt(*args, **kwargs):
+        nonlocal edt_calls
+        edt_calls += 1
+        return orig_edt(*args, **kwargs)
+
+    monkeypatch.setattr(cube_mod, "edt_3d", _count_edt)
+    import xyzrender.gif as gif_mod
+
+    monkeypatch.setattr(
+        gif_mod, "_collect_jobs", lambda _pool, fn, items, _total: [v for _, v in sorted(fn(x) for x in items)]
+    )
+
+    g = nx.Graph()
+    g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    mol = Molecule(graph=g)
+    gif_out = tmp_path / "bin_cube.gif"
+    gif_res = xr.render_gif(
+        mol, gif_rot="y", cube=bin_cube, iso=0.5, rot_frames=4, orient=False, canvas_size=120, output=gif_out
+    )
+    assert gif_res.path.read_bytes()[:6] == b"GIF89a"
+    assert edt_calls == 2
