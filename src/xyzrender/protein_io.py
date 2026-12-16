@@ -507,14 +507,15 @@ def align_protein_overlay(
 ) -> RigidTransform:
     """Compute a rigid transform aligning *overlay* C-alpha atoms onto posed *primary*.
 
-    Matches by ``(chain, resseq, icode)`` first (handles reordered chains,
-    missing loops, and extra terminal tails); falls back to 1-letter sequence
-    alignment via :class:`difflib.SequenceMatcher` when residue numbering or
-    chain IDs differ.
+    Matches by ``(chain, resseq, icode)`` when residue keys have high coverage
+    and sequence identity (fast path for identical numbering and point mutants);
+    otherwise runs 1-letter sequence alignment via :class:`difflib.SequenceMatcher`
+    and chooses the correspondence with more chemically identical residue matches
+    (correctly handling shifted residue numbering, terminal tags, and chain swaps).
     """
     from xyzrender.utils import RigidTransform
 
-    pri_ca: dict[tuple[str, int, str], np.ndarray] = {}
+    pri_ca: dict[tuple[str, int, str], tuple[str, np.ndarray]] = {}
     pri_chains: dict[str, list[tuple[str, np.ndarray]]] = {}
     for cid, res_list in primary.chains.items():
         ca_res = [r for r in res_list if r.ca is not None]
@@ -523,42 +524,52 @@ def align_protein_overlay(
         pts_t = transform_protein_points(np.array([r.ca for r in ca_res], dtype=float), primary_pose)
         ch_pts: list[tuple[str, np.ndarray]] = []
         for r, pt in zip(ca_res, pts_t, strict=True):
-            pri_ca[r.key] = pt
-            ch_pts.append((_AA_3TO1.get(r.resname, "X"), pt))
+            aa = _AA_3TO1.get(r.resname, "X")
+            pri_ca[r.key] = (aa, pt)
+            ch_pts.append((aa, pt))
         pri_chains[cid] = ch_pts
 
-    ov_ca: dict[tuple[str, int, str], np.ndarray] = {}
+    ov_ca: dict[tuple[str, int, str], tuple[str, np.ndarray]] = {}
     ov_chains: dict[str, list[tuple[str, np.ndarray]]] = {}
     for cid, res_list in overlay.chains.items():
         ch_pts = []
         for r in res_list:
             if r.ca is not None:
-                ov_ca[r.key] = r.ca
-                ch_pts.append((_AA_3TO1.get(r.resname, "X"), r.ca))
+                aa = _AA_3TO1.get(r.resname, "X")
+                ov_ca[r.key] = (aa, r.ca)
+                ch_pts.append((aa, r.ca))
         if ch_pts:
             ov_chains[cid] = ch_pts
 
-    # Stage 1: exact (chain, resseq, icode) key intersection
+    # Stage 1: residue-key intersection, tracking chemically identical amino-acid matches
     pri_pts: list[np.ndarray] = []
     ov_pts: list[np.ndarray] = []
-    for k, pt_p in pri_ca.items():
+    key_ident = 0
+    for k, (aa_p, pt_p) in pri_ca.items():
         if k in ov_ca:
+            aa_o, pt_o = ov_ca[k]
             pri_pts.append(pt_p)
-            ov_pts.append(ov_ca[k])
+            ov_pts.append(pt_o)
+            if aa_p == aa_o and aa_p != "X":
+                key_ident += 1
 
     # Single-chain convenience: allow different chain labels when (resseq, icode) matches
     if len(pri_pts) < 3 and len(pri_chains) == 1 and len(ov_chains) == 1:
-        pri_by_num = {(k[1], k[2]): pt for k, pt in pri_ca.items()}
-        ov_by_num = {(k[1], k[2]): pt for k, pt in ov_ca.items()}
-        pri_pts, ov_pts = [], []
-        for k, pt_p in pri_by_num.items():
+        pri_by_num = {(k[1], k[2]): val for k, val in pri_ca.items()}
+        ov_by_num = {(k[1], k[2]): val for k, val in ov_ca.items()}
+        pri_pts, ov_pts, key_ident = [], [], 0
+        for k, (aa_p, pt_p) in pri_by_num.items():
             if k in ov_by_num:
+                aa_o, pt_o = ov_by_num[k]
                 pri_pts.append(pt_p)
-                ov_pts.append(ov_by_num[k])
+                ov_pts.append(pt_o)
+                if aa_p == aa_o and aa_p != "X":
+                    key_ident += 1
 
-    # Stage 2: 1-letter sequence alignment fallback (global best-ratio chain pairing, no stealing)
+    # Stage 2: 1-letter sequence alignment whenever key coverage or AA identity is not high
     min_n = min(len(pri_ca), len(ov_ca))
-    if len(pri_pts) < max(3, int(0.25 * min_n)):
+    key_trusted = len(pri_pts) >= max(3, int(0.8 * min_n)) and key_ident >= int(0.85 * len(pri_pts))
+    if not key_trusted:
         pri_seqs = {cid: "".join(c for c, _ in lst) for cid, lst in pri_chains.items()}
         ov_seqs = {cid: "".join(c for c, _ in lst) for cid, lst in ov_chains.items()}
         candidates: list[tuple[float, int, str, str, list[difflib.Match]]] = []
@@ -574,6 +585,7 @@ def align_protein_overlay(
         candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         pri_seq_pts: list[np.ndarray] = []
         ov_seq_pts: list[np.ndarray] = []
+        seq_ident = 0
         used_pri: set[str] = set()
         used_ov: set[str] = set()
         for _ratio, _cnt, cid_p, cid_o, blocks in candidates:
@@ -585,9 +597,13 @@ def align_protein_overlay(
             o_list = ov_chains[cid_o]
             for blk in blocks:
                 for off in range(blk.size):
-                    pri_seq_pts.append(p_list[blk.a + off][1])
-                    ov_seq_pts.append(o_list[blk.b + off][1])
-        if len(pri_seq_pts) > len(pri_pts):
+                    aa_p, pt_p = p_list[blk.a + off]
+                    aa_o, pt_o = o_list[blk.b + off]
+                    pri_seq_pts.append(pt_p)
+                    ov_seq_pts.append(pt_o)
+                    if aa_p == aa_o and aa_p != "X":
+                        seq_ident += 1
+        if len(pri_seq_pts) >= 3 and (seq_ident, len(pri_seq_pts)) > (key_ident, len(pri_pts)):
             pri_pts, ov_pts = pri_seq_pts, ov_seq_pts
 
     if len(pri_pts) < 3:
@@ -1167,6 +1183,7 @@ def _assemble_protein(
     lig_groups: dict[tuple[str, int, str, str], list[tuple[int, str, str, np.ndarray]]] = {}
     ions: list[IonAtom] = []
     waters: list[WaterAtom] = []
+    skipped_atom_res: dict[tuple[str, int, str, str], None] = {}
 
     for r in records:
         serial = int(r.serial) if r.serial.isdigit() else -1
@@ -1197,6 +1214,20 @@ def _assemble_protein(
             lig_groups.setdefault((r.chain, r.resseq, r.icode, r.resname), []).append(
                 (serial, r.aname, r.elem, r.coord)
             )
+        else:
+            skipped_atom_res[(r.chain, r.resseq, r.icode, r.resname)] = None
+
+    if skipped_atom_res:
+        skip_chains = sorted({k[0] for k in skipped_atom_res})
+        skip_names = sorted({k[3] for k in skipped_atom_res})
+        sample_names = ", ".join(skip_names[:6]) + ("..." if len(skip_names) > 6 else "")
+        logger.warning(
+            "Skipped %d non-protein ATOM residue(s) in chain(s) %s (%s); "
+            "protein ribbon mode renders polypeptide chains only (use --no-protein for full atomistic view)",
+            len(skipped_atom_res),
+            ", ".join(skip_chains),
+            sample_names,
+        )
 
     chains: dict[str, list[Residue]] = {}
     for ch in chain_order:

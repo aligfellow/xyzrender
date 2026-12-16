@@ -1822,3 +1822,102 @@ class TestProteinOverlaysAndCli:
         assert 'class="rf"' in svg_def
         svg_cr = str(xr.render(xr.load(apo_pdb), surface_style="creased", fog=False, canvas_size=220))
         assert "<svg" in svg_cr
+
+    def test_overlay_alignment_renumbered_and_swapped_chains(self) -> None:
+        """align_protein_overlay verifies sequence correspondence so +5/+500 shifts and chain swaps give 0 RMSD."""
+        from dataclasses import replace
+
+        kras = load_protein("examples/structures/7rpz.pdb")
+        base_ca = kras.all_ca_positions()
+
+        # 1. Copy KRAS with +0, +5, and +500 residue renumbering + arbitrary rigid motion
+        ang = 0.7
+        rot = np.array(
+            [
+                [np.cos(ang), -np.sin(ang), 0.0],
+                [np.sin(ang), np.cos(ang), 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=float,
+        )
+        shift_vec = np.array([12.0, -7.5, 4.2], dtype=float)
+        for offset in (0, 5, 500):
+            shifted_res = [
+                replace(
+                    r,
+                    resseq=r.resseq + offset,
+                    atoms={k: v @ rot.T + shift_vec for k, v in r.atoms.items()},
+                )
+                for r in kras.chains["A"]
+            ]
+            ov = ProteinData(name=f"kras_plus_{offset}", chains={"A": shifted_res})
+            pose = align_protein_overlay(kras, None, ov)
+            aligned_ca = pose.points(ov.all_ca_positions())
+            rmsd = float(np.sqrt(np.mean(np.sum((aligned_ca - base_ca) ** 2, axis=1))))
+            assert rmsd < 1e-6, f"offset +{offset} gave RMSD={rmsd:.4f} A"
+
+        # 2. Heterodimer with swapped chain IDs (A <-> B) and overlapping residue numbers
+        seq_a = ["ALA", "CYS", "ASP", "GLU", "PHE", "GLY", "HIS", "ILE", "LYS", "LEU", "MET", "ASN"]
+        seq_b = ["PRO", "GLN", "ARG", "SER", "THR", "VAL", "TRP", "TYR", "ASP", "PHE", "HIS", "MET"]
+        ch_a = [
+            Residue("A", i + 1, rn, "", atoms={"CA": np.array([i * 3.8, 0.0, (i % 3) * 1.4])}, elements={"CA": "C"})
+            for i, rn in enumerate(seq_a)
+        ]
+        ch_b = [
+            Residue(
+                "B", i + 1, rn, "", atoms={"CA": np.array([i * 3.8, 12.0, ((i + 1) % 3) * 1.6])}, elements={"CA": "C"}
+            )
+            for i, rn in enumerate(seq_b)
+        ]
+        pri = ProteinData(name="hetero_pri", chains={"A": ch_a, "B": ch_b})
+        # Swap chain labels A <-> B and apply rigid motion
+        sw_a = [replace(r, chain="B", atoms={"CA": r.atoms["CA"] @ rot.T + shift_vec}) for r in ch_a]
+        sw_b = [replace(r, chain="A", atoms={"CA": r.atoms["CA"] @ rot.T + shift_vec}) for r in ch_b]
+        ov_sw = ProteinData(name="hetero_sw", chains={"A": sw_b, "B": sw_a})
+        pose_sw = align_protein_overlay(pri, None, ov_sw)
+        # Match chain B (originally A) onto pri.chains["A"] and chain A (originally B) onto pri.chains["B"]
+        ca_pri_ord = np.vstack([np.array([r.ca for r in ch_a]), np.array([r.ca for r in ch_b])])
+        ca_ov_ord = np.vstack([np.array([r.ca for r in sw_a]), np.array([r.ca for r in sw_b])])
+        rmsd_sw = float(np.sqrt(np.mean(np.sum((pose_sw.points(ca_ov_ord) - ca_pri_ord) ** 2, axis=1))))
+        assert rmsd_sw < 1e-6
+
+    def test_mixed_protein_dna_warns_and_atomistic_fallback_keeps_all(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Non-protein ATOM chains (e.g. DNA) log an explicit warning in ribbon mode and render under protein=False."""
+        raw_lines = (
+            _write_synthetic_protein_pdb(tmp_path / "base.pdb", include_ligand=False)
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        end_m1 = raw_lines.index("ENDMDL") if "ENDMDL" in raw_lines else len(raw_lines)
+        base_lines = [ln for ln in raw_lines[:end_m1] if ln.startswith(("ATOM", "HETATM"))]
+        dna_res = ["DA", "DC", "DG", "DT", "DA", "DG"]
+        serial = 500
+        for idx, rname in enumerate(dna_res, 1):
+            x = 20.0 + idx * 3.4
+            base_lines.append(
+                f"ATOM  {serial:5d}  P   {rname:>3s} D{idx:4d}    {x:8.3f}{5.0:8.3f}{0.0:8.3f}  1.00 20.00           P"
+            )
+            serial += 1
+            base_lines.append(
+                f"ATOM  {serial:5d}  C1' {rname:>3s} D{idx:4d}    {x:8.3f}{6.5:8.3f}{0.0:8.3f}  1.00 20.00           C"
+            )
+            serial += 1
+        base_lines.append("END")
+        mixed_pdb = tmp_path / "protein_dna.pdb"
+        mixed_pdb.write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+
+        with caplog.at_level("WARNING", logger="xyzrender.protein_io"):
+            pdata = load_protein(mixed_pdb)
+        assert "A" in pdata.chains
+        assert "D" not in pdata.chains
+        assert any("Skipped 6 non-protein ATOM residue(s) in chain(s) D" in rec.message for rec in caplog.records)
+        assert any("--no-protein" in rec.message for rec in caplog.records)
+
+        # Atomistic fallback retains both polypeptide and DNA atoms
+        mol_atom = xr.load(mixed_pdb, protein=False)
+        assert mol_atom.protein is None
+        elems = {d["symbol"] for _, d in mol_atom.graph.nodes(data=True)}
+        assert "P" in elems
+        assert "<svg" in str(xr.render(mol_atom, canvas_size=220))

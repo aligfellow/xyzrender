@@ -1,6 +1,6 @@
 # Protein Rendering (PDB & mmCIF)
 
-Render macromolecular `.pdb` and `.cif` / `.mmcif` structures directly to pure SVG 1.1, PNG, PDF, or 360° GIF — with zero BioPython or PyMOL dependencies. Files with ≥12 amino-acid residues are auto-detected as proteins (use `--no-protein` / `protein=False` to force atomistic rendering, or `--protein` / `protein=True` on short peptides).
+Render macromolecular `.pdb` and `.cif` / `.mmcif` structures directly to pure SVG 1.1, PNG, PDF, or 360° GIF — with zero BioPython or PyMOL dependencies. Files with ≥12 amino-acid residues are auto-detected as proteins (use `--no-protein` / `protein=False` to force atomistic rendering — e.g. for protein–DNA/RNA complexes, since ribbon mode renders polypeptide chains only and warns if non-protein `ATOM` chains are omitted — or `--protein` / `protein=True` on short peptides).
 
 > **Python.** Every CLI flag maps 1:1 to `render()` and `render_gif()` kwargs (`--focus 6IC` → `focus="6IC"`, `--pocket` → `pocket=True`, `--sidechain-blend` / `--no-sidechain-blend` → `sidechain_blend=False`). See the [Python API guide](../python_api.md).
 
