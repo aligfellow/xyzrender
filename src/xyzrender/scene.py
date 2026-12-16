@@ -923,6 +923,37 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
     return _apply_normalized_atoms(mol, canonical, [by_node[node] for node, _ in real], source=source)
 
 
+def _protein_filter_out_of_range(spec: AtomSelector | list[AtomSelector] | None, n_source: int) -> set[int]:
+    """Return 0-based numeric indices in *spec* that fall outside ``0 .. n_source - 1``."""
+    if spec is None or n_source <= 0:
+        return set()
+    import re
+
+    out: set[int] = set()
+    for item in _iter_atom_filter_specs(spec):
+        if isinstance(item, str):
+            for part in item.split(","):
+                tok = part.strip()
+                if re.fullmatch(r"\d+(-\d+)?", tok):
+                    if "-" in tok:
+                        a, b = tok.split("-")
+                        lo, hi = int(a) - 1, int(b)
+                        if lo < 0:
+                            out.add(lo)
+                        if hi > n_source:
+                            out.update(range(max(lo, n_source), min(hi, n_source + 6)))
+                    else:
+                        idx = int(tok) - 1
+                        if idx < 0 or idx >= n_source:
+                            out.add(idx)
+        else:
+            for val in item:
+                idx = val - 1
+                if idx < 0 or idx >= n_source:
+                    out.add(idx)
+    return out
+
+
 def _filter_molecule_atoms(
     mol: Molecule,
     *,
@@ -936,13 +967,27 @@ def _filter_molecule_atoms(
     arrays by node ID in a few hot paths.
     """
     graph = mol.graph
+    n_protein_source = len(mol.protein.source_symbols) if mol.protein is not None else 0
+    if n_protein_source > 0:
+        unknown = _protein_filter_out_of_range(only, n_protein_source) | _protein_filter_out_of_range(
+            exclude, n_protein_source
+        )
+        if unknown:
+            examples = ", ".join(str(i + 1) for i in sorted(unknown)[:5])
+            msg = f"only/exclude atom filter selected atom(s) outside the molecule: {examples}"
+            raise ValueError(msg)
     only_indices = _resolve_filter_indices(only, graph) if only is not None else None
     exclude_indices = _resolve_filter_indices(exclude, graph) if exclude is not None else set()
-    unknown = ((only_indices or set()) | exclude_indices) - graph.nodes
-    if unknown:
-        examples = ", ".join(str(i + 1) for i in sorted(unknown)[:5])
-        msg = f"only/exclude atom filter selected atom(s) outside the molecule: {examples}"
-        raise ValueError(msg)
+    if n_protein_source > 0:
+        if only_indices is not None:
+            only_indices &= graph.nodes
+        exclude_indices &= graph.nodes
+    else:
+        unknown = ((only_indices or set()) | exclude_indices) - graph.nodes
+        if unknown:
+            examples = ", ".join(str(i + 1) for i in sorted(unknown)[:5])
+            msg = f"only/exclude atom filter selected atom(s) outside the molecule: {examples}"
+            raise ValueError(msg)
 
     keep = (set(graph) if only_indices is None else only_indices) - exclude_indices
     result, _ = _select_molecule_nodes(mol, keep, retain_conformer_companions=only is None)

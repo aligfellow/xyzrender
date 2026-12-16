@@ -82,6 +82,8 @@ def drawing_scene(graph: nx.Graph, config: RenderConfig, legend: ScalarLegend | 
         not isinstance(node, (int, np.integer)) or isinstance(node, (bool, np.bool_)) for node in graph
     ):
         raise ValueError("Drawing graphs require contiguous integer atom IDs 0..n-1; select or relabel the input.")
+    from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
+
     source = graph
     graph = nx.Graph(aromatic_rings=source.graph["aromatic_rings"])
     graph.add_nodes_from(
@@ -92,6 +94,9 @@ def drawing_scene(graph: nx.Graph, config: RenderConfig, legend: ScalarLegend | 
                 "position": data["position"],
                 ATOM_APPEARANCE: data[ATOM_APPEARANCE],
                 "image": bool(data.get("image")),
+                "idx_number": (
+                    None if data.get("atom_name") == "_ANCHOR" else int(data.get(_ORIGINAL_INDEX_ATTR, node)) + 1
+                ),
             },
         )
         for node, data in sorted(source.nodes(data=True))
@@ -507,6 +512,7 @@ class _PaintContext:
     cfg: RenderConfig
     pos: np.ndarray
     symbols: list[str]
+    idx_numbers: list[int | None]
     atoms: list[AtomAppearance]
     colors: list[Color]
     color_hex: list[str]
@@ -1428,10 +1434,11 @@ def _paint_atom(
             stroke = blend_fog(stroke, ctx.fog_col, ctx.fog_f[ai])
         svg.append(f'  {shape_geom} fill="{fill}" stroke="{stroke}" stroke-width="{sw_ai:.1f}"{op_attr}{dof_attr}/>')
 
-    if cfg.show_indices and not is_image:
+    if cfg.show_indices and not is_image and ctx.idx_numbers[ai] is not None:
         fmt = cfg.idx_format
         sym = ctx.symbols[ai]
-        idx_text = f"{sym}{ai + 1}" if fmt == "sn" else (sym if fmt == "s" else str(ai + 1))
+        num = ctx.idx_numbers[ai]
+        idx_text = f"{sym}{num}" if fmt == "sn" else (sym if fmt == "s" else str(num))
         svg.append(_text_svg(xi, yi, idx_text, ctx.fs_label, cfg.label_color, halo=False))
 
     if acfg.atoms_above_bonds and len(svg) > atom_layer_start:
@@ -1525,6 +1532,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     node_ids = list(graph)
     n = len(node_ids)
     symbols = [graph.nodes[i]["symbol"] for i in node_ids]
+    idx_numbers: list[int | None] = [graph.nodes[i].get("idx_number", i + 1) for i in node_ids]
     pos = (
         np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
         if n > 0
@@ -1598,6 +1606,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         cfg=cfg,
         pos=pos,
         symbols=symbols,
+        idx_numbers=idx_numbers,
         atoms=atoms,
         colors=colors,
         color_hex=[color.hex for color in colors],

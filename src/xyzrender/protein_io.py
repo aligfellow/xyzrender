@@ -318,6 +318,7 @@ class Residue:
     bfactor: float = 0.0
     atoms: dict[str, np.ndarray] = field(default_factory=dict)
     elements: dict[str, str] = field(default_factory=dict)
+    source_indices: dict[str, int] = field(default_factory=dict)
 
     @property
     def ca(self) -> np.ndarray | None:
@@ -346,6 +347,7 @@ class LigandGroup:
     elements: list[str]
     atom_names: list[str]
     bonds: list[tuple[int, int, float]] = field(default_factory=list)
+    source_indices: tuple[int, ...] = ()
 
 
 @dataclass
@@ -357,6 +359,7 @@ class IonAtom:
     chain: str
     resseq: int
     position: np.ndarray  # (3,) Å
+    source_idx: int = -1
 
 
 @dataclass
@@ -366,6 +369,7 @@ class WaterAtom:
     chain: str
     resseq: int
     position: np.ndarray  # (3,) Å
+    source_idx: int = -1
 
 
 class PocketLabel(NamedTuple):
@@ -405,6 +409,10 @@ class ProteinData:
     source_symbols: tuple[str, ...] = ()
     source_coords: np.ndarray | None = None
     source_bonds: tuple[tuple[int, int, float], ...] | None = None
+    # Lazy immutable full-structure edge cache keyed by (charge, multiplicity, kekule, rebuild, quick)
+    _connectivity_cache: dict[tuple[int, int | None, bool, bool, bool], tuple[tuple[int, int, float], ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
     # Optional annotations populated during protein graph assembly
     pocket_labels: list[PocketLabel] = field(default_factory=list)
     ligand_nodes: tuple[int, ...] = ()
@@ -889,6 +897,8 @@ def infer_ligand_bonds(
     coords: np.ndarray,
     elements: list[str],
     conect: list[tuple[int, int]] | None = None,
+    *,
+    kekule: bool = False,
 ) -> list[tuple[int, int, float]]:
     """Infer ligand bonds: ``xyzgraph`` when explicit H are present, geometric perception when H-free."""
     n = len(coords)
@@ -902,7 +912,7 @@ def infer_ligand_bonds(
     if n <= 160:
         try:
             atoms_in = [(e, tuple(c.tolist())) for e, c in zip(elements, coords, strict=True)]
-            g = build_graph(atoms_in)
+            g = build_graph(atoms_in, kekule=kekule)
             if g.number_of_edges() > 0:
                 for u, v, d in g.edges(data=True):
                     bond_orders[(min(int(u), int(v)), max(int(u), int(v)))] = float(d.get("bond_order", 1.0))
@@ -1204,13 +1214,12 @@ def _select_altloc_records(
     *,
     modres_keys: set[tuple[str, int, str, str]] | None = None,
 ) -> list[_AtomRecord]:
-    """Select one consistent altLoc per residue while matching :func:`parse_pdb` priority.
+    """Select one altLoc per atom site using the exact :func:`parse_pdb` priority rule.
 
-    Prefers blank / ``'A'`` / ``'1'`` regardless of file order (via
-    :func:`choose_pdb_altloc`), falls back to the first seen altLoc for
-    ``B``-only residues, and preserves duplicate blank-altLoc ligand atom names.
+    Uses :func:`choose_pdb_altloc` per ``(residue_key, atom_name)`` site so blank /
+    ``'A'`` / ``'1'`` win regardless of file order, ``B``-only sites are preserved
+    even beside ``A``/``B`` sites, and duplicate blank-altLoc ligand atom names survive.
     """
-    chosen_alt: dict[tuple[str, str, int, str, str], str] = {}
     chosen_site: dict[tuple[tuple[str, str, int, str, str], str], str] = {}
     keyed: list[tuple[_AtomRecord, str, tuple[str, str, int, str, str]]] = []
     for r, alt in candidates:
@@ -1223,10 +1232,8 @@ def _select_altloc_records(
         keyed.append((r, alt, key))
         atom_key = (key, r.aname)
         chosen_site[atom_key] = choose_pdb_altloc(chosen_site.get(atom_key), alt)
-        if alt:
-            chosen_alt[key] = choose_pdb_altloc(chosen_alt.get(key), alt)
 
-    return [r for r, alt, key in keyed if alt == chosen_site[(key, r.aname)] and (not alt or alt == chosen_alt[key])]
+    return [r for r, alt, key in keyed if alt == chosen_site[(key, r.aname)]]
 
 
 def _assemble_protein(
@@ -1235,20 +1242,23 @@ def _assemble_protein(
     ss_ranges: list[tuple[str, int, int, str]],
     conect_map: dict[int, list[int]],
     modres_keys: set[tuple[str, int, str, str]] | None = None,
+    *,
+    rebuild: bool = False,
+    kekule: bool = False,
 ) -> ProteinData:
     res_map: dict[tuple[str, int, str], Residue] = {}
     chain_order: list[str] = []
     res_order: dict[str, list[tuple[str, int, str]]] = {}
-    lig_groups: dict[tuple[str, int, str, str], list[tuple[int, str, str, np.ndarray]]] = {}
+    lig_groups: dict[tuple[str, int, str, str], list[tuple[int, int, str, str, np.ndarray]]] = {}
     ions: list[IonAtom] = []
     waters: list[WaterAtom] = []
     skipped_atom_res: dict[tuple[str, int, str, str], None] = {}
 
-    for r in records:
+    for src_idx, r in enumerate(records):
         serial = int(r.serial) if r.serial.isdigit() else -1
         if r.resname in WATER_NAMES:
             if r.elem == "O" or r.aname in ("O", "OW", "OH2"):
-                waters.append(WaterAtom(chain=r.chain, resseq=r.resseq, position=r.coord))
+                waters.append(WaterAtom(chain=r.chain, resseq=r.resseq, position=r.coord, source_idx=src_idx))
             continue
         if _is_polymer_record(r.rec, r.resname) or (
             modres_keys is not None and (r.chain, r.resseq, r.icode, r.resname) in modres_keys
@@ -1266,12 +1276,13 @@ def _assemble_protein(
             if r.aname not in res.atoms:
                 res.atoms[r.aname] = r.coord
                 res.elements[r.aname] = r.elem
+                res.source_indices[r.aname] = src_idx
                 if r.aname == "CA":
                     res.bfactor = r.bfactor
             continue
         if r.rec == "HETATM":
             lig_groups.setdefault((r.chain, r.resseq, r.icode, r.resname), []).append(
-                (serial, r.aname, r.elem, r.coord)
+                (src_idx, serial, r.aname, r.elem, r.coord)
             )
         else:
             skipped_atom_res[(r.chain, r.resseq, r.icode, r.resname)] = None
@@ -1306,19 +1317,31 @@ def _assemble_protein(
 
     ligands: list[LigandGroup] = []
     for (ch, rseq, _icode, rname), items in lig_groups.items():
-        if len(items) == 1 and items[0][2] in _ION_ELEMENTS:
-            ions.append(IonAtom(element=items[0][2], resname=rname, chain=ch, resseq=rseq, position=items[0][3]))
+        if len(items) == 1 and items[0][3] in _ION_ELEMENTS:
+            ions.append(
+                IonAtom(
+                    element=items[0][3],
+                    resname=rname,
+                    chain=ch,
+                    resseq=rseq,
+                    position=items[0][4],
+                    source_idx=items[0][0],
+                )
+            )
             continue
-        coords = np.array([it[3] for it in items], dtype=float)
-        elems = [it[2] for it in items]
-        names = [it[1] for it in items]
-        serial_to_local = {it[0]: idx for idx, it in enumerate(items) if it[0] >= 0}
-        local_conect: list[tuple[int, int]] = []
-        for s_a, local_i in serial_to_local.items():
-            for s_b in conect_map.get(s_a, ()):
-                if s_b in serial_to_local:
-                    local_conect.append((local_i, serial_to_local[s_b]))
-        bonds = infer_ligand_bonds(coords, elems, local_conect)
+        coords = np.array([it[4] for it in items], dtype=float)
+        elems = [it[3] for it in items]
+        names = [it[2] for it in items]
+        src_indices = tuple(it[0] for it in items)
+        local_conect: list[tuple[int, int]] | None = None
+        if not rebuild:
+            serial_to_local = {it[1]: idx for idx, it in enumerate(items) if it[1] >= 0}
+            local_conect = []
+            for s_a, local_i in serial_to_local.items():
+                for s_b in conect_map.get(s_a, ()):
+                    if s_b in serial_to_local:
+                        local_conect.append((local_i, serial_to_local[s_b]))
+        bonds = infer_ligand_bonds(coords, elems, local_conect, kekule=kekule)
         ligands.append(
             LigandGroup(
                 resname=rname,
@@ -1328,6 +1351,7 @@ def _assemble_protein(
                 elements=elems,
                 atom_names=names,
                 bonds=bonds,
+                source_indices=src_indices,
             )
         )
 
@@ -1505,12 +1529,17 @@ def load_mmcif_atoms(path: str | os.PathLike) -> list[tuple[str, tuple[float, fl
     return [(r.elem, (float(r.coord[0]), float(r.coord[1]), float(r.coord[2]))) for r in records]
 
 
-def load_protein(path: str | os.PathLike) -> ProteinData:
+def load_protein(
+    path: str | os.PathLike,
+    *,
+    rebuild: bool = False,
+    kekule: bool = False,
+) -> ProteinData:
     """Parse a PDB or mmCIF protein structure into :class:`ProteinData`."""
     p = Path(path)
     if p.suffix.lower() in (".cif", ".mmcif"):
         records, ss_ranges = _parse_mmcif_records(p)
-        return _assemble_protein(p.stem, records, ss_ranges, conect_map={})
+        return _assemble_protein(p.stem, records, ss_ranges, conect_map={}, rebuild=rebuild, kekule=kekule)
 
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     ss_ranges: list[tuple[str, int, int, str]] = []
@@ -1591,4 +1620,6 @@ def load_protein(path: str | os.PathLike) -> ProteinData:
             )
 
     records = _select_altloc_records(raw_records, modres_keys=modres_keys)
-    return _assemble_protein(p.stem, records, ss_ranges, conect_map, modres_keys=modres_keys)
+    return _assemble_protein(
+        p.stem, records, ss_ranges, conect_map, modres_keys=modres_keys, rebuild=rebuild, kekule=kekule
+    )

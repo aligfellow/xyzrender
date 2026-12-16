@@ -2245,11 +2245,13 @@ class TestProteinOverlaysAndCli:
         ca_replaced = False
         for ln in lines:
             if not ca_replaced and ln.startswith("ATOM") and ln[12:16].strip() == "CA":
-                # Put conformer B (+0.15 A in x) BEFORE conformer A so first-seen would differ from 'A'.
+                # Put conformer B (+0.15 A in x) BEFORE conformer A so first-seen would differ from 'A',
+                # AND add a B-only CB atom in the SAME residue (matches parse_pdb per-site selection).
                 x_a = float(ln[30:38])
                 ln_b = ln[:16] + "B" + ln[17:30] + f"{x_a + 0.15:8.3f}" + ln[38:]
                 ln_a = ln[:16] + "A" + ln[17:]
-                out_lines.extend([ln_b, ln_a])
+                cb_same_res = f"ATOM  9998  CB B{ln[17:26]}    {x_a + 1.52:8.3f}{ln[38:54]}  1.00 20.00           C  "
+                out_lines.extend([ln_b, ln_a, cb_same_res])
                 ca_replaced = True
                 continue
             out_lines.append(ln)
@@ -2264,7 +2266,9 @@ class TestProteinOverlaysAndCli:
 
         mol = xr.load(pdb)
         assert mol.protein is not None
+        assert len(mol.protein.source_symbols) == len(xr.load(pdb, protein=False).graph)
         assert xr.measure(pdb, "d") == xr.measure(mol, "d")
+        assert "CB" in mol.protein.chains["A"][0].atoms
         assert "CB" in mol.protein.chains["A"][1].atoms
 
         # mmCIF also prefers altLoc 'A' even when 'B' appears first.
@@ -2285,7 +2289,7 @@ class TestProteinOverlaysAndCli:
     def test_protein_measure_caches_graph_across_repeated_calls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Protein measurements lazily cache connectivity without slowing initial load or rebuilding after orient()."""
+        """Protein connectivity cache survives repeated measure(), orient(), and mol.copy()."""
         import xyzrender.readers as readers_mod
 
         pdb = _write_synthetic_protein_pdb(tmp_path / "cache.pdb", include_ligand=False)
@@ -2314,4 +2318,111 @@ class TestProteinOverlaysAndCli:
         for (i1, j1, d1), (i4, j4, d4) in zip(m1["distances"], m4["distances"], strict=True):
             assert (i1, j1) == (i4, j4)
             assert d4 == pytest.approx(d1, abs=1e-6)
-        assert mol.copy()._measurement_graph_cache is None
+
+        m5 = xr.measure(mol.copy(), "d")
+        assert calls == 1
+        assert m5 == m4
+
+    def test_rebuild_propagates_to_ligand_rendering(self, tmp_path: Path) -> None:
+        """load(..., rebuild=True) ignores incomplete CONECT in ligand rendering as well as measure()."""
+        base = _write_synthetic_protein_pdb(tmp_path / "base_lig.pdb", include_ligand=False)
+        raw_lines = base.read_text(encoding="utf-8").splitlines()
+        endmdl_idx = raw_lines.index("ENDMDL")
+        # 4-atom linear chain C1-C2-C3-C4 with CONECT only for (1-2) and (3-4), omitting (2-3).
+        lig_lines = [
+            "HETATM 5001  C1  CH4 A 301      10.000  10.000  10.000  1.00 20.00           C  ",
+            "HETATM 5002  C2  CH4 A 301      11.500  10.000  10.000  1.00 20.00           C  ",
+            "HETATM 5003  C3  CH4 A 301      13.000  10.000  10.000  1.00 20.00           C  ",
+            "HETATM 5004  C4  CH4 A 301      14.500  10.000  10.000  1.00 20.00           C  ",
+            "CONECT 5001 5002",
+            "CONECT 5003 5004",
+        ]
+        lines = [*raw_lines[:endmdl_idx], *lig_lines, *raw_lines[endmdl_idx:]]
+        pdb = tmp_path / "incomplete_lig_conect.pdb"
+        pdb.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        mol_def = xr.load(pdb)
+        mol_reb = xr.load(pdb, rebuild=True)
+        assert mol_def.protein is not None
+        assert mol_reb.protein is not None
+        assert len(mol_def.protein.ligands[0].bonds) == 2
+        assert len(xr.measure(mol_def, "d")["distances"]) == 2
+        assert len(mol_reb.protein.ligands[0].bonds) == 3
+        assert len(xr.measure(mol_reb, "d")["distances"]) > 3
+
+        svg_def = str(xr.render(mol_def, protein_opacity=0.0, fog=False, orient=False, canvas_size=200))
+        svg_reb = str(xr.render(mol_reb, protein_opacity=0.0, fog=False, orient=False, canvas_size=200))
+        assert svg_def.count("<line ") == 2
+        assert svg_reb.count("<line ") == 3
+
+    def test_protein_source_atom_identity_only_idx_and_cli_measure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Protein display nodes keep 1-based source identity across only=, idx=True, and CLI --only --measure."""
+        pdb_7rpz = Path(__file__).resolve().parents[1] / "examples" / "structures" / "7rpz.pdb"
+        mol = xr.load(pdb_7rpz)
+        assert mol.protein is not None
+        assert mol.protein.source_symbols[0] == "N"
+        assert mol.protein.source_symbols[1342] == "P"  # 1-based atom 1343 (GDP phosphorus)
+
+        # only="1343" selects source atom 1343 (P) and labels it P1343, never P1.
+        svg_p = str(xr.render(mol, only="1343", idx=True, orient=False, canvas_size=220))
+        assert ">P1343<" in svg_p
+        assert ">P1<" not in svg_p
+
+        # only="1" targets polymer atom 1 (N on ribbon), NOT ligand atom 1343 (P) or Mg (1371).
+        svg_n = str(xr.render(mol, only="1", idx=True, orient=False, canvas_size=220))
+        assert ">P" not in svg_n
+        assert ">Mg" not in svg_n
+
+        svg_nolig = str(xr.render(mol, only="1", show_ligands=False, idx=True, orient=False, canvas_size=220))
+        assert ">Mg" not in svg_nolig
+
+        with pytest.raises(ValueError, match="outside the molecule"):
+            xr.render(mol, only="99999", orient=False)
+
+        # CLI --only 1 --measure d filters measurements consistently (0 bonds instead of 87).
+        out_svg = tmp_path / "only1.svg"
+        monkeypatch.setattr(
+            "sys.argv",
+            ["xyzrender", str(pdb_7rpz), "--only", "1", "--measure", "d", "--no-orient", "-o", str(out_svg)],
+        )
+        cli_main()
+        out_only1 = capsys.readouterr().out
+        assert "Bond Distances:" not in out_only1
+
+        # CLI --only 1343-1370 --measure d measures only the GDP subset with canonical source labels.
+        monkeypatch.setattr(
+            "sys.argv",
+            ["xyzrender", str(pdb_7rpz), "--only", "1343-1370", "--measure", "d", "--no-orient", "-o", str(out_svg)],
+        )
+        cli_main()
+        out_gdp = capsys.readouterr().out
+        assert "Bond Distances:" in out_gdp
+        assert "P1343" in out_gdp
+
+    def test_ordinary_molecule_only_filter_skips_full_graph_deepcopy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Atomistic render(mol, only=...) selects before copying instead of deepcopying the full graph."""
+        import copy as copy_mod
+
+        import networkx as nx
+
+        g = nx.Graph()
+        for i in range(120):
+            g.add_node(i, symbol="C", position=(float(i) * 1.5, 0.0, 0.0))
+            if i > 0:
+                g.add_edge(i - 1, i, bond_order=1.0)
+        mol = xr.Molecule(graph=g)
+
+        copied_sizes: list[int] = []
+        orig_deepcopy = copy_mod.deepcopy
+
+        def _spy_deepcopy(obj: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(obj, nx.Graph):
+                copied_sizes.append(obj.number_of_nodes())
+            return orig_deepcopy(obj, *args, **kwargs)
+
+        monkeypatch.setattr(copy_mod, "deepcopy", _spy_deepcopy)
+        svg = str(xr.render(mol, only="1-5", orient=False, canvas_size=160))
+        assert "<svg" in svg
+        assert max(copied_sizes, default=0) <= 5

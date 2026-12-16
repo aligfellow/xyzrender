@@ -81,6 +81,7 @@ from xyzrender.types import (
     Molecule,
     OverlayConfig,
     PreparedScene,
+    ProteinSourcePolicy,
     RenderConfig,
     SourceFrame,
     SourceInput,
@@ -122,7 +123,7 @@ def _resolve_render_molecule(
         if isinstance(molecule, Molecule)
         else load(molecule, unwrap=unwrap, camera=camera)
     )
-    if only is not None or exclude is not None:
+    if (only is not None or exclude is not None) and mol.protein is None:
         mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
     else:
         mol = mol.copy()
@@ -781,7 +782,14 @@ def load(
 
         from xyzrender.protein_io import load_protein
 
-        pdata = load_protein(mol_path)
+        policy = ProteinSourcePolicy(
+            charge=charge,
+            multiplicity=multiplicity,
+            kekule=kekule,
+            rebuild=rebuild,
+            quick=quick or not kekule,
+        )
+        pdata = load_protein(mol_path, rebuild=policy.rebuild, kekule=policy.kekule)
         if pdata.n_residues == 0 and not pdata.ligands and not pdata.ions:
             msg = f"No protein residues, ligands, or ions found in {mol_path}"
             raise ValueError(msg)
@@ -795,7 +803,7 @@ def load(
             len(pdata.waters),
         )
         mol_prot = Molecule(graph=nx.Graph(), protein=pdata)
-        mol_prot._protein_source_policy = (charge, multiplicity, kekule, rebuild, quick or not kekule)
+        mol_prot.protein_policy = policy
         if nci_detect:
             from xyzrender.protein_scene import validate_protein_nci_types
 
@@ -988,37 +996,46 @@ def _measurement_graph(molecule: str | os.PathLike | Molecule) -> nx.Graph:
     if isinstance(molecule, Molecule):
         if len(molecule.graph) > 0 or molecule.protein is None:
             return molecule.graph
-        cached = molecule._measurement_graph_cache
-        if cached is not None:
-            cached_pose, cached_graph = cached
-            if cached_pose is molecule.protein_pose:
-                return cached_graph
-            atoms, _ = molecule.protein.all_atoms_and_bonds(molecule.protein_pose)
-            if len(atoms) == cached_graph.number_of_nodes():
-                moved = copy.deepcopy(cached_graph)
-                for idx, (_, pos) in enumerate(atoms):
-                    moved.nodes[idx]["position"] = pos
-                molecule._measurement_graph_cache = (molecule.protein_pose, moved)
-                return moved
+        import networkx as nx
 
-        from xyzrender.parsers import MolData
-        from xyzrender.readers import build_source
-
-        atoms, bonds = molecule.protein.all_atoms_and_bonds(molecule.protein_pose)
+        pdata = molecule.protein
+        atoms, bonds = pdata.all_atoms_and_bonds(molecule.protein_pose)
         if not atoms:
             return molecule.graph
-        charge, multiplicity, kekule, rebuild, quick = molecule._protein_source_policy
-        graph = build_source(
-            SourceInput(
-                MolData(atoms=atoms, bonds=bonds),
-                charge=charge,
-                multiplicity=multiplicity,
-                kekule=kekule,
-                rebuild=rebuild,
-                quick=quick,
+
+        policy = molecule.protein_policy
+        cache_key = (policy.charge, policy.multiplicity, policy.kekule, policy.rebuild, policy.quick)
+        cached_edges = pdata._connectivity_cache.get(cache_key)
+        if cached_edges is not None:
+            graph = nx.Graph()
+            for idx, (sym, pos) in enumerate(atoms):
+                graph.add_node(idx, symbol=sym, position=pos)
+            for u, v, order in cached_edges:
+                graph.add_edge(u, v, bond_order=order)
+        else:
+            from xyzrender.parsers import MolData
+            from xyzrender.readers import build_source
+
+            graph = build_source(
+                SourceInput(
+                    MolData(atoms=atoms, bonds=bonds),
+                    charge=policy.charge,
+                    multiplicity=policy.multiplicity,
+                    kekule=policy.kekule,
+                    rebuild=policy.rebuild,
+                    quick=policy.quick,
+                )
             )
-        )
-        molecule._measurement_graph_cache = (molecule.protein_pose, graph)
+            pdata._connectivity_cache[cache_key] = tuple(
+                (int(u), int(v), float(d.get("bond_order", 1.0))) for u, v, d in graph.edges(data=True)
+            )
+        for lig in pdata.ligands:
+            for idx in lig.source_indices:
+                if idx in graph:
+                    graph.nodes[idx].update(protein_role="ligand", resname=lig.resname, chain=lig.chain)
+        for ion in pdata.ions:
+            if ion.source_idx in graph:
+                graph.nodes[ion.source_idx].update(protein_role="ion", resname=ion.resname, chain=ion.chain)
         return graph
     return load(molecule, protein=False).graph
 
@@ -1496,7 +1513,7 @@ def render(
 
     output_path = Path(output) if output is not None else None
     converter = _output_converter(output_path) if output_path is not None else None
-    mol = _resolve_render_molecule(molecule, unwrap=unwrap, camera=orient is None)
+    mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
     cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
     has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
     active_surfaces = tuple(
@@ -1527,7 +1544,7 @@ def render(
         overlay_mols=overlay_mols,
         explicit_align=explicit_align,
     )
-    if only is not None or exclude is not None:
+    if mol.protein is not None and (only is not None or exclude is not None):
         mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
     cfg = _prepare_source_style(
         config,
@@ -2208,7 +2225,7 @@ def render_gif(
         if annotation_graph is None and reference_graph is None:
             annotation_graph = mol.graph
     else:
-        mol = _resolve_render_molecule(molecule, unwrap=unwrap, camera=orient is None)
+        mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
 
     if gif_diffuse and mol.protein is not None:
         raise ValueError("render_gif: gif_diffuse is not supported for protein structures")
@@ -2231,7 +2248,7 @@ def render_gif(
         overlay_mols=overlay_mols,
         explicit_align=gif_explicit_align,
     )
-    if not (has_vibration or gif_trj) and (only is not None or exclude is not None):
+    if not (has_vibration or gif_trj) and mol.protein is not None and (only is not None or exclude is not None):
         mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
 
     active_surfaces = tuple(

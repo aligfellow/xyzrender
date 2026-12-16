@@ -1518,6 +1518,15 @@ def main() -> None:
         except ValueError as exc:
             p.error(f"--measure: {exc}")
         meas_graph = _measurement_graph(mol)
+        if mol.protein is not None and (deferred_only is not None or deferred_exclude is not None):
+            from xyzrender.types import Molecule as _Molecule
+
+            try:
+                meas_graph = _filter_molecule_atoms(
+                    _Molecule(graph=meas_graph), only=deferred_only, exclude=deferred_exclude
+                ).graph
+            except (TypeError, ValueError) as exc:
+                p.error(str(exc))
         _print_measurement_results(meas_graph, _measure_graph(meas_graph, canonical))
 
     _stereo: bool | list[str] = False

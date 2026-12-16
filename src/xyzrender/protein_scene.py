@@ -30,7 +30,7 @@ from xyzrender.protein_io import (
     infer_ligand_bonds,
     transform_protein_points,
 )
-from xyzrender.selectors import matches_ligand_filter
+from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, matches_ligand_filter
 from xyzrender.surfaces import (
     PROTEIN_FOCUS_PAD,
     PROTEIN_FOCUS_SURF_MARGIN,
@@ -371,11 +371,13 @@ def build_protein_graph(
     ion_nodes: list[int] = []
     sidechain_nodes: list[int] = []
 
-    def _add_atom(elem: str, pos: np.ndarray, **attrs) -> int:
+    def _add_atom(elem: str, pos: np.ndarray, *, source_idx: int | None = None, **attrs) -> int:
         nonlocal next_id
         nid = next_id
         next_id += 1
         e = elem.strip().capitalize() or "C"
+        if source_idx is not None and source_idx >= 0:
+            attrs[_ORIGINAL_INDEX_ATTR] = source_idx
         g.add_node(
             nid,
             symbol=e,
@@ -398,6 +400,7 @@ def build_protein_graph(
                 nid = _add_atom(
                     lig.elements[idx_a],
                     lig.coords[idx_a],
+                    source_idx=lig.source_indices[idx_a] if idx_a < len(lig.source_indices) else None,
                     protein_role="ligand",
                     resname=lig.resname,
                     chain=lig.chain,
@@ -422,6 +425,7 @@ def build_protein_graph(
         nid = _add_atom(
             ion.element,
             ion.position,
+            source_idx=ion.source_idx if ion.source_idx >= 0 else None,
             protein_role="ion",
             resname=ion.resname,
             chain=ion.chain,
@@ -523,6 +527,7 @@ def build_protein_graph(
                     nid = _add_atom(
                         elem,
                         pos_use,
+                        source_idx=r.source_indices.get(aname),
                         protein_role="sidechain",
                         resname=r.resname,
                         chain=r.chain,
@@ -567,7 +572,16 @@ def build_protein_graph(
     if pocket_waters and len(polar_anchor_coords) > 0:
         for w in protein.waters:
             if float(np.linalg.norm(polar_anchor_coords - w.position, axis=1).min()) <= min(nci_cutoff, 3.25):
-                water_nodes.append(_add_atom("O", w.position, protein_role="water", resname="HOH", chain=w.chain))
+                water_nodes.append(
+                    _add_atom(
+                        "O",
+                        w.position,
+                        source_idx=w.source_idx if w.source_idx >= 0 else None,
+                        protein_role="water",
+                        resname="HOH",
+                        chain=w.chain,
+                    )
+                )
 
     # 5. Covalent links & NCI edges
     covalent_res_keys, nci_res_keys = _add_pocket_ncis(
@@ -627,6 +641,7 @@ def build_protein_graph(
         focus_nodes=tuple(focus_nodes),
         focus_ligand_nodes=tuple(focus_lig_out),
     )
+    annotated._connectivity_cache = protein._connectivity_cache
     return g, annotated
 
 
@@ -731,7 +746,7 @@ def build_protein_molecule(
     from xyzrender.protein import protein_ribbon_anchors
 
     assert mol.protein is not None
-    anchors = protein_ribbon_anchors(mol.protein, style=protein_style)
+    anchors = protein_ribbon_anchors(mol.protein, style=protein_style) if (pocket or sidechains or detect_nci) else None
     graph, annotated = build_protein_graph(
         mol.protein,
         show_ligands=show_ligands,
@@ -922,7 +937,7 @@ def prune_protein_metadata(
         d["res_key"] for _, d in filtered.nodes(data=True) if d.get("protein_role") == "sidechain" and "res_key" in d
     }
     pruned_labels = [lbl for lbl in protein.pocket_labels if lbl.key in surviving_sc_keys]
-    return replace(
+    pruned = replace(
         protein,
         pocket_labels=pruned_labels,
         ligand_nodes=tuple(node_map[n] for n in protein.ligand_nodes if n in node_map),
@@ -930,6 +945,8 @@ def prune_protein_metadata(
         focus_nodes=tuple(node_map[n] for n in protein.focus_nodes if n in node_map),
         focus_ligand_nodes=tuple(node_map[n] for n in protein.focus_ligand_nodes if n in node_map),
     )
+    pruned._connectivity_cache = protein._connectivity_cache
+    return pruned
 
 
 def protein_scene_groups(
