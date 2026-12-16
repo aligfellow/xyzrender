@@ -401,6 +401,10 @@ class ProteinData:
     ions: list[IonAtom] = field(default_factory=list)
     waters: list[WaterAtom] = field(default_factory=list)
     has_header_ss: bool = False
+    # Immutable full-structure source atoms and file CONECT bonds for in-memory export/measurement
+    source_symbols: tuple[str, ...] = ()
+    source_coords: np.ndarray | None = None
+    source_bonds: tuple[tuple[int, int, float], ...] | None = None
     # Optional annotations populated during protein graph assembly
     pocket_labels: list[PocketLabel] = field(default_factory=list)
     ligand_nodes: tuple[int, ...] = ()
@@ -425,6 +429,44 @@ class ProteinData:
         """Return ``(N, 3)`` array of all C-alpha positions across chains."""
         pts = [r.ca for ch in self.chains.values() for r in ch if r.ca is not None]
         return np.array(pts, dtype=float) if pts else np.zeros((0, 3), dtype=float)
+
+    def all_atoms_and_bonds(
+        self,
+        pose: RigidTransform | None = None,
+    ) -> tuple[list[tuple[str, tuple[float, float, float]]], list[tuple[int, int, float]] | None]:
+        """Return owned full-structure ``(atoms, bonds)`` in memory (with optional *pose* applied).
+
+        Preserves exact parsed ATOM/HETATM records and PDB CONECT connectivity so
+        ``Molecule.to_xyz()`` and ``measure()`` stay independent of the filesystem.
+        """
+        if self.source_coords is not None and len(self.source_symbols) == len(self.source_coords):
+            pts = transform_protein_points(self.source_coords, pose) if len(self.source_coords) else self.source_coords
+            atoms = [
+                (sym, (float(p[0]), float(p[1]), float(p[2]))) for sym, p in zip(self.source_symbols, pts, strict=True)
+            ]
+            return atoms, list(self.source_bonds) if self.source_bonds is not None else None
+
+        syms: list[str] = []
+        raw_pts: list[np.ndarray] = []
+        for res_list in self.chains.values():
+            for r in res_list:
+                for aname, coord in r.atoms.items():
+                    syms.append(r.elements.get(aname, "C"))
+                    raw_pts.append(coord)
+        for lig in self.ligands:
+            for elem, coord in zip(lig.elements, lig.coords, strict=True):
+                syms.append(elem)
+                raw_pts.append(coord)
+        for ion in self.ions:
+            syms.append(ion.element)
+            raw_pts.append(ion.position)
+        for wat in self.waters:
+            syms.append("O")
+            raw_pts.append(wat.position)
+        if not raw_pts:
+            return [], None
+        pts = transform_protein_points(np.asarray(raw_pts, dtype=float), pose)
+        return [(sym, (float(p[0]), float(p[1]), float(p[2]))) for sym, p in zip(syms, pts, strict=True)], None
 
     def all_polymer_atoms(
         self,
@@ -1298,6 +1340,31 @@ def _assemble_protein(
             )
         )
 
+    source_symbols = tuple(r.elem for r in records)
+    source_coords = np.array([r.coord for r in records], dtype=float) if records else np.zeros((0, 3), dtype=float)
+    source_coords.setflags(write=False)
+    source_bonds: tuple[tuple[int, int, float], ...] | None = None
+    if conect_map:
+        serial_to_idx: dict[int, int] = {}
+        for idx, r in enumerate(records):
+            if r.serial.isdigit():
+                serial_to_idx[int(r.serial)] = idx
+        seen_pairs: set[tuple[int, int]] = set()
+        bonds_list: list[tuple[int, int, float]] = []
+        for s_a, targets in conect_map.items():
+            i = serial_to_idx.get(s_a)
+            if i is None:
+                continue
+            for s_b in targets:
+                j = serial_to_idx.get(s_b)
+                if j is not None and i != j:
+                    pair = (i, j) if i < j else (j, i)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        bonds_list.append((pair[0], pair[1], 1.0))
+        if bonds_list:
+            source_bonds = tuple(sorted(bonds_list))
+
     return ProteinData(
         name=name,
         chains=chains,
@@ -1305,6 +1372,9 @@ def _assemble_protein(
         ions=ions,
         waters=waters,
         has_header_ss=has_header_ss,
+        source_symbols=source_symbols,
+        source_coords=source_coords,
+        source_bonds=source_bonds,
     )
 
 

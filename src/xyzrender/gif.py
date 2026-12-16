@@ -6,6 +6,7 @@ import copy
 import logging
 import pickle
 import sys
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import lru_cache, partial
 from html import escape
@@ -820,8 +821,9 @@ def _render_rot_frame(
     """Prepare one owned rotation task; worker-shared inputs are never mutated."""
     idx, angle = idx_angle
     frame_scene = copy.deepcopy(scene)
-    if _POOL_SHARED_PROTEINS is not None:
-        shared_prot, shared_ov_prots = _POOL_SHARED_PROTEINS
+    shared_proteins = _POOL_SHARED_PROTEINS.get()
+    if shared_proteins is not None:
+        shared_prot, shared_ov_prots = shared_proteins
         frame_scene.config.protein_data = shared_prot
         frame_scene.config.overlay_proteins = [
             (ov_prot, ov_pose, ov_cfg) for ov_prot, (ov_pose, ov_cfg) in zip(shared_ov_prots, overlay_meta, strict=True)
@@ -857,23 +859,25 @@ def _collect_jobs(pool, worker, items, total: int):
     return results
 
 
-_POOL_WORKER_FN: Callable | None = None
-_POOL_SHARED_PROTEINS: tuple[Any, tuple[Any, ...]] | None = None
+_POOL_WORKER_FN: ContextVar[Callable | None] = ContextVar("_POOL_WORKER_FN", default=None)
+_POOL_SHARED_PROTEINS: ContextVar[tuple[Any, tuple[Any, ...]] | None] = ContextVar(
+    "_POOL_SHARED_PROTEINS", default=None
+)
 
 
 def _init_pool_worker(
     fn: Callable | None,
     shared_proteins: tuple[Any, tuple[Any, ...]] | None = None,
 ) -> None:
-    """Install the per-pool frame worker and immutable protein assets once across all frames."""
-    global _POOL_WORKER_FN, _POOL_SHARED_PROTEINS  # noqa: PLW0603
-    _POOL_WORKER_FN = fn
-    _POOL_SHARED_PROTEINS = shared_proteins
+    """Install the per-pool frame worker and immutable protein assets in worker context."""
+    _POOL_WORKER_FN.set(fn)
+    _POOL_SHARED_PROTEINS.set(shared_proteins)
 
 
 def _run_pool_worker(item):
-    assert _POOL_WORKER_FN is not None
-    return _POOL_WORKER_FN(item)
+    worker_fn = _POOL_WORKER_FN.get()
+    assert worker_fn is not None
+    return worker_fn(item)
 
 
 def _parallel_render(
@@ -912,16 +916,17 @@ def _parallel_render(
                 initargs=(bound_worker, shared_proteins),
             )
         )
-        # Also install in parent so serial _collect_jobs test hooks can invoke _run_pool_worker.
-        prev_worker, prev_proteins = _POOL_WORKER_FN, _POOL_SHARED_PROTEINS
-        _init_pool_worker(bound_worker, shared_proteins)
+        # Context-local bindings keep inline/hooked execution thread-safe and release references on exit.
+        tok_worker = _POOL_WORKER_FN.set(bound_worker)
+        tok_proteins = _POOL_SHARED_PROTEINS.set(shared_proteins)
         try:
             bounds = _collect_jobs(pool, bound_worker if pool is None else _run_pool_worker, items, total)
             span, center_xy = animation_viewport(bounds, center, extra_bounds=extra_bounds)
             painter = partial(_paint_frame, spool_dir=spool_dir, span=span, center=center_xy, frame_label=frame_label)
             return _collect_jobs(pool, painter, range(total), total)
         finally:
-            _init_pool_worker(prev_worker, prev_proteins)
+            _POOL_WORKER_FN.reset(tok_worker)
+            _POOL_SHARED_PROTEINS.reset(tok_proteins)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
 
@@ -939,8 +944,9 @@ def _paint_frame(
         loaded = pickle.load(source)
     if isinstance(loaded, tuple):
         scene, overlay_meta = loaded
-        assert _POOL_SHARED_PROTEINS is not None
-        shared_prot, shared_ov_prots = _POOL_SHARED_PROTEINS
+        shared_proteins = _POOL_SHARED_PROTEINS.get()
+        assert shared_proteins is not None
+        shared_prot, shared_ov_prots = shared_proteins
         scene.config.protein_data = shared_prot
         scene.config.overlay_proteins = [
             (ov_prot, ov_pose, ov_cfg) for ov_prot, (ov_pose, ov_cfg) in zip(shared_ov_prots, overlay_meta, strict=True)
@@ -979,7 +985,7 @@ def _prepare_frame(
         moved = surface if pose is None else replace(surface, pose=surface.pose.then(pose))
         recompute_surface(moved, scene.graph, scene.config, cache, legend=scene.legend)
     bounds = scene_bounds(scene, rotation_axis=rotation_axis, rotation_center=rotation_center)
-    if _POOL_SHARED_PROTEINS is not None:
+    if _POOL_SHARED_PROTEINS.get() is not None:
         overlay_meta = [(ov_pose, ov_cfg) for _, ov_pose, ov_cfg in scene.config.overlay_proteins]
         scene.config.protein_data = None
         scene.config.overlay_proteins = []

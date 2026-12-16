@@ -299,7 +299,6 @@ class Molecule:
     _vibration: VibrationFrames | None = field(default=None, init=False, repr=False, compare=False)
     protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
     protein_nci_types: frozenset[str] | None = field(default=frozenset(), init=False, repr=False, compare=False)
-    _source_path: Path | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def lattice(self) -> np.ndarray | None:
@@ -463,9 +462,16 @@ class Molecule:
             raise ValueError(msg)
         if not str(path).lower().endswith(".xyz"):
             logger.warning("to_xyz: output path does not end with .xyz: %s", path)
-        nodes = [(i, self.graph.nodes[i]) for i in self.graph.nodes() if self.graph.nodes[i].get("symbol", "") != "*"]
+        if len(self.graph) == 0 and self.protein is not None:
+            atoms_out, _ = self.protein.all_atoms_and_bonds(self.protein_pose)
+        else:
+            atoms_out = [
+                (self.graph.nodes[i]["symbol"], self.graph.nodes[i]["position"])
+                for i in self.graph.nodes()
+                if self.graph.nodes[i].get("symbol", "") != "*"
+            ]
 
-        lines: list[str] = [f"{len(nodes)}\n"]
+        lines: list[str] = [f"{len(atoms_out)}\n"]
 
         if self.cell_data is not None:
             lat = self.cell_data.lattice  # shape (3, 3), rows = a, b, c in Å
@@ -477,9 +483,7 @@ class Molecule:
         else:
             lines.append((title or "") + "\n")
 
-        for _, data in nodes:
-            sym = data["symbol"]
-            x, y, z = data["position"]
+        for sym, (x, y, z) in atoms_out:
             lines.append(f"{sym:<3} {x:15.8f} {y:15.8f} {z:15.8f}\n")
 
         Path(path).write_text("".join(lines))

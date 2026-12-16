@@ -795,7 +795,6 @@ def load(
             len(pdata.waters),
         )
         mol_prot = Molecule(graph=nx.Graph(), protein=pdata)
-        mol_prot._source_path = mol_path
         if nci_detect:
             from xyzrender.protein_scene import validate_protein_nci_types
 
@@ -984,16 +983,17 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
 
 
 def _measurement_graph(molecule: str | os.PathLike | Molecule) -> nx.Graph:
-    """Resolve an atomistic graph for geometry measurements, including auto-detected protein files."""
+    """Resolve an atomistic graph for geometry measurements, including auto-detected protein models."""
     if isinstance(molecule, Molecule):
         if len(molecule.graph) > 0 or molecule.protein is None:
             return molecule.graph
-        if molecule._source_path is not None and molecule._source_path.is_file():
-            return load(molecule._source_path, protein=False).graph
-        from xyzrender.protein_scene import build_protein_graph
+        from xyzrender.parsers import MolData
+        from xyzrender.readers import build_source
 
-        graph, _ = build_protein_graph(molecule.protein, pocket=False, show_ligands=True)
-        return graph
+        atoms, bonds = molecule.protein.all_atoms_and_bonds(molecule.protein_pose)
+        if not atoms:
+            return molecule.graph
+        return build_source(SourceInput(MolData(atoms=atoms, bonds=bonds), quick=True))
     return load(molecule, protein=False).graph
 
 
@@ -1586,7 +1586,7 @@ def render(
         protein_opacity=protein_opacity,
         protein_outline_width=protein_outline_width,
         protein_outline_color=protein_outline_color,
-        protein_pocket_labels=True if pocket_labels else None,
+        protein_pocket_labels=pocket_labels,
         sidechain_blend=sidechain_blend,
         protein_focus=eff_focus,
         haptic=haptic,
@@ -2296,7 +2296,7 @@ def render_gif(
         protein_opacity=protein_opacity,
         protein_outline_width=protein_outline_width,
         protein_outline_color=protein_outline_color,
-        protein_pocket_labels=True if pocket_labels else None,
+        protein_pocket_labels=pocket_labels,
         sidechain_blend=sidechain_blend,
         protein_focus=eff_focus,
         haptic=haptic,

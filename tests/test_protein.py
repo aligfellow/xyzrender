@@ -1990,17 +1990,48 @@ class TestProteinOverlaysAndCli:
         all_types = {d.get("nci_type") for _, _, d in g_all.edges(data=True) if d.get("NCI")}
         assert {"hbond", "salt_bridge"} <= all_types
 
-    def test_measure_protein_path_loaded_molecule_and_cli(
+    def test_measure_and_to_xyz_protein_owned_in_memory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """measure() and CLI --measure work identically on auto-detected proteins and protein=False."""
+        """measure() and to_xyz() use owned in-memory protein atoms, independent of later source file changes."""
+        import shutil
+
         pdb_7rpz = Path(__file__).resolve().parent.parent / "examples" / "structures" / "7rpz.pdb"
-        atomistic = xr.measure(xr.load(pdb_7rpz, protein=False), modes=["d"])
-        from_path = xr.measure(pdb_7rpz, modes=["d"])
-        from_loaded = xr.measure(xr.load(pdb_7rpz), modes=["d"])
+        copy_pdb = tmp_path / "copied_7rpz.pdb"
+        shutil.copy2(pdb_7rpz, copy_pdb)
+
+        atomistic = xr.measure(xr.load(copy_pdb, protein=False), modes=["d"])
+        from_path = xr.measure(copy_pdb, modes=["d"])
+        loaded = xr.load(copy_pdb)
         assert len(atomistic["distances"]) == 87
-        assert len(from_path["distances"]) == len(atomistic["distances"])
-        assert len(from_loaded["distances"]) == len(atomistic["distances"])
+        assert len(from_path["distances"]) == 87
+        assert len(xr.measure(loaded, modes=["d"])["distances"]) == 87
+
+        # Overwrite source file with water, then delete it: owned protein Molecule must remain unaffected.
+        copy_pdb.write_text(
+            "ATOM      1  O   HOH A   1       0.000   0.000   0.000  1.00  0.00           O\n"
+            "ATOM      2  H1  HOH A   1       0.957   0.000   0.000  1.00  0.00           H\n"
+            "ATOM      3  H2  HOH A   1      -0.240   0.927   0.000  1.00  0.00           H\nEND\n",
+            encoding="utf-8",
+        )
+        assert len(xr.measure(loaded, modes=["d"])["distances"]) == 87
+        copy_pdb.unlink()
+        assert len(xr.measure(loaded, modes=["d"])["distances"]) == 87
+
+        # to_xyz() exports all 1,690 atoms matching atomistic loading and preserves orient() pose.
+        xyz_prot = tmp_path / "prot.xyz"
+        loaded.to_xyz(xyz_prot)
+        prot_lines = xyz_prot.read_text(encoding="utf-8").splitlines()
+        assert int(prot_lines[0].strip()) == 1690
+        assert len(prot_lines) == 1692
+
+        loaded_oriented = loaded.copy()
+        loaded_oriented.orient()
+        xyz_ori = tmp_path / "prot_ori.xyz"
+        loaded_oriented.to_xyz(xyz_ori)
+        ori_lines = xyz_ori.read_text(encoding="utf-8").splitlines()
+        assert int(ori_lines[0].strip()) == 1690
+        assert ori_lines[2] != prot_lines[2]
 
         out_svg = tmp_path / "measured.svg"
         _run_cli(monkeypatch, str(pdb_7rpz), "--measure", "d", "-o", str(out_svg))
@@ -2080,3 +2111,98 @@ class TestProteinOverlaysAndCli:
         assert res.path.read_bytes()[:6] == b"GIF89a"
         assert len(spool_sizes) == 3
         assert max(spool_sizes) < 60_000
+        assert gif_mod._POOL_SHARED_PROTEINS.get() is None
+
+    def test_concurrent_inline_protein_gifs_stay_isolated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Concurrent inline protein GIF renders do not corrupt each other via shared worker context."""
+        import sys
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from PIL import Image
+
+        import xyzrender.gif as gif_mod
+
+        pdb_a = _write_synthetic_protein_pdb(tmp_path / "prot_a.pdb", include_ligand=True)
+        pdb_b = _write_synthetic_protein_pdb(tmp_path / "prot_b.pdb", include_ligand=False)
+        mol_a = xr.load(pdb_a)
+        mol_b = xr.load(pdb_b)
+
+        # Force inline execution path (pool is None) to exercise concurrent in-process threads.
+        monkeypatch.setattr("multiprocessing.get_start_method", lambda: "spawn")
+        monkeypatch.setitem(sys.modules, "__main__", type("_M", (), {"__file__": "/nonexistent"})())
+
+        def _render_pair(tag: str, barrier: threading.Barrier | None) -> tuple[bytes, bytes]:
+            orig_paint = gif_mod._paint_frame
+            if barrier is not None:
+
+                def _synced_paint(idx, **kwargs):
+                    if idx == 0:
+                        barrier.wait(timeout=10.0)
+                    return orig_paint(idx, **kwargs)
+
+                monkeypatch.setattr(gif_mod, "_paint_frame", _synced_paint)
+            out_a = tmp_path / f"{tag}_a.gif"
+            out_b = tmp_path / f"{tag}_b.gif"
+
+            def _run_a() -> bytes:
+                xr.render_gif(
+                    mol_a,
+                    protein_color="crimson",
+                    gif_rot="y",
+                    rot_frames=2,
+                    orient=False,
+                    canvas_size=140,
+                    output=out_a,
+                )
+                return out_a.read_bytes()
+
+            def _run_b() -> bytes:
+                xr.render_gif(
+                    mol_b,
+                    protein_color="teal",
+                    gif_rot="y",
+                    rot_frames=2,
+                    orient=False,
+                    canvas_size=140,
+                    output=out_b,
+                )
+                return out_b.read_bytes()
+
+            if barrier is None:
+                return _run_a(), _run_b()
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                fa = ex.submit(_run_a)
+                fb = ex.submit(_run_b)
+                return fa.result(), fb.result()
+
+        ser_a, ser_b = _render_pair("serial", None)
+        conc_a, conc_b = _render_pair("concurrent", threading.Barrier(2))
+        assert gif_mod._POOL_SHARED_PROTEINS.get() is None
+
+        def _frames(data: bytes) -> list[np.ndarray]:
+            from io import BytesIO
+
+            with Image.open(BytesIO(data)) as im:
+                out = []
+                for fi in range(getattr(im, "n_frames", 1)):
+                    im.seek(fi)
+                    out.append(np.asarray(im.convert("RGBA")))
+                return out
+
+        for f_s, f_c in zip(_frames(ser_a), _frames(conc_a), strict=True):
+            assert np.array_equal(f_s, f_c)
+        for f_s, f_c in zip(_frames(ser_b), _frames(conc_b), strict=True):
+            assert np.array_equal(f_s, f_c)
+
+    def test_pocket_labels_false_overrides_preset(self, tmp_path: Path) -> None:
+        """Explicit pocket_labels=False overrides a preset that enables protein_pocket_labels."""
+        pdb = _write_synthetic_protein_pdb(tmp_path / "pl_override.pdb", include_ligand=True)
+        mol = xr.load(pdb)
+        preset = {"protein_pocket_labels": True}
+        svg_on = str(xr.render(mol, config=preset, focus="LIG", pocket=4.5, canvas_size=240))
+        svg_off = str(xr.render(mol, config=preset, focus="LIG", pocket=4.5, pocket_labels=False, canvas_size=240))
+        assert "<text " in svg_on
+        assert "<text " not in svg_off
