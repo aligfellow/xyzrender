@@ -795,7 +795,14 @@ def load(
             len(pdata.waters),
         )
         mol_prot = Molecule(graph=nx.Graph(), protein=pdata)
-        mol_prot.protein_nci_types = selected_nci_types if nci_detect else frozenset()
+        mol_prot._source_path = mol_path
+        if nci_detect:
+            from xyzrender.protein_scene import validate_protein_nci_types
+
+            validate_protein_nci_types(selected_nci_types, selection=nci_detect)
+            mol_prot.protein_nci_types = selected_nci_types
+        else:
+            mol_prot.protein_nci_types = frozenset()
         return mol_prot
     elif ts_detect and mol_path.suffix.lower() not in {".cube", ".cub"}:
         mol = _load_ts_reference(
@@ -976,6 +983,20 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
         other.oriented = True
 
 
+def _measurement_graph(molecule: str | os.PathLike | Molecule) -> nx.Graph:
+    """Resolve an atomistic graph for geometry measurements, including auto-detected protein files."""
+    if isinstance(molecule, Molecule):
+        if len(molecule.graph) > 0 or molecule.protein is None:
+            return molecule.graph
+        if molecule._source_path is not None and molecule._source_path.is_file():
+            return load(molecule._source_path, protein=False).graph
+        from xyzrender.protein_scene import build_protein_graph
+
+        graph, _ = build_protein_graph(molecule.protein, pocket=False, show_ligands=True)
+        return graph
+    return load(molecule, protein=False).graph
+
+
 def measure(
     molecule: str | os.PathLike | Molecule,
     modes: str | list[str] | None = None,
@@ -985,7 +1006,7 @@ def measure(
     Parameters
     ----------
     molecule:
-        A :class:`Molecule` object or a file path (loaded with defaults).
+        A :class:`Molecule` object or a file path (loaded atomistically).
     modes:
         Subset of ``["d", "a", "t"]`` for distances, angles, dihedrals.
         ``None`` (default) returns all three.
@@ -994,14 +1015,9 @@ def measure(
     -------
     dict with keys ``"distances"``, ``"angles"``, ``"dihedrals"``.
     """
-    if isinstance(molecule, Molecule):
-        graph = molecule.graph
-    else:
-        graph = load(molecule).graph
-
     from xyzrender.measure import _measure_graph
 
-    return _measure_graph(graph, modes)
+    return _measure_graph(_measurement_graph(molecule), modes)
 
 
 def compute_void(

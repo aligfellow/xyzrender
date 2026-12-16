@@ -183,6 +183,42 @@ def _select_pocket_keys(
     return selected
 
 
+SUPPORTED_PROTEIN_NCI_TYPES: frozenset[str] = frozenset({"hbond", "salt_bridge", "ionic", "halogen_bond", "cation_lp"})
+
+
+def validate_protein_nci_types(
+    nci_types: frozenset[str] | None,
+    *,
+    selection: bool | str | list[str] | None = None,
+) -> None:
+    """Reject NCI type filters that protein pocket detection does not implement."""
+    if nci_types is None or not nci_types:
+        return
+    supported_str = ", ".join(sorted(SUPPORTED_PROTEIN_NCI_TYPES))
+    if selection is not None and not isinstance(selection, bool):
+        from xyzrender.nci_filter import NCI_GROUPS
+
+        values = [selection] if isinstance(selection, str) else selection
+        tokens = [part.strip().lower() for value in values for part in value.split(",") if part.strip()]
+        unsupported = [
+            tok
+            for tok in tokens
+            if tok != "all" and not (NCI_GROUPS.get(tok, frozenset({tok})) & SUPPORTED_PROTEIN_NCI_TYPES)
+        ]
+        if unsupported:
+            bad = ", ".join(repr(t) for t in unsupported)
+            raise ValueError(
+                f"Protein pocket NCI detection does not support {bad}; "
+                f"supported types: {supported_str} (or groups 'hb', 'ion', 'all')"
+            )
+    if not (nci_types & SUPPORTED_PROTEIN_NCI_TYPES):
+        bad = ", ".join(repr(t) for t in sorted(nci_types))
+        raise ValueError(
+            f"Protein pocket NCI detection does not support {bad}; "
+            f"supported types: {supported_str} (or groups 'hb', 'ion', 'all')"
+        )
+
+
 def _add_pocket_ncis(
     g: nx.Graph,
     anchor_nodes: list[int],
@@ -202,12 +238,14 @@ def _add_pocket_ncis(
     """
     covalent_res_keys: set[tuple[str, int, str]] = set()
     nci_res_keys: set[tuple[str, int, str]] = set()
+    if detect_ncis:
+        validate_protein_nci_types(nci_types)
     if not anchor_nodes:
         return covalent_res_keys, nci_res_keys
 
-    allow_hb = nci_types is None or bool(nci_types & {"hbond", "hbond_bifurcated", "hb_pi"})
+    allow_hb = nci_types is None or "hbond" in nci_types
     allow_salt = nci_types is None or bool(nci_types & {"salt_bridge", "ionic"})
-    allow_halogen = nci_types is None or bool(nci_types & {"halogen_bond", "halogen_pi"})
+    allow_halogen = nci_types is None or "halogen_bond" in nci_types
     allow_metal = nci_types is None or bool(nci_types & {"cation_lp", "ionic"})
 
     if sidechain_nodes:
@@ -227,7 +265,7 @@ def _add_pocket_ncis(
                 if rk is not None:
                     covalent_res_keys.add(rk)
         if detect_ncis:
-            best_per_res: dict[tuple[tuple[str, int, str], int], tuple[float, int, int]] = {}
+            best_per_res: dict[tuple[tuple[str, int, str], int], tuple[float, int, int, str]] = {}
             ii, jj = np.where((dmat > 1.35) & (dmat <= max(nci_cutoff, 3.6)))
             for li, sj in zip(ii.tolist(), jj.tolist(), strict=False):
                 u, v = anchor_nodes[li], sidechain_nodes[sj]
@@ -249,7 +287,15 @@ def _add_pocket_ncis(
                     and d <= 3.6
                 )
                 is_halogen = allow_halogen and d > 2.00 and eu in _HALOGEN_ELEMS and ev in _HBOND_ELEMS and d <= 3.4
-                if not (is_metal or is_hbond or is_salt or is_halogen):
+                if is_metal:
+                    nci_kind = "cation_lp"
+                elif is_salt:
+                    nci_kind = "salt_bridge"
+                elif is_halogen:
+                    nci_kind = "halogen_bond"
+                elif is_hbond:
+                    nci_kind = "hbond"
+                else:
                     continue
                 rk = g.nodes[v].get("res_key")
                 if rk is None:
@@ -257,9 +303,9 @@ def _add_pocket_ncis(
                 key_p = (rk, u)
                 prev = best_per_res.get(key_p)
                 if prev is None or d < prev[0]:
-                    best_per_res[key_p] = (d, u, v)
-            for (rk, _u), (_d, u, v) in best_per_res.items():
-                g.add_edge(u, v, bond_order=0.0, NCI=True)
+                    best_per_res[key_p] = (d, u, v, nci_kind)
+            for (rk, _u), (_d, u, v, nci_kind) in best_per_res.items():
+                g.add_edge(u, v, bond_order=0.0, NCI=True, nci_type=nci_kind)
                 nci_res_keys.add(rk)
 
     if detect_ncis and water_nodes:
@@ -267,18 +313,18 @@ def _add_pocket_ncis(
         w_pos = np.array([g.nodes[v]["position"] for v in water_nodes], dtype=float)
         dmat_w = np.linalg.norm(a_pos[:, None, :] - w_pos[None, :, :], axis=-1)
         for wj, w_nid in enumerate(water_nodes):
-            hits: list[tuple[float, int]] = []
+            hits: list[tuple[float, int, str]] = []
             for li, u in enumerate(anchor_nodes):
                 d = float(dmat_w[li, wj])
                 eu = g.nodes[u]["symbol"]
-                if (allow_metal and eu in METAL_ELEMENTS and 1.6 <= d <= 2.60) or (
-                    allow_hb and eu in _HBOND_ELEMS and 2.1 <= d <= 3.25
-                ):
-                    hits.append((d, u))
+                if allow_metal and eu in METAL_ELEMENTS and 1.6 <= d <= 2.60:
+                    hits.append((d, u, "cation_lp"))
+                elif allow_hb and eu in _HBOND_ELEMS and 2.1 <= d <= 3.25:
+                    hits.append((d, u, "hbond"))
             hits.sort()
-            for _d, u in hits[:2]:
+            for _d, u, nci_kind in hits[:2]:
                 if not g.has_edge(u, w_nid):
-                    g.add_edge(u, w_nid, bond_order=0.0, NCI=True)
+                    g.add_edge(u, w_nid, bond_order=0.0, NCI=True, nci_type=nci_kind)
 
     anchor_set = set(anchor_nodes)
     scoped_ligs = [u for u in ligand_nodes if u in anchor_set]
@@ -291,7 +337,7 @@ def _add_pocket_ncis(
         for li, ij in zip(ii.tolist(), jj.tolist(), strict=False):
             u, v = scoped_ligs[li], scoped_ions[ij]
             if not g.has_edge(u, v) and g.nodes[u]["symbol"] in _POLAR_ELEMS and g.nodes[v]["symbol"] in METAL_ELEMENTS:
-                g.add_edge(u, v, bond_order=0.0, NCI=True)
+                g.add_edge(u, v, bond_order=0.0, NCI=True, nci_type="cation_lp")
 
     return covalent_res_keys, nci_res_keys
 
@@ -597,8 +643,12 @@ def resolve_protein_nci_opts(
     if detect_nci is not False:
         from xyzrender.nci_filter import resolve_nci_types
 
-        return True, resolve_nci_types(detect_nci)
+        resolved = resolve_nci_types(detect_nci)
+        if mol.protein is not None:
+            validate_protein_nci_types(resolved, selection=detect_nci)
+        return True, resolved
     if mol.protein is not None and (mol.protein_nci_types is None or bool(mol.protein_nci_types)):
+        validate_protein_nci_types(mol.protein_nci_types)
         return True, mol.protein_nci_types
     return False, None
 
@@ -781,6 +831,8 @@ def _protein_tube_region_config(cfg: RenderConfig) -> RenderConfig:
         atom_scale=cfg.atom_scale * 0.65,
         bond_width=cfg.bond_width * 0.72,
         style_regions=[],
+        protein_data=None,
+        overlay_proteins=[],
     )
 
 

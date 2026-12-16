@@ -299,6 +299,7 @@ class Molecule:
     _vibration: VibrationFrames | None = field(default=None, init=False, repr=False, compare=False)
     protein_pose: RigidTransform | None = field(default=None, init=False, repr=False, compare=False)
     protein_nci_types: frozenset[str] | None = field(default=frozenset(), init=False, repr=False, compare=False)
+    _source_path: Path | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def lattice(self) -> np.ndarray | None:

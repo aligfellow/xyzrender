@@ -1282,7 +1282,6 @@ def main() -> None:
         _needs_ts_detection,
         _resolve_gif_motion,
         load,
-        measure,
         orient,
         render,
         render_gif,
@@ -1510,14 +1509,16 @@ def main() -> None:
 
     # --- Measurements (terminal output only) ---
     if args.measure is not None:
-        from xyzrender.measure import _measurement_modes, _print_measurement_results
+        from xyzrender.api import _measurement_graph
+        from xyzrender.measure import _measure_graph, _measurement_modes, _print_measurement_results
 
         modes = args.measure if args.measure else ["all"]
         try:
             canonical = _measurement_modes(modes)
         except ValueError as exc:
             p.error(f"--measure: {exc}")
-        _print_measurement_results(mol.graph, measure(mol, modes=canonical))
+        meas_graph = _measurement_graph(mol)
+        _print_measurement_results(meas_graph, _measure_graph(meas_graph, canonical))
 
     _stereo: bool | list[str] = False
     if args.stereo is not None:

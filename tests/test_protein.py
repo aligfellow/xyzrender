@@ -6,7 +6,8 @@ import json
 import math
 import re
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -45,10 +46,6 @@ from xyzrender.protein_scene import (
 )
 from xyzrender.surfaces import SurfaceAtoms, protein_surf_arrays
 from xyzrender.types import DEFAULT_PROTEIN_OUTLINE_WIDTH, OverlayConfig, RenderConfig
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 # ---------------------------------------------------------------------------
 # Shared synthetic test builders
@@ -716,9 +713,7 @@ class TestProteinRibbonsAndStyling:
         assert apo_mol.protein_pose is not None
         assert apo_mol.oriented is True
 
-    def test_focus_tubes_bystanders_and_sidechain_blend(self, tmp_path: Path) -> None:
-        from xyzrender.align import prepare_view
-
+    def test_focus_opacity_preset_and_mtube_pocket(self, tmp_path: Path) -> None:
         pdb = _write_synthetic_protein_pdb(tmp_path / "focus.pdb")
         mol = xr.load(pdb)
 
@@ -761,6 +756,12 @@ class TestProteinRibbonsAndStyling:
                 mol, focus="LIG", pocket=4.5, detect_nci=True, regions=[("sidechains", "wire"), ("ligand", "mtube")]
             )
         )
+
+    def test_focus_bystander_demotion_tubes_and_sidechain_blend(self, tmp_path: Path) -> None:
+        from xyzrender.align import prepare_view
+
+        pdb = _write_synthetic_protein_pdb(tmp_path / "focus_demote.pdb")
+        mol = xr.load(pdb)
 
         # Focused PCA orients open pocket toward +Z & demotes bystander COF to 0.55 tube (atoms AND bonds)
         foc_mol = build_protein_molecule(xr.load(pdb), pocket=4.5, ligand_color="teal", focus="LIG")
@@ -956,13 +957,11 @@ class TestProteinSurfacesCubesAndGifs:
 class TestProteinOverlaysAndCli:
     """Protein-protein alignment, docked poses, multi-overlays, JSON overlay config & CLI."""
 
-    def test_protein_overlays_alignment_and_ref(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    def test_protein_overlay_alignment_and_gif(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         pdb = _write_synthetic_protein_pdb(tmp_path / "rec.pdb", include_ligand=True)
-        apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
         mol = xr.load(pdb)
-        apo_mol = xr.load(apo_pdb)
 
-        # 1. Renumbered + shifted + mismatched-length overlay aligns cleanly via sequence fallback
+        # Renumbered + shifted + mismatched-length overlay aligns cleanly via sequence fallback
         lines2 = []
         for ln in pdb.read_text(encoding="utf-8").splitlines():
             if ln.startswith("ATOM  "):
@@ -997,7 +996,8 @@ class TestProteinOverlaysAndCli:
         assert gif_ov.is_file()
         assert gif_ov.stat().st_size > 500
 
-        # 2. Global best-ratio chain pairing prevents short peptide stealing long receptor
+    def test_protein_overlay_best_ratio_chain_pairing(self) -> None:
+        # Global best-ratio chain pairing prevents short peptide stealing long receptor
         aas = ["ALA", "LEU", "VAL", "GLY", "SER", "ASP", "GLU", "LYS", "PHE", "TYR"]
         rec_seq = [aas[(i * 7 + i // 3) % len(aas)] for i in range(60)]
         pep_seq = aas[:8]
@@ -1035,7 +1035,12 @@ class TestProteinOverlaysAndCli:
         pose_al = align_protein_overlay(pri, None, ov_p)
         assert float(np.max(np.linalg.norm(pose_al.points(rec_pts + shift) - rec_pts, axis=1))) < 1e-4
 
-        # 3. Multi-protein overlay + --surf + --rot; distant COF (30 A away) must not blow out --focus LIG viewport
+    def test_multi_protein_overlay_focus_viewport(self, tmp_path: Path) -> None:
+        pdb = _write_synthetic_protein_pdb(tmp_path / "rec.pdb", include_ligand=True)
+        apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
+        mol = xr.load(pdb)
+
+        # Multi-protein overlay + --surf + --rot; distant COF (30 A away) must not blow out --focus LIG viewport
         dist_lines = [ln for ln in pdb.read_text(encoding="utf-8").splitlines() if not ln.startswith("END")]
         dist_lines.extend(
             [
@@ -1075,7 +1080,13 @@ class TestProteinOverlaysAndCli:
         assert abs(float(m1.group(1)) - float(m2.group(1))) < 20.0
         assert abs(float(m1.group(2)) - float(m2.group(2))) < 20.0
 
-        # 4. JSON overlay.color (single/comma/nested config), dimer+monomer, show_ligands=False ions & --ref
+    def test_overlay_json_config_dimer_and_ref(self, tmp_path: Path) -> None:
+        pdb = _write_synthetic_protein_pdb(tmp_path / "rec.pdb", include_ligand=True)
+        apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
+        mol = xr.load(pdb)
+        apo_mol = xr.load(apo_pdb)
+
+        # JSON overlay.color (single/comma/nested config), dimer+monomer, show_ligands=False ions & --ref
         ov_json = tmp_path / "ov.json"
         ov_json.write_text(
             json.dumps(
@@ -1121,7 +1132,7 @@ class TestProteinOverlaysAndCli:
         with pytest.raises(ValueError, match="apo protein"):
             xr.render(apo_pdb, ref=tmp_path / "new_ref.xyz")
 
-    def test_docked_ligand_overlays(self, tmp_path: Path) -> None:
+    def test_docked_ligand_overlays_and_scaffold_colors(self, tmp_path: Path) -> None:
         pdb = _write_synthetic_protein_pdb(tmp_path / "rec.pdb", include_ligand=True)
         apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
         mol = xr.load(pdb)
@@ -1194,6 +1205,18 @@ class TestProteinOverlaysAndCli:
             )
         )
 
+    def test_multi_pose_sdf_xyz_and_overlay_guards(self, tmp_path: Path) -> None:
+        pdb = _write_synthetic_protein_pdb(tmp_path / "rec.pdb", include_ligand=True)
+        apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
+        mol = xr.load(pdb)
+        pose2 = tmp_path / "pose2.xyz"
+        pose2.write_text("4\np2\nC 6.5 2.5 3.0\nC 7.9 2.5 3.0\nO 8.6 3.6 3.0\nN 5.8 3.6 3.0\n", encoding="utf-8")
+        drug_b = tmp_path / "drug_b.xyz"
+        drug_b.write_text(
+            "6\ndb\nC 5.5 1.0 2.5\nC 6.9 1.0 2.5\nC 7.6 2.2 2.5\nC 6.9 3.4 2.5\nO 5.5 3.4 2.5\nN 4.8 2.2 2.5\n",
+            encoding="utf-8",
+        )
+
         # Multi-record SDF & multi-frame XYZ auto-expand on proteins
         sdf = (
             "pA\n  x\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n"
@@ -1231,15 +1254,10 @@ class TestProteinOverlaysAndCli:
         assert 'opacity="0.450"' in str(xr.render(mol, overlay=[], surf=True, opacity=0.45, canvas_size=220))
         assert 'opacity="0.65"' in str(xr.render(mol, overlay=pose2, auto_align=False, focus=True, hide_metals=True))
 
-    def test_cli_end_to_end(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_cli_pocket_surface_and_sidechain_blend(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         pdb = _write_synthetic_protein_pdb(tmp_path / "cli.pdb")
-        dc, gc = _write_synthetic_cubes(tmp_path)
-        pose2 = tmp_path / "p2.xyz"
-        pose2.write_text("3\np2\nC 6.5 2.5 3.0\nC 7.9 2.5 3.0\nO 8.6 3.6 3.0\n", encoding="utf-8")
-        drug_b = tmp_path / "db.xyz"
-        drug_b.write_text("3\ndb\nC 5.5 1.0 2.5\nC 6.9 1.0 2.5\nN 7.6 2.2 2.5\n", encoding="utf-8")
 
-        # 1. Main protein CLI (pocket + sidechains + ligand-color + focus + NCI + labels + hydro SES + outline)
+        # Main protein CLI (pocket + sidechains + ligand-color + focus + NCI + labels + hydro SES + outline)
         out1 = tmp_path / "out1.svg"
         _run_cli(
             monkeypatch,
@@ -1279,7 +1297,7 @@ class TestProteinOverlaysAndCli:
         assert 'opacity="0.55"' in t1
         assert 'opacity="0.250"' in t1
 
-        # 2. --no-sidechain-blend restores full CPK oxygen on whitesmoked pocket
+        # --no-sidechain-blend restores full CPK oxygen on whitesmoked pocket
         out_sc = tmp_path / "no_blend.svg"
         _run_cli(
             monkeypatch,
@@ -1298,7 +1316,15 @@ class TestProteinOverlaysAndCli:
         )
         assert "#ff0d0d" in out_sc.read_text(encoding="utf-8")
 
-        # 3. Repeatable --overlay + comma --overlay-color & --protein + --overlay
+    def test_cli_overlays_nci_cube_and_removed_flags(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        pdb = _write_synthetic_protein_pdb(tmp_path / "cli2.pdb")
+        dc, gc = _write_synthetic_cubes(tmp_path)
+        pose2 = tmp_path / "p2.xyz"
+        pose2.write_text("3\np2\nC 6.5 2.5 3.0\nC 7.9 2.5 3.0\nO 8.6 3.6 3.0\n", encoding="utf-8")
+        drug_b = tmp_path / "db.xyz"
+        drug_b.write_text("3\ndb\nC 5.5 1.0 2.5\nC 6.9 1.0 2.5\nN 7.6 2.2 2.5\n", encoding="utf-8")
+
+        # Repeatable --overlay + comma --overlay-color & --protein + --overlay
         out_ov = tmp_path / "multi_ov.svg"
         _run_cli(
             monkeypatch,
@@ -1323,7 +1349,7 @@ class TestProteinOverlaysAndCli:
         assert "#ff7f50" in t_ov
         assert "#daa520" in t_ov
 
-        # 4. --cube + --nci-surf on protein AND --nci-surf before positional cube (non-TTY safe)
+        # --cube + --nci-surf on protein AND --nci-surf before positional cube (non-TTY safe)
         out_nci = tmp_path / "prot_nci.svg"
         _run_cli(monkeypatch, str(pdb), "--cube", str(dc), "--nci-surf", str(gc), "--iso", "0.35", "-o", str(out_nci))
         assert "<path" in out_nci.read_text(encoding="utf-8")
@@ -1331,24 +1357,22 @@ class TestProteinOverlaysAndCli:
         _run_cli(monkeypatch, "--nci-surf", str(gc), str(dc), "--iso", "0.35", "-o", str(out_before))
         assert "<path" in out_before.read_text(encoding="utf-8")
 
-        # 5. Removed --no-ligands fails cleanly
+        # Removed --no-ligands fails cleanly
         with pytest.raises(SystemExit):
             _run_cli(monkeypatch, str(pdb), "--no-ligands")
 
-    def test_ocr_audit_regressions(self, tmp_path: Path) -> None:
-        from xyzrender.selectors import resolve_atom_indices
-
+    def test_atomistic_mmcif_ent_and_void_on_proteins(self, tmp_path: Path) -> None:
         pdb = _write_synthetic_protein_pdb(tmp_path / "mini.pdb")
         mol = xr.load(pdb)
 
-        # 1. Atomistic loading of .cif mmCIF (protein=False) and .ent works cleanly
+        # Atomistic loading of .cif mmCIF (protein=False) and .ent works cleanly
         cif = _write_synthetic_protein_mmcif(tmp_path / "mini.cif")
         assert len(xr.load(cif, protein=False).graph) > 20
         ent = tmp_path / "mini.ent"
         ent.write_text(pdb.read_text(encoding="utf-8"), encoding="utf-8")
         assert len(xr.load(ent, protein=False).graph) > 20
 
-        # 2. mol_color does not overwrite overlay solid bonds under mtube (bond_color_by_element=True)
+        # mol_color does not overwrite overlay solid bonds under mtube (bond_color_by_element=True)
         pose = tmp_path / "pose.xyz"
         pose.write_text("2\np\nC 4.5 1.8 1.5\nO 5.9 1.8 1.5\n", encoding="utf-8")
         svg_ov = str(
@@ -1363,7 +1387,7 @@ class TestProteinOverlaysAndCli:
         )
         assert "#ff7f50" in svg_ov
 
-        # 3. compute_void() works natively on auto-detected proteins & supports protein selectors
+        # compute_void() works natively on auto-detected proteins & supports protein selectors
         shell_lines: list[str] = []
         n_shell = 36
         golden = math.pi * (3.0 - math.sqrt(5.0))
@@ -1384,9 +1408,15 @@ class TestProteinOverlaysAndCli:
         cav_mol = xr.compute_void(xr.load(cav_pdb), atoms="protein", grid_n=28)
         assert cav_mol is not None
 
-        # 4. Selectors: "PI" / "NO" / "CO" ligand resnames work; "ligand" fails on small molecules
+    def test_selectors_covalent_pocket_labels_and_palette_guards(self, tmp_path: Path) -> None:
         import networkx as nx
 
+        from xyzrender.selectors import resolve_atom_indices
+
+        pdb = _write_synthetic_protein_pdb(tmp_path / "sel_pal.pdb")
+        mol = xr.load(pdb)
+
+        # Selectors: "PI" / "NO" / "CO" ligand resnames work; "ligand" fails on small molecules
         g_prot = nx.Graph()
         g_prot.add_node(0, symbol="P", atomic_number=15, protein_role="ligand", resname="PI", chain="A")
         g_prot.add_node(1, symbol="N", atomic_number=7, protein_role="ligand", resname="NO", chain="A")
@@ -1398,7 +1428,7 @@ class TestProteinOverlaysAndCli:
         with pytest.raises(ValueError, match="Unknown"):
             resolve_atom_indices("ligand", g_small)
 
-        # 5. Covalent link with detect_ncis=False preserves all pocket labels (does not collapse to 1 residue)
+        # Covalent link with detect_ncis=False preserves all pocket labels (does not collapse to 1 residue)
         cov_pdb = tmp_path / "cov.pdb"
         cov_pdb.write_text(
             "ATOM      1  CA  CYS A   1       0.000   0.000   0.000  1.00 20.00           C\n"
@@ -1412,14 +1442,14 @@ class TestProteinOverlaysAndCli:
         lbls_cov = {lbl.text for lbl in p_cov.pocket_labels}
         assert {"Cys1", "Asp2"} <= lbls_cov
 
-        # 6. Mixed-case cmap_palette="rdbu" works across modes; CSS color as rainbow palette raises ValueError
+        # Mixed-case cmap_palette="rdbu" works across modes; CSS color as rainbow palette raises ValueError
         prot = load_protein(pdb)
         assert protein_residue_colors(prot, "ss", palette_name="rdbu")
         assert protein_residue_colors(prot, "chain", palette_name="rdbu")
         with pytest.raises(ValueError, match="Unknown continuous palette"):
             protein_residue_colors(prot, "rainbow", palette_name="steelblue")
 
-        # 7. Overlay protein normalizes whitespace OverlayConfig.color & forwards cmap_palette / surface_bands
+        # Overlay protein normalizes whitespace OverlayConfig.color & forwards cmap_palette / surface_bands
         svg_ov_p = str(
             xr.render(
                 mol,
@@ -1433,7 +1463,13 @@ class TestProteinOverlaysAndCli:
         )
         assert "<svg" in svg_ov_p
 
-        # 8. Apo protein + docked ligand overlay applies tube styling to pocket side chains
+    def test_apo_overlay_tube_and_loader_input_guards(self, tmp_path: Path) -> None:
+        pdb = _write_synthetic_protein_pdb(tmp_path / "guards.pdb")
+        mol = xr.load(pdb)
+        pose = tmp_path / "pose.xyz"
+        pose.write_text("2\np\nC 4.5 1.8 1.5\nO 5.9 1.8 1.5\n", encoding="utf-8")
+
+        # Apo protein + docked ligand overlay applies tube styling to pocket side chains
         apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo.pdb", include_ligand=False)
         apo_mol = xr.load(apo_pdb)
         ov_pose_mol = xr.load(pose)
@@ -1448,23 +1484,23 @@ class TestProteinOverlaysAndCli:
         assert len(apo_built.protein.sidechain_nodes) > 0
         assert any(set(apo_built.protein.sidechain_nodes) <= set(r.indices) for r in apo_cfg.style_regions)
 
-        # 9. cube= + 2-tuple nci= raises mutual-exclusivity ValueError
+        # cube= + 2-tuple nci= raises mutual-exclusivity ValueError
         dc, gc = _write_synthetic_cubes(tmp_path)
         with pytest.raises(ValueError, match="mutually exclusive"):
             xr.render(mol, cube=dc, nci=(dc, gc))
 
-        # 10. load(..., protein=True) rejects non-PDB/mmCIF files & SMILES instead of blank SVG
+        # load(..., protein=True) rejects non-PDB/mmCIF files & SMILES instead of blank SVG
         with pytest.raises(ValueError, match="PDB or mmCIF"):
             xr.load(pose, protein=True)
         with pytest.raises(ValueError, match="PDB or mmCIF"):
             xr.load("CCO", smiles=True, protein=True)
 
-        # 11. --void hydrophobicity does not suggest --surf-color
+        # --void hydrophobicity does not suggest --surf-color
         with pytest.raises(ValueError, match="not an atom selector") as exc_v:
             xr.render(mol, void="hydrophobicity")
         assert "--surf-color" not in str(exc_v.value)
 
-        # 12. Multi-metal focus_ligand inclusion is order-independent (no transitive chaining)
+        # Multi-metal focus_ligand inclusion is order-independent (no transitive chaining)
         dimetal_a = tmp_path / "dimetal_a.pdb"
         dimetal_a.write_text(
             "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n"
@@ -1475,15 +1511,12 @@ class TestProteinOverlaysAndCli:
         )
         g_dm, p_dm = build_protein_graph(load_protein(dimetal_a), focus_ligand="ZN")
         foc_syms = {g_dm.nodes[n]["symbol"] for n in p_dm.focus_ligand_nodes}
-        assert foc_syms == {"Zn", "Mg"}  # Mg (3.5 A before Zn) included; Fe (7.0 A from Zn, 3.5 A from Mg) NOT chained!
+        assert foc_syms == {"Zn", "Mg"}
 
-    def test_audit_part_c_regressions(self, tmp_path: Path) -> None:
-        """Regressions for Part C fixes (mmCIF, B-factors, CONECT, COO-, ions, cache, apo focus)."""
-        from xyzrender.colors import Color
-        from xyzrender.protein import build_protein_overlays
+    def test_mmcif_charged_ions_truncated_pdb_and_carboxylate_bonds(self, tmp_path: Path) -> None:
         from xyzrender.protein_io import infer_ligand_bonds
 
-        # 1. mmCIF charged type_symbol (MG2+, FE3+, O2-) & 1-atom non-standard metal (PD) -> IonAtom
+        # mmCIF charged type_symbol (MG2+, FE3+, O2-) & 1-atom non-standard metal (PD) -> IonAtom
         cif = tmp_path / "charged.cif"
         cif.write_text(
             "data_test\n"
@@ -1509,7 +1542,7 @@ class TestProteinOverlaysAndCli:
         assert p_cif.chains["A"][0].elements["O"] == "O"
         assert {ion.element for ion in p_cif.ions} == {"Mg", "Pd"}
 
-        # 2. Truncated PDB line (len=64, B-factor in cols 61-64) + SEC/PYL/MLY aliases + partial CONECT + OP1/OP2/OP3
+        # Truncated PDB line (len=64, B-factor in cols 61-64) + SEC/PYL/SEP + partial CONECT + OP1
         edge_pdb = tmp_path / "edge.pdb"
         edge_pdb.write_text(
             "ATOM      1  CA  SEC A   1       0.000   0.000   0.000  1.00 87.5\n"
@@ -1529,21 +1562,23 @@ class TestProteinOverlaysAndCli:
         p_edge = load_protein(edge_pdb)
         assert [r.resname for r in p_edge.chains["A"]] == ["SEC", "PYL", "SEP"]
         assert p_edge.chains["A"][0].bfactor == pytest.approx(87.5)
-        # Partial CONECT (only 8-9) must still infer covalent bond 9-10 for degree-0 atom C3
         assert len(p_edge.ligands) == 1
         assert len(p_edge.ligands[0].bonds) == 2
-        # SEP with PDB v3 OP1 gets P-OP1 bond in residue graph
         g_sep, _ = build_protein_graph(p_edge, sidechains="A:3")
         op1_nid = next(n for n, d in g_sep.nodes(data=True) if d.get("atom_name") == "OP1")
         assert g_sep.degree(op1_nid) >= 1
 
-        # 3. Delocalized carboxylate -COO- receives 1.5 bond order on both C-O bonds
+        # Delocalized carboxylate -COO- receives 1.5 bond order on both C-O bonds
         coo_coords = np.array([[0.0, 0.0, 0.0], [1.50, 0.0, 0.0], [2.15, 1.08, 0.0], [2.15, -1.08, 0.0]])
         coo_bonds = {(min(i, j), max(i, j)): o for i, j, o in infer_ligand_bonds(coo_coords, ["C", "C", "O", "O"])}
         assert coo_bonds[(1, 2)] == pytest.approx(1.5)
         assert coo_bonds[(1, 3)] == pytest.approx(1.5)
 
-        # 4. build_protein_overlays inherits cfg.protein_opacity + cylinders/coil ramp_cache has no collision
+    def test_overlay_opacity_cylinder_ramp_and_apo_focus_camera(self, tmp_path: Path) -> None:
+        from xyzrender.colors import Color
+        from xyzrender.protein import build_protein_overlays
+
+        # build_protein_overlays inherits cfg.protein_opacity + cylinders/coil ramp_cache has no collision
         pdb = _write_synthetic_protein_pdb(tmp_path / "ov_op.pdb")
         p_syn = load_protein(pdb)
         cfg_op = build_config("default", protein_style="cylinders", protein_color="#4682b4", protein_opacity=0.45)
@@ -1554,7 +1589,7 @@ class TestProteinOverlaysAndCli:
         )
         ov_svg = "\n".join(line for _, lines in ov_elems for line in lines)
         assert 'opacity="0.45"' in ov_svg
-        # Cylinders (darken tag -3) and coil highlight (lighten tag -4) must produce distinct fills for same base color
+
         cfg_cyl = build_config("default", protein_style="cylinders", protein_color="#4682b4")
         cfg_cyl.protein_data = p_syn
         cyl_elems = build_protein_overlays(
@@ -1578,7 +1613,7 @@ class TestProteinOverlaysAndCli:
         assert coil_hi_strokes
         assert cap_fills.isdisjoint(coil_hi_strokes)
 
-        # 5. Apo focus camera falls back to active_focus_nodes() (sidechains) when no ligand is present
+        # Apo focus camera falls back to active_focus_nodes() (sidechains) when no ligand is present
         apo_pdb = _write_synthetic_protein_pdb(tmp_path / "apo_foc.pdb", include_ligand=False)
         apo_mol = build_protein_molecule(xr.load(apo_pdb), sidechains="A:1-3", focus="ligand")
         assert apo_mol.protein is not None
@@ -1921,3 +1956,127 @@ class TestProteinOverlaysAndCli:
         elems = {d["symbol"] for _, d in mol_atom.graph.nodes(data=True)}
         assert "P" in elems
         assert "<svg" in str(xr.render(mol_atom, canvas_size=220))
+
+    def test_protein_nci_classification_and_unsupported_type_rejection(self) -> None:
+        """Protein pocket NCI filtering rejects unsupported types and preserves exact nci_type labels."""
+        from xyzrender.nci_filter import resolve_nci_types
+
+        pdb_7rpz = Path(__file__).resolve().parent.parent / "examples" / "structures" / "7rpz.pdb"
+        mol = xr.load(pdb_7rpz)
+        assert mol.protein is not None
+
+        for bad in ("pi", "hb_pi", "hbond_bifurcated", "hbond,pi"):
+            with pytest.raises(ValueError, match="Protein pocket NCI detection does not support"):
+                xr.render(mol, focus="6IC", pocket=4.0, detect_nci=bad)
+            with pytest.raises(ValueError, match="Protein pocket NCI detection does not support"):
+                xr.load(pdb_7rpz, nci_detect=bad)
+
+        g_hb, _ = build_protein_graph(
+            mol.protein, focus_ligand="6IC", pocket=4.0, detect_ncis=True, nci_types=resolve_nci_types("hbond")
+        )
+        hb_types = [d.get("nci_type") for _, _, d in g_hb.edges(data=True) if d.get("NCI")]
+        assert len(hb_types) > 0
+        assert set(hb_types) == {"hbond"}
+
+        g_salt, _ = build_protein_graph(
+            mol.protein, focus_ligand="6IC", pocket=4.0, detect_ncis=True, nci_types=resolve_nci_types("salt_bridge")
+        )
+        salt_types = [d.get("nci_type") for _, _, d in g_salt.edges(data=True) if d.get("NCI")]
+        assert len(salt_types) > 0
+        assert set(salt_types) == {"salt_bridge"}
+        assert len(salt_types) < len(hb_types)
+
+        g_all, _ = build_protein_graph(mol.protein, focus_ligand="6IC", pocket=4.0, detect_ncis=True, nci_types=None)
+        all_types = {d.get("nci_type") for _, _, d in g_all.edges(data=True) if d.get("NCI")}
+        assert {"hbond", "salt_bridge"} <= all_types
+
+    def test_measure_protein_path_loaded_molecule_and_cli(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """measure() and CLI --measure work identically on auto-detected proteins and protein=False."""
+        pdb_7rpz = Path(__file__).resolve().parent.parent / "examples" / "structures" / "7rpz.pdb"
+        atomistic = xr.measure(xr.load(pdb_7rpz, protein=False), modes=["d"])
+        from_path = xr.measure(pdb_7rpz, modes=["d"])
+        from_loaded = xr.measure(xr.load(pdb_7rpz), modes=["d"])
+        assert len(atomistic["distances"]) == 87
+        assert len(from_path["distances"]) == len(atomistic["distances"])
+        assert len(from_loaded["distances"]) == len(atomistic["distances"])
+
+        out_svg = tmp_path / "measured.svg"
+        _run_cli(monkeypatch, str(pdb_7rpz), "--measure", "d", "-o", str(out_svg))
+        captured = capsys.readouterr().out
+        assert "Bond lengths" in captured or "Å" in captured
+
+    def test_dssp_lite_ca_only_fast_path_and_spatial_hash_parity(self) -> None:
+        """assign_dssp_lite exits immediately on Ca-only chains and matches across replicated all-atom copies."""
+        import copy
+
+        from xyzrender.protein_io import assign_dssp_lite
+
+        ca_only = [
+            Residue(
+                chain="A",
+                resseq=i + 1,
+                resname="ALA",
+                atoms={"CA": np.array([i * 3.8, 0.0, 0.0])},
+                elements={"CA": "C"},
+                ss="H",
+            )
+            for i in range(1500)
+        ]
+        assign_dssp_lite(ca_only)
+        assert all(r.ss == "C" for r in ca_only)
+
+        pdb_7rpz = Path(__file__).resolve().parent.parent / "examples" / "structures" / "7rpz.pdb"
+        base = [r for ch in load_protein(pdb_7rpz).chains.values() for r in ch]
+        replicated: list[Residue] = []
+        for k in range(6):
+            shift = np.array([k * 60.0, 0.0, 0.0])
+            for r in base:
+                rc = copy.copy(r)
+                rc.chain = chr(65 + k)
+                rc.atoms = {nm: c + shift for nm, c in r.atoms.items()}
+                rc.ss = "C"
+                replicated.append(rc)
+        assign_dssp_lite(replicated)
+        n0 = len(base)
+        ref_ss = [r.ss for r in replicated[:n0]]
+        assert ref_ss.count("H") > 40
+        assert ref_ss.count("E") > 20
+        for k in range(1, 6):
+            assert [r.ss for r in replicated[k * n0 : (k + 1) * n0]] == ref_ss
+
+    def test_protein_gif_spool_strips_immutable_protein_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Protein GIF spool pickles omit immutable ProteinData payloads and share them via pool state."""
+        import xyzrender.gif as gif_mod
+
+        pdb_7rpz = Path(__file__).resolve().parent.parent / "examples" / "structures" / "7rpz.pdb"
+        pdb_af = Path(__file__).resolve().parent.parent / "examples" / "structures" / "af_kras.pdb"
+        spool_sizes: list[int] = []
+        orig_prepare = gif_mod._prepare_frame
+
+        def _record_prepare(idx, *args, **kwargs):
+            out = orig_prepare(idx, *args, **kwargs)
+            spool_sizes.append((Path(kwargs["spool_dir"]) / f"{idx}.pickle").stat().st_size)
+            return out
+
+        monkeypatch.setattr(gif_mod, "_prepare_frame", _record_prepare)
+        monkeypatch.setattr(
+            gif_mod, "_collect_jobs", lambda _pool, fn, items, _total: [v for _, v in sorted(fn(x) for x in items)]
+        )
+        out_gif = tmp_path / "kras_overlay.gif"
+        res = xr.render_gif(
+            pdb_7rpz,
+            overlay=pdb_af,
+            gif_rot="y",
+            rot_frames=3,
+            orient=False,
+            canvas_size=220,
+            output=out_gif,
+        )
+        assert res.path.is_file()
+        assert res.path.read_bytes()[:6] == b"GIF89a"
+        assert len(spool_sizes) == 3
+        assert max(spool_sizes) < 60_000

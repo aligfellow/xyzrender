@@ -874,12 +874,17 @@ def infer_ligand_bonds(
 
 
 def assign_dssp_lite(residues: list[Residue]) -> None:
-    """Fast chunked Kabsch-Sander H-bond DSSP-lite secondary structure assignment (O(N) memory)."""
+    """Fast spatial-hashed Kabsch-Sander H-bond DSSP-lite secondary structure assignment."""
     n = len(residues)
     if n < 4:
         return
 
     has_bb = np.array([all(k in r.atoms for k in ("N", "CA", "C", "O")) for r in residues], dtype=bool)
+    if not has_bb.any():
+        for r in residues:
+            r.ss = "C"
+        return
+
     pos_n = np.zeros((n, 3), dtype=float)
     pos_ca = np.zeros((n, 3), dtype=float)
     pos_c = np.zeros((n, 3), dtype=float)
@@ -908,27 +913,48 @@ def assign_dssp_lite(residues: list[Residue]) -> None:
             pos_h[i] = pos_n[i] + (v / vn) * 1.01
             has_h[i] = True
 
+    if not has_h.any():
+        for r in residues:
+            r.ss = "C"
+        return
+
+    # Spatial cell list with 12.0 A bins guarantees every CA pair < 12.0 A lies in a 3x3x3 cell neighborhood.
+    cell_size = 12.0
+    bb_idx = np.flatnonzero(has_bb)
+    acc_cells: dict[tuple[int, int, int], list[int]] = {}
+    bb_bins = np.floor(pos_ca[bb_idx] / cell_size).astype(int)
+    for idx_val, cell in zip(bb_idx.tolist(), map(tuple, bb_bins.tolist()), strict=True):
+        acc_cells.setdefault(cell, []).append(idx_val)
+    acc_arr: dict[tuple[int, int, int], np.ndarray] = {k: np.asarray(v, dtype=np.intp) for k, v in acc_cells.items()}
+
+    h_idx = np.flatnonzero(has_h)
+    donor_cells: dict[tuple[int, int, int], list[int]] = {}
+    h_bins = np.floor(pos_ca[h_idx] / cell_size).astype(int)
+    for idx_val, cell in zip(h_idx.tolist(), map(tuple, h_bins.tolist()), strict=True):
+        donor_cells.setdefault(cell, []).append(idx_val)
+
     hb_set: set[tuple[int, int]] = set()
-    block = 256
-    all_j = np.arange(n)
-    for i0 in range(0, n, block):
-        i1 = min(n, i0 + block)
-        rows_i = np.arange(i0, i1)
-        ca_d = np.linalg.norm(pos_ca[i0:i1, None, :] - pos_ca[None, :, :], axis=-1)
-        pair_mask = (
-            (ca_d < 12.0) & has_h[i0:i1, None] & has_bb[None, :] & (np.abs(rows_i[:, None] - all_j[None, :]) >= 2)
-        )
-        li, aj = np.where(pair_mask)
+    offsets = tuple((dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1))
+    for (cx, cy, cz), d_list in donor_cells.items():
+        nbrs = [acc_arr[key] for dx, dy, dz in offsets if (key := (cx + dx, cy + dy, cz + dz)) in acc_arr]
+        if not nbrs:
+            continue
+        d_arr = np.asarray(d_list, dtype=np.intp)
+        a_arr = np.concatenate(nbrs) if len(nbrs) > 1 else nbrs[0]
+        ca_d = np.linalg.norm(pos_ca[d_arr, None, :] - pos_ca[None, a_arr, :], axis=-1)
+        pair_mask = (ca_d < cell_size) & (np.abs(d_arr[:, None] - a_arr[None, :]) >= 2)
+        li, lj = np.where(pair_mask)
         if li.size:
-            di = li + i0
+            di = d_arr[li]
+            aj = a_arr[lj]
             r_on = np.maximum(np.linalg.norm(pos_o[aj] - pos_n[di], axis=1), 0.1)
             r_ch = np.maximum(np.linalg.norm(pos_c[aj] - pos_h[di], axis=1), 0.1)
             r_oh = np.maximum(np.linalg.norm(pos_o[aj] - pos_h[di], axis=1), 0.1)
             r_cn = np.maximum(np.linalg.norm(pos_c[aj] - pos_n[di], axis=1), 0.1)
             energy = 27.888 * (1.0 / r_on + 1.0 / r_ch - 1.0 / r_oh - 1.0 / r_cn)
             hit = energy < -0.5
-            for d_idx, a_idx in zip(di[hit].tolist(), aj[hit].tolist(), strict=False):
-                hb_set.add((d_idx, a_idx))
+            for d_i, a_j in zip(di[hit].tolist(), aj[hit].tolist(), strict=False):
+                hb_set.add((d_i, a_j))
 
     ss = ["C"] * n
 
