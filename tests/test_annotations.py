@@ -126,3 +126,32 @@ def test_measure_bond_length_angle_and_dihedral():
     assert [d for _, _, d in all_bond_lengths(g)] == pytest.approx([1.0, 1.0, 1.0])
     assert [theta for _, _, _, theta in all_bond_angles(g)] == pytest.approx([90.0, 90.0])
     assert [abs(phi) for *_, phi in all_dihedrals(g)] == pytest.approx([90.0], abs=1e-6)
+
+
+def test_load_cmap_linear_time_and_dummy_guard(tmp_path):
+    """Unfiltered load_cmap stays O(N) on large graphs while still rejecting '*' dummies when real atoms exist."""
+    import time
+
+    from xyzrender.annotations import check_atom, load_cmap
+
+    n = 4000
+    g = nx.Graph()
+    for i in range(n):
+        g.add_node(i, symbol="C", position=(float(i), 0.0, 0.0))
+    g.add_node(n, symbol="*", position=(0.0, 0.0, 0.0))
+
+    cmap_file = tmp_path / "large_cmap.txt"
+    cmap_file.write_text("\n".join(f"{i + 1} {i * 0.001:.4f}" for i in range(n)) + "\n")
+
+    t0 = time.perf_counter()
+    loaded = load_cmap(str(cmap_file), g)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(loaded) == n
+    assert elapsed_ms < 250.0  # was ~2,050 ms under O(N^2) real-atom recount
+
+    with pytest.raises(ValueError, match="4000 atoms"):
+        check_atom(n + 1, g, None)
+
+    all_dummy = nx.Graph()
+    all_dummy.add_node(0, symbol="*", position=(0.0, 0.0, 0.0))
+    assert check_atom(1, all_dummy, None) == 0

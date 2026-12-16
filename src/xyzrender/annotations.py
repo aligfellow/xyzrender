@@ -210,9 +210,12 @@ def check_atom(
 
     i = idx_1based - 1
     if graph is not None:
+        node_data = graph.nodes.get(i)
+        if node_data is not None and node_data.get("symbol") != "*":
+            return i
+        # Only scan real-atom count when the index is missing or targets a '*' dummy node.
         n_real = sum(1 for _, data in graph.nodes(data=True) if data.get("symbol") != "*")
-        is_dummy = n_real > 0 and i in graph.nodes() and graph.nodes[i].get("symbol") == "*"
-        if i not in graph.nodes() or is_dummy:
+        if node_data is None or n_real > 0:
             n = n_real if n_real > 0 else graph.number_of_nodes()
             raise ValueError(f"{prefix}Atom index {idx_1based} not found in molecule ({n} atoms, valid range 1-{n})")
     elif i < 0:
