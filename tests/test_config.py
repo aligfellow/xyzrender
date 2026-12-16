@@ -1,7 +1,7 @@
 """Tests for config loading and merging via the public build_config() API."""
 
 import json
-import tempfile
+from dataclasses import replace
 
 import pytest
 
@@ -82,14 +82,13 @@ def test_nonexistent_preset_raises():
         build_config("nonexistent_preset_xyz")
 
 
-def test_custom_json_file():
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-        json.dump({"canvas_size": 500, "gradient": False, "gradient_bands": 4}, f)
-        path = f.name
-    cfg = build_config(path)
+def test_custom_json_file(tmp_path):
+    path = tmp_path / "custom.json"
+    path.write_text(json.dumps({"canvas_size": 500, "gradient": False, "gradient_bands": 4}))
+    cfg = build_config(str(path))
     assert cfg.canvas_size == 500
     assert cfg.gradient is False
-    smooth = build_config(path, gradient="smooth", gradient_bands=None)
+    smooth = build_config(str(path), gradient="smooth", gradient_bands=None)
     assert smooth.gradient == "smooth"
     assert smooth.gradient_bands == 4
 
@@ -191,8 +190,6 @@ def test_paton_colors_resolved():
 
 
 def test_build_config_returns_render_config():
-    from xyzrender.types import RenderConfig
-
     cfg = build_config("default")
     assert isinstance(cfg, RenderConfig)
 
@@ -248,10 +245,6 @@ def test_build_config_vdw_indices():
 
 
 def test_render_config_vdw_indices_direct():
-    from dataclasses import replace
-
-    from xyzrender.config import build_render_config
-
     assert RenderConfig().show_vdw is False
     cfg_sel = RenderConfig(vdw_indices=[0, 2])
     assert cfg_sel.show_vdw is True
@@ -272,3 +265,34 @@ def test_build_config_show_indices():
 def test_build_config_cmap_range():
     cfg = build_config("default", cmap_range=(-1.0, 1.0))
     assert cfg.cmap_range == (-1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"surface_style": "solid"}, "Invalid surface_style: 'solid'"),
+        ({"surface_gradient_strength": -0.1}, "surface_gradient_strength"),
+        ({"surface_gradient_strength": float("inf")}, "surface_gradient_strength"),
+        ({"surf_layer": "middle"}, "surf_layer"),
+        ({"surf_layer": "interleaved"}, "surf_layer"),
+        ({"surf_probe": -0.5}, "surf_probe"),
+        ({"surf_probe": float("nan")}, "surf_probe"),
+        ({"void_probe": 0.0}, "void_probe"),
+        ({"surface_outline_width": -1.0}, "surface_outline_width"),
+        ({"surface_bands": 2.5}, "surface_bands"),
+    ],
+)
+def test_invalid_surface_config_rejected(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        build_config("default", **kwargs)
+
+
+def test_invalid_surface_dict_and_direct_render_config_rejected():
+    with pytest.raises(ValueError, match=r"Unrecognized config key\(s\): mo_blur, mo_upsample"):
+        build_config({"mo_blur": 0.8, "mo_upsample": 3})
+    with pytest.raises(ValueError, match="Unknown nci_mode: 'pixel'"):
+        build_config({"nci_mode": "pixel"})
+    with pytest.raises(ValueError, match="Invalid surface_style"):
+        build_render_config(RenderConfig(surface_style="bogus"), {})
+    with pytest.raises(ValueError, match="surface_bands"):
+        build_render_config(RenderConfig(surface_bands=1), {})
