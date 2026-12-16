@@ -4,27 +4,42 @@ from __future__ import annotations
 
 import json
 import re
-import tempfile
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 import numpy as np
 import pytest
 
+from tests.conftest import STRUCTURES, apply_hkl, make_graph
+from xyzrender import gif, load, render, render_gif
 from xyzrender.annotations import load_vectors
-from xyzrender.readers import load_molecule
+from xyzrender.colors import resolve_color
+from xyzrender.config import build_config
 from xyzrender.renderer import render_svg
-from xyzrender.types import RenderConfig, VectorArrow
+from xyzrender.types import CellData, RenderConfig, VectorArrow
 
-EXAMPLES = Path(__file__).parent.parent / "examples" / "structures"
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
-def _write_json(data, suffix=".json") -> Path:
-    """Write *data* to a temporary JSON file and return its path."""
-    f = tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False)
-    json.dump(data, f)
-    f.flush()
-    return Path(f.name)
+@pytest.fixture
+def write_json(tmp_path: Path):
+    """Write JSON payloads to unique temporary files cleaned up with *tmp_path*."""
+    counter = 0
+
+    def _write(data: Any, suffix: str = ".json") -> Path:
+        nonlocal counter
+        counter += 1
+        path = tmp_path / f"vectors_{counter}{suffix}"
+        path.write_text(json.dumps(data))
+        return path
+
+    return _write
+
+
+def _centroid(graph) -> np.ndarray:
+    return np.array([graph.nodes[i]["position"] for i in graph.nodes()], dtype=float).mean(axis=0)
 
 
 # ---------------------------------------------------------------------------
@@ -32,99 +47,79 @@ def _write_json(data, suffix=".json") -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_load_vectors_com_origin(tmp_path):
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    jf = _write_json([{"vector": [1.0, 0.0, 0.0]}])
-    arrows = load_vectors(jf, graph)
+def test_load_vectors_com_origin(caffeine, write_json):
+    graph = caffeine.graph
+    arrows = load_vectors(write_json([{"vector": [1.0, 0.0, 0.0]}]), graph)
     assert len(arrows) == 1
-    va = arrows[0]
-    assert np.allclose(va.vector, [1.0, 0.0, 0.0])
-    # Origin should equal the centroid of all atom positions
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    assert np.allclose(va.origin, positions.mean(axis=0))
+    assert np.allclose(arrows[0].vector, [1.0, 0.0, 0.0])
+    assert np.allclose(arrows[0].origin, _centroid(graph))
 
 
-def test_load_vectors_atom_origin(tmp_path):
-    graph, _ = load_molecule(EXAMPLES / "ethanol.xyz")
-    jf = _write_json([{"origin": 1, "vector": [0.0, 1.0, 0.0]}])
-    arrows = load_vectors(jf, graph)
+def test_load_vectors_atom_origin(ethanol, write_json):
+    graph = ethanol.graph
+    arrows = load_vectors(write_json([{"origin": 1, "vector": [0.0, 1.0, 0.0]}]), graph)
     assert len(arrows) == 1
     expected = np.array(graph.nodes[next(iter(graph.nodes()))]["position"])
     assert np.allclose(arrows[0].origin, expected)
 
 
-def test_load_vectors_explicit_origin(tmp_path):
-    graph, _ = load_molecule(EXAMPLES / "ethanol.xyz")
-    jf = _write_json([{"origin": [1.5, 2.5, 3.5], "vector": [0.0, 0.0, 1.0]}])
-    arrows = load_vectors(jf, graph)
+def test_load_vectors_explicit_origin(ethanol, write_json):
+    arrows = load_vectors(write_json([{"origin": [1.5, 2.5, 3.5], "vector": [0.0, 0.0, 1.0]}]), ethanol.graph)
     assert np.allclose(arrows[0].origin, [1.5, 2.5, 3.5])
 
 
-def test_load_vectors_color_and_label(tmp_path):
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    jf = _write_json([{"vector": [1.0, 0.0, 0.0], "color": "red", "label": "μ", "scale": 2.5}])
-    arrows = load_vectors(jf, graph)
+def test_load_vectors_color_and_label(caffeine, write_json):
+    arrows = load_vectors(
+        write_json([{"vector": [1.0, 0.0, 0.0], "color": "red", "label": "μ", "scale": 2.5}]), caffeine.graph
+    )
     va = arrows[0]
     assert va.color == "#ff0000"
     assert va.label == "μ"
     assert va.scale == pytest.approx(2.5)
 
 
-def test_load_vectors_multiple(tmp_path):
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    jf = _write_json(
+def test_load_vectors_multiple(caffeine, write_json):
+    jf = write_json(
         [
             {"vector": [1.0, 0.0, 0.0], "color": "#cc0000"},
             {"origin": 2, "vector": [0.0, 1.0, 0.0]},
             {"origin": [0, 0, 0], "vector": [0.0, 0.0, 1.0], "label": "z"},
         ]
     )
-    arrows = load_vectors(jf, graph)
+    arrows = load_vectors(jf, caffeine.graph)
     assert len(arrows) == 3
     assert arrows[0].color == "#cc0000"
     assert arrows[2].label == "z"
 
 
 # ---------------------------------------------------------------------------
-# load_vectors — error handling
+# load_vectors — error handling & anchor options
 # ---------------------------------------------------------------------------
 
 
-def test_load_vectors_missing_vector_key():
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    jf = _write_json([{"origin": "com"}])
-    with pytest.raises(ValueError, match="missing required key 'vector'"):
-        load_vectors(jf, graph)
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ([{"origin": "com"}], "missing required key 'vector'"),
+        ([{"origin": 999, "vector": [1.0, 0.0, 0.0]}], "out of range"),
+        ([{"vector": [1.0, 0.0, 0.0], "color": "notacolor"}], "color"),
+        ({"anchor": "middle", "vectors": [{"origin": "com", "vector": [1.0, 0.0, 0.0]}]}, "anchor"),
+    ],
+    ids=["missing-vector", "index-out-of-range", "bad-color", "bad-anchor"],
+)
+def test_load_vectors_errors(caffeine, write_json, payload, match):
+    with pytest.raises(ValueError, match=match):
+        load_vectors(write_json(payload), caffeine.graph)
 
 
-def test_load_vectors_atom_index_out_of_range():
-    graph, _ = load_molecule(EXAMPLES / "ethanol.xyz")
-    n = graph.number_of_nodes()
-    jf = _write_json([{"origin": n + 100, "vector": [1.0, 0.0, 0.0]}])
-    with pytest.raises(ValueError, match="out of range"):
-        load_vectors(jf, graph)
+def test_load_vectors_not_an_array(caffeine, write_json):
+    # A plain object without a 'vectors' key yields an empty list.
+    assert load_vectors(write_json({"color": "red"}), caffeine.graph) == []
 
 
-def test_load_vectors_bad_color():
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    jf = _write_json([{"vector": [1.0, 0.0, 0.0], "color": "notacolor"}])
-    with pytest.raises(ValueError, match="color"):
-        load_vectors(jf, graph)
-
-
-def test_load_vectors_not_an_array():
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    # A plain object without a 'vectors' key is not valid
-    jf = _write_json({"color": "red"})  # no 'vectors' key → empty list
-    arrows = load_vectors(jf, graph)
-    assert arrows == []
-
-
-def test_load_vectors_anchor_per_entry():
+def test_load_vectors_anchor_per_entry(ethanol, write_json):
     """Per-entry anchor overrides the file-level default."""
-    graph, _ = load_molecule(EXAMPLES / "ethanol.xyz")
-    # File default is 'tail', but first entry overrides to 'center'
-    jf = _write_json(
+    jf = write_json(
         {
             "anchor": "tail",
             "vectors": [
@@ -133,28 +128,17 @@ def test_load_vectors_anchor_per_entry():
             ],
         }
     )
-    arrows = load_vectors(jf, graph)
-    assert arrows[0].anchor == "center"
-    assert arrows[1].anchor == "tail"
+    arrows = load_vectors(jf, ethanol.graph)
+    assert [arrows[0].anchor, arrows[1].anchor] == ["center", "tail"]
 
 
-def test_load_vectors_anchor_invalid():
-    graph, _ = load_molecule(EXAMPLES / "ethanol.xyz")
-    jf = _write_json({"anchor": "middle", "vectors": [{"origin": "com", "vector": [1.0, 0.0, 0.0]}]})
-    with pytest.raises(ValueError, match="anchor"):
-        load_vectors(jf, graph)
-
-
-def test_render_anchor_center_differs_from_tail():
+def test_render_anchor_center_differs_from_tail(caffeine):
     """With anchor=center the rendered tip is offset relative to anchor=tail."""
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    centroid = positions.mean(axis=0)
+    centroid = _centroid(caffeine.graph)
     va_tail = VectorArrow(vector=np.array([2.0, 0.0, 0.0]), origin=centroid.copy(), anchor="tail")
     va_center = VectorArrow(vector=np.array([2.0, 0.0, 0.0]), origin=centroid.copy(), anchor="center")
-    svg_tail = render_svg(graph, RenderConfig(vectors=[va_tail]))
-    svg_center = render_svg(graph, RenderConfig(vectors=[va_center]))
-    # The SVGs should differ because the arrow positions differ
+    svg_tail = render_svg(caffeine.graph, RenderConfig(vectors=[va_tail]))
+    svg_center = render_svg(caffeine.graph, RenderConfig(vectors=[va_center]))
     assert svg_tail != svg_center
 
 
@@ -170,12 +154,7 @@ def test_render_anchor_center_differs_from_tail():
 )
 def test_render_with_vector_arrows(origin_z, shaft_foreground):
     """Depth ties put shafts behind hosts; genuinely front origins stay in front."""
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="He", position=(0.0, 0.0, 0.0))
+    graph = make_graph([("He", (0.0, 0.0, 0.0))])
     arrow = VectorArrow(
         vector=np.array([0.3, 0.0, 0.3]), origin=np.array([0.0, 0.0, origin_z]), host_atom=0, color="#cc0000", label="μ"
     )
@@ -183,21 +162,9 @@ def test_render_with_vector_arrows(origin_z, shaft_foreground):
         cfg = RenderConfig(vectors=[arrow], auto_orient=False, gradient=False, fog=False, radius_scale=[("He", factor)])
         svg = render_svg(graph, cfg)
         elements = list(ET.fromstring(svg).iter())
-        heads = [
-            i
-            for i, element in enumerate(elements)
-            if element.tag.endswith("polygon") and element.get("fill") == arrow.color
-        ]
-        hosts = [
-            i
-            for i, element in enumerate(elements)
-            if element.tag.endswith("circle") and element.get("fill") != arrow.color
-        ]
-        shafts = [
-            i
-            for i, element in enumerate(elements)
-            if element.tag.endswith("line") and element.get("stroke") == arrow.color
-        ]
+        heads = [i for i, el in enumerate(elements) if el.tag.endswith("polygon") and el.get("fill") == arrow.color]
+        hosts = [i for i, el in enumerate(elements) if el.tag.endswith("circle") and el.get("fill") != arrow.color]
+        shafts = [i for i, el in enumerate(elements) if el.tag.endswith("line") and el.get("stroke") == arrow.color]
         assert len(shafts) == len(hosts) == 1
         assert (shafts[0] > hosts[0]) is shaft_foreground
         assert len(heads) == 1
@@ -208,65 +175,43 @@ def test_render_with_vector_arrows(origin_z, shaft_foreground):
 
 def test_short_foreground_vector_emits_single_dot():
     """Short viewer-facing near-Z vectors emit one dot, not two."""
-    import xml.etree.ElementTree as ET
-
-    import networkx as nx
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="He", position=(0.0, 0.0, 0.0))
+    graph = make_graph([("He", (0.0, 0.0, 0.0))])
     arrow = VectorArrow(
-        vector=np.array([0.0, 0.0, 1.0]),
-        origin=np.array([0.0, 0.0, 0.2]),
-        host_atom=0,
-        color="#cc0000",
+        vector=np.array([0.0, 0.0, 1.0]), origin=np.array([0.0, 0.0, 0.2]), host_atom=0, color="#cc0000"
     )
-    cfg = RenderConfig(vectors=[arrow], auto_orient=False, gradient=False, fog=False)
-    svg = render_svg(graph, cfg)
+    svg = render_svg(graph, RenderConfig(vectors=[arrow], auto_orient=False, gradient=False, fog=False))
     dots = [el for el in ET.fromstring(svg).iter() if el.tag.endswith("circle") and el.get("fill") == arrow.color]
     assert len(dots) == 1
 
 
-def test_render_zero_length_vector_no_crash():
+def test_render_zero_length_vector_no_crash(caffeine):
     """A zero-length vector should render without errors (shaft only, no arrowhead)."""
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    centroid = positions.mean(axis=0)
-    va = VectorArrow(vector=np.array([0.0, 0.0, 0.0]), origin=centroid)
-    svg = render_svg(graph, RenderConfig(vectors=[va]))
+    va = VectorArrow(vector=np.array([0.0, 0.0, 0.0]), origin=_centroid(caffeine.graph))
+    svg = render_svg(caffeine.graph, RenderConfig(vectors=[va]))
     assert "</svg>" in svg
 
 
 # ---------------------------------------------------------------------------
-# load_vectors — dict input (same as JSON file but in-memory)
+# load_vectors — dict input & API vector= kwarg
 # ---------------------------------------------------------------------------
 
 
-def test_load_vectors_dict_input():
+def test_load_vectors_dict_input(caffeine, write_json):
     """Passing a dict is equivalent to the equivalent JSON file."""
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
     data = {"anchor": "center", "vectors": [{"origin": "com", "vector": [1.0, 0.0, 0.0], "label": "μ"}]}
-    arrows_dict = load_vectors(data, graph)
-    jf = _write_json(data)
-    arrows_file = load_vectors(jf, graph)
+    arrows_dict = load_vectors(data, caffeine.graph)
+    arrows_file = load_vectors(write_json(data), caffeine.graph)
     assert len(arrows_dict) == 1
     assert arrows_dict[0].anchor == arrows_file[0].anchor
     assert np.allclose(arrows_dict[0].vector, arrows_file[0].vector)
     assert arrows_dict[0].label == arrows_file[0].label
 
 
-# ---------------------------------------------------------------------------
-# API — vector= kwarg
-# ---------------------------------------------------------------------------
-
-
-def test_api_render_vector_input_forms():
+def test_api_render_vector_input_forms(ethanol, write_json):
     """File, dict and documented inline JSON lists share admission and stay owned."""
-    from xyzrender import load, render
-
-    mol = load(EXAMPLES / "ethanol.xyz")
     entries = [{"vector": [1.0, 0.0, 0.0], "color": "#cc0000", "label": "F"}]
-    for data in (_write_json(entries), {"vectors": entries}, entries):
-        result = str(render(mol, vector=data))
+    for data in (write_json(entries), {"vectors": entries}, entries):
+        result = str(render(ethanol, vector=data))
         assert "#cc0000" in result
         assert "F" in result
     assert entries == [{"vector": [1.0, 0.0, 0.0], "color": "#cc0000", "label": "F"}]
@@ -277,63 +222,36 @@ def test_api_render_vector_input_forms():
 # ---------------------------------------------------------------------------
 
 
-def _make_near_z_arrow(centroid, color, label, z_sign=1):
-    """VectorArrow that is nearly along Z so its 2D projected length is << arr.
-
-    z_sign=+1  → tip closer to viewer (dot rendered)
-    z_sign=-1  → tip farther from viewer (x rendered)
-    """
-    return VectorArrow(
+@pytest.mark.parametrize(
+    ("z_sign", "color", "label", "pattern", "expected_count"),
+    [
+        (1, "#bb2200", "Z", r'<circle[^>]*fill="#bb2200"', 1),
+        (-1, "#0033cc", "W", r'<line[^>]*stroke="#0033cc"', 2),
+    ],
+    ids=["facing-viewer-dot", "facing-away-x"],
+)
+def test_arrow_short_projection_symbol(caffeine, z_sign, color, label, pattern, expected_count):
+    """Near-Z arrows whose 2D projection is below threshold draw a dot (+z) or 'x' (-z), not a polygon."""
+    va = VectorArrow(
         vector=np.array([0.001, 0.0, z_sign * 2.0]),
-        origin=centroid.copy(),
+        origin=_centroid(caffeine.graph),
         color=color,
         label=label,
         draw_on_top=True,
     )
-
-
-def test_arrow_dot_drawn_when_short_facing_viewer():
-    """Arrow whose 2D projection is shorter than the arrowhead threshold and whose
-    tip is closer to the viewer should render as a filled circle (dot), not a polygon."""
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    centroid = positions.mean(axis=0)
-    va = _make_near_z_arrow(centroid, "#bb2200", "Z", z_sign=1)
-    svg = render_svg(graph, RenderConfig(vectors=[va]))
-    # The dot is drawn as a <circle> with the arrow colour.
-    assert re.search(r'<circle[^>]*fill="#bb2200"', svg), "expected a dot circle for viewer-facing short arrow"
-    # A polygon arrowhead must NOT appear (no other element in a plain caffeine render uses polygon).
+    svg = render_svg(caffeine.graph, RenderConfig(vectors=[va]))
+    assert len(re.findall(pattern, svg)) == expected_count
     assert "<polygon" not in svg, "unexpected arrowhead polygon for too-short arrow"
-    # Label is suppressed for dot/x symbols.
-    assert "Z" not in svg.split("<text", 1)[-1] if "<text" in svg else True
-
-
-def test_arrow_x_drawn_when_short_facing_away():
-    """Arrow whose 2D projection is shorter than the arrowhead threshold and whose
-    tip is farther from the viewer should render as an 'x' (two crossed lines), not a polygon."""
-    graph, _ = load_molecule(EXAMPLES / "caffeine.xyz")
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    centroid = positions.mean(axis=0)
-    va = _make_near_z_arrow(centroid, "#0033cc", "W", z_sign=-1)
-    svg = render_svg(graph, RenderConfig(vectors=[va]))
-    # The x is drawn as two <line> elements stroked with the arrow colour.
-    x_lines = re.findall(r'<line[^>]*stroke="#0033cc"', svg)
-    assert len(x_lines) == 2, f"expected 2 lines for the 'x' symbol, got {len(x_lines)}"
-    # No polygon arrowhead.
-    assert "<polygon" not in svg, "unexpected arrowhead polygon for too-short arrow"
-    # Label is suppressed for dot/x symbols.
-    assert "W" not in svg.split("<text", 1)[-1] if "<text" in svg else True
+    assert label not in svg.split("<text", 1)[-1] if "<text" in svg else True
 
 
 # ---------------------------------------------------------------------------
-# API render() — vectors appear when combined with crystal axes
+# API render() — vectors with filters, crystal axes, saved reference, trajectories
 # ---------------------------------------------------------------------------
 
 
 def test_render_vector_hosts_follow_metal_filter_without_moving_origins(tmp_path):
     """Removing a host clears its depth hint, while surviving IDs remap."""
-    from xyzrender import load, render, render_gif
-
     path = tmp_path / "isolated.xyz"
     path.write_text("3\nisolated atoms\nFe 0 0 0\nHe 5 0 0\nHe 9 0 0\n")
     mol = load(path, quick=True)
@@ -364,15 +282,11 @@ def test_render_vector_hosts_follow_metal_filter_without_moving_origins(tmp_path
     np.testing.assert_array_equal([arrow.vector for arrow in admitted], [arrow.vector for arrow in config.vectors])
 
 
-def test_render_user_vector_appears_with_crystal_axes():
+def test_render_user_vector_appears_with_crystal_axes(write_json):
     """User arrows and cell axes coexist without accumulating in caller config."""
-    from xyzrender import load, render
-    from xyzrender.colors import resolve_color
-    from xyzrender.config import build_config
-
-    mol = load(EXAMPLES / "caffeine_cell.xyz", cell=True)
+    mol = load(STRUCTURES / "caffeine_cell.xyz", cell=True)
     user_color = "#cd5c5c"
-    source = _write_json([{"origin": "com", "vector": [2.0, 0.0, 0.0], "color": user_color, "label": "dipole"}])
+    source = write_json([{"origin": "com", "vector": [2.0, 0.0, 0.0], "color": user_color, "label": "dipole"}])
     cfg = build_config("default")
     for _ in range(2):
         svg = str(render(mol, config=cfg, vector=source, axes=True))
@@ -383,11 +297,9 @@ def test_render_user_vector_appears_with_crystal_axes():
     assert cfg.vectors == []
 
 
-def test_render_vectors_saved_reference_preserves_model_axes_and_owned_config(tmp_path):
+def test_render_vectors_saved_reference_preserves_model_axes_and_owned_config(ethanol, tmp_path):
     """Named/prebuilt arrows share the next view, without replaying a known camera."""
-    from xyzrender import load, render
-
-    mol = load(EXAMPLES / "ethanol.xyz")
+    mol = ethanol.copy()
     mol._apply_camera(np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
     positions = np.array([data["position"] for _, data in mol.graph.nodes(data=True)])
     rotation = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
@@ -418,8 +330,6 @@ def test_render_vectors_saved_reference_preserves_model_axes_and_owned_config(tm
 
 
 def test_named_vectors_reach_trajectory_with_default_color_and_scale(tmp_path):
-    from xyzrender import gif, load, render_gif
-
     path = tmp_path / "water.xyz"
     path.write_text("3\nwater\nO 2 0 0\nH 2.96 0 0\nH 1.76 .93 0\n" * 2)
     mol = load(path, trajectory=True)
@@ -469,65 +379,28 @@ def test_named_vectors_reach_trajectory_with_default_color_and_scale(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _apply_hkl(graph, cell_data, axis_str: str, cfg: RenderConfig) -> None:
-    from xyzrender.align import apply_view, hkl_view_pose
-    from xyzrender.types import Molecule
-
-    apply_view(Molecule(graph=graph, cell_data=cell_data), cfg, hkl_view_pose(graph, cell_data, axis_str))
-
-
 def _cubic_graph_and_cell(a: float = 4.0):
     """Return a minimal 2-atom graph and CellData for a simple cubic cell."""
-    import networkx as nx
-
-    from xyzrender.types import CellData
-
-    g = nx.Graph()
-    g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    g.add_node(1, symbol="C", position=(a, a, a))
-    lattice = np.diag([a, a, a]).astype(float)
-    return g, CellData(lattice=lattice, cell_origin=np.zeros(3))
+    g = make_graph([("C", (0.0, 0.0, 0.0)), ("C", (a, a, a))])
+    return g, CellData(lattice=np.diag([a, a, a]), cell_origin=np.zeros(3))
 
 
-def test_orient_hkl_vectors_001_no_rotation():
-    """Axis [001] on a cubic cell is already +z — vector direction and origin are unchanged."""
-    from xyzrender.types import RenderConfig
-
+@pytest.mark.parametrize(
+    ("axis_str", "vec", "origin", "expected_vec", "expected_origin"),
+    [
+        ("001", [1.0, 2.0, 3.0], [1.0, 1.0, 1.0], [1.0, 2.0, 3.0], [1.0, 1.0, 1.0]),
+        ("100", [1.0, 0.0, 0.0], [6.0, 2.0, 2.0], [0.0, 0.0, 1.0], [2.0, 2.0, 6.0]),
+        ("110", [1.0 / np.sqrt(2), 1.0 / np.sqrt(2), 0.0], [2.0, 2.0, 2.0], [0.0, 0.0, 1.0], [2.0, 2.0, 2.0]),
+    ],
+    ids=["001-identity", "100-rotates-origin-and-dir", "110-diagonal-to-z"],
+)
+def test_orient_hkl_vectors(axis_str, vec, origin, expected_vec, expected_origin):
+    """HKL orientation co-rotates vector directions and origins about the atom centroid."""
     g, cell_data = _cubic_graph_and_cell()
-    va = VectorArrow(vector=np.array([1.0, 2.0, 3.0]), origin=np.array([1.0, 1.0, 1.0]))
-    cfg = RenderConfig(vectors=[va])
-
-    _apply_hkl(g, cell_data, "001", cfg)
-
-    np.testing.assert_allclose(np.array(cfg.vectors[0].vector), [1.0, 2.0, 3.0], atol=1e-9)
-    np.testing.assert_allclose(np.array(cfg.vectors[0].origin), [1.0, 1.0, 1.0], atol=1e-9)
-
-
-def test_orient_hkl_vectors_100_moves_point_and_direction():
-    """[100] rotates the arrow direction and its displacement about the atom center."""
-    graph, cell = _cubic_graph_and_cell(a=4.0)
-    arrow = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.array([6.0, 2.0, 2.0]))
-    cfg = RenderConfig(vectors=[arrow])
-    _apply_hkl(graph, cell, "100", cfg)
-    np.testing.assert_allclose(cfg.vectors[0].vector, [0.0, 0.0, 1.0], atol=1e-9)
-    np.testing.assert_allclose(cfg.vectors[0].origin, [2.0, 2.0, 6.0], atol=1e-9)
-
-
-def test_orient_hkl_vectors_110_direction():
-    """Axis [110] on a cubic cell: a vector along the [110] diagonal must point along +z."""
-    from xyzrender.types import RenderConfig
-
-    g, cell_data = _cubic_graph_and_cell()
-    # The [110] lattice direction is [1, 1, 0] / sqrt(2).
-    va = VectorArrow(
-        vector=np.array([1.0, 1.0, 0.0]) / np.sqrt(2),
-        origin=np.array([2.0, 2.0, 2.0]),  # at centroid → origin is unchanged
-    )
-    cfg = RenderConfig(vectors=[va])
-
-    _apply_hkl(g, cell_data, "110", cfg)
-
-    np.testing.assert_allclose(np.array(cfg.vectors[0].vector), [0.0, 0.0, 1.0], atol=1e-9)
+    cfg = RenderConfig(vectors=[VectorArrow(vector=np.array(vec), origin=np.array(origin))])
+    apply_hkl(g, cell_data, axis_str, cfg)
+    np.testing.assert_allclose(cfg.vectors[0].vector, expected_vec, atol=1e-9)
+    np.testing.assert_allclose(cfg.vectors[0].origin, expected_origin, atol=1e-9)
 
 
 # ---------------------------------------------------------------------------
@@ -539,31 +412,19 @@ def test_render_crystal_axis_vector_projects_as_dot_when_parallel_to_view():
     """render() with axis='100' on an orthorhombic cell: a user vector aligned
     with the a-axis must project as a dot (<circle>) in the SVG because the
     arrow is now pointing directly along the viewing axis (+z)."""
-    from xyzrender.api import Molecule, render
-    from xyzrender.types import CellData
-
-    graph, _ = load_molecule(EXAMPLES / "caffeine_cell.xyz")
-    cell_data = CellData(
-        lattice=np.array(graph.graph["lattice"], dtype=float),
-        cell_origin=np.zeros(3),
-    )
-    mol = Molecule(graph=graph, cell_data=cell_data)
+    mol = load(STRUCTURES / "caffeine_cell.xyz", cell=True)
+    assert mol.cell_data is not None
 
     # Unit vector along the a-axis (first lattice row)
-    a_hat = cell_data.lattice[0] / np.linalg.norm(cell_data.lattice[0])
-    positions = np.array([graph.nodes[i]["position"] for i in graph.nodes()])
-    centroid = positions.mean(axis=0)
-
-    # Distinct color so we can identify this arrow's elements in the SVG.
+    a_hat = mol.cell_data.lattice[0] / np.linalg.norm(mol.cell_data.lattice[0])
     user_color = "#7f1234"
-    va = VectorArrow(vector=a_hat.copy(), origin=centroid.copy(), color=user_color)
+    va = VectorArrow(vector=a_hat.copy(), origin=_centroid(mol.graph), color=user_color)
 
     # View along [100]: the user vector is now parallel to the viewing axis →
     # projected length ≈ 0 → _draw_arrow_svg renders it as a filled circle, not a polygon.
     svg = str(render(mol, vector=[va], axes=False, ghosts=False, axis="100"))
 
     assert f'fill="{user_color}"' in svg, "user vector must appear in the rotated SVG"
-    # In the short-projection code path the arrow renders as a circle, not a polygon arrowhead.
     assert re.search(rf'<circle[^>]*fill="{re.escape(user_color)}"', svg), (
         "user vector aligned with view axis should render as a dot (circle), not a line+polygon"
     )

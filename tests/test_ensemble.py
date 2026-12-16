@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
+import numpy as np
 import pytest
+from xyzgraph import read_xyz_file
 
-from xyzrender import SVGResult, load, render, renderer
+from tests.conftest import STRUCTURES, make_graph
+from xyzrender import Molecule, SVGResult, load, render, render_gif, renderer
 from xyzrender.api import EnsembleFrames
 from xyzrender.ensemble import align, merge_graphs
 from xyzrender.merge import _Z_NUDGE
+from xyzrender.readers import load_trajectory_frames
 from xyzrender.scene import _filter_molecule_atoms
+from xyzrender.types import RenderConfig, StyleRegion
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+BIMP_FILE = STRUCTURES / "bimp.v000.xyz"
 
 
 def _write_multiframe_xyz(path: Path, frames: list[list[tuple[str, tuple[float, float, float]]]]) -> None:
@@ -24,7 +34,8 @@ def _write_multiframe_xyz(path: Path, frames: list[list[tuple[str, tuple[float, 
     path.write_text("".join(lines))
 
 
-def _make_traj(tmp_path: Path) -> Path:
+@pytest.fixture
+def traj_path(tmp_path: Path) -> Path:
     frames = [
         [("H", (0.0, 0.0, 0.0)), ("O", (0.0, 0.0, 1.0))],
         [("H", (0.1, 0.0, 0.0)), ("O", (0.0, 0.1, 1.0))],
@@ -35,11 +46,20 @@ def _make_traj(tmp_path: Path) -> Path:
     return xyz_path
 
 
+@pytest.fixture
+def triatomic_traj_path(tmp_path: Path) -> Path:
+    frames = [
+        [("C", (0.0, 0.0, 0.0)), ("H", (1.0, 0.0, 0.0)), ("H", (0.0, 1.0, 0.0))],
+        [("C", (0.1, 0.0, 0.0)), ("H", (1.1, 0.1, 0.0)), ("H", (0.1, 1.0, 0.1))],
+        [("C", (-0.1, 0.0, 0.0)), ("H", (0.9, -0.1, 0.0)), ("H", (-0.1, 1.0, -0.1))],
+    ]
+    xyz_path = tmp_path / "triatomic_traj.xyz"
+    _write_multiframe_xyz(xyz_path, frames)
+    return xyz_path
+
+
 @pytest.mark.parametrize("animated", [False, True])
 def test_render_nci_selection_preserves_rebuilt_topology(tmp_path, monkeypatch, animated):
-    from xyzrender import render_gif
-    from xyzrender.types import RenderConfig, StyleRegion
-
     trajectory = tmp_path / "changing.xyz"
     _write_multiframe_xyz(
         trajectory,
@@ -78,25 +98,13 @@ def test_render_nci_selection_preserves_rebuilt_topology(tmp_path, monkeypatch, 
     assert [list(graph.edges(data="bond_order")) for graph in mol.ensemble.conformer_graphs] == before
 
 
-def _make_triatomic_traj(tmp_path: Path) -> Path:
-    frames = [
-        [("C", (0.0, 0.0, 0.0)), ("H", (1.0, 0.0, 0.0)), ("H", (0.0, 1.0, 0.0))],
-        [("C", (0.1, 0.0, 0.0)), ("H", (1.1, 0.1, 0.0)), ("H", (0.1, 1.0, 0.1))],
-        [("C", (-0.1, 0.0, 0.0)), ("H", (0.9, -0.1, 0.0)), ("H", (-0.1, 1.0, -0.1))],
-    ]
-    xyz_path = tmp_path / "triatomic_traj.xyz"
-    _write_multiframe_xyz(xyz_path, frames)
-    return xyz_path
-
-
 # ---------------------------------------------------------------------------
 # EnsembleFrames structure
 # ---------------------------------------------------------------------------
 
 
-def test_build_ensemble_molecule(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True)
+def test_build_ensemble_molecule(traj_path: Path) -> None:
+    mol = load(traj_path, ensemble=True)
 
     assert mol.graph.number_of_nodes() == 2
     assert mol.graph.number_of_edges() == 1
@@ -114,24 +122,26 @@ def test_build_ensemble_molecule(tmp_path: Path) -> None:
     assert all(c is not None and c.startswith("#") for c in ens.colors)
 
 
-def test_ensemble_analysis_reference_has_its_own_frame_and_geometry(tmp_path):
-    import copy
-    from unittest.mock import patch
-
-    import numpy as np
-
-    path = _make_triatomic_traj(tmp_path)
-    original = load(path)
+def test_ensemble_analysis_reference_has_its_own_frame_and_geometry(triatomic_traj_path: Path) -> None:
+    original = load(triatomic_traj_path)
     graph = copy.deepcopy(original.graph)
     shift = np.array([7.0, 0.0, 0.0])
     for node in graph:
         graph.nodes[node]["position"] = tuple(np.array(graph.nodes[node]["position"]) + shift)
     graph.edges[0, 1]["TS"] = True
     with patch("xyzrender.readers.load_ts_molecule", return_value=(graph, [])) as analysis:
-        mol = load(path, ensemble=True, ts_detect=True, ts_frame=2, reference_frame=1, max_frames=2, auto_align=False)
+        mol = load(
+            triatomic_traj_path,
+            ensemble=True,
+            ts_detect=True,
+            ts_frame=2,
+            reference_frame=1,
+            max_frames=2,
+            auto_align=False,
+        )
 
     assert analysis.call_count == 1
-    assert analysis.call_args.args[0] == path
+    assert analysis.call_args.args[0] == triatomic_traj_path
     assert analysis.call_args.kwargs["ts_frame"] == 2
     assert mol.ensemble is not None
     assert mol.ensemble.reference_idx == 1
@@ -144,12 +154,7 @@ def test_ensemble_analysis_reference_has_its_own_frame_and_geometry(tmp_path):
 
 
 def test_load_ensemble_detects_ncis_for_each_conformer() -> None:
-    mol = load(
-        "examples/structures/bimp.v000.xyz",
-        ensemble=True,
-        max_frames=2,
-        nci_detect=True,
-    )
+    mol = load(BIMP_FILE, ensemble=True, max_frames=2, nci_detect=True)
     assert mol.ensemble is not None
     assert mol.ensemble.conformer_graphs is not None
 
@@ -173,15 +178,7 @@ def test_load_ensemble_detects_ncis_for_each_conformer() -> None:
 
 
 def test_rebuilt_ensemble_nci_centroids_use_aligned_positions() -> None:
-    import numpy as np
-
-    mol = load(
-        "examples/structures/bimp.v000.xyz",
-        ensemble=True,
-        max_frames=2,
-        rebuild=True,
-        nci_detect=True,
-    )
+    mol = load(BIMP_FILE, ensemble=True, max_frames=2, rebuild=True, nci_detect=True)
     assert mol.ensemble is not None
     assert mol.ensemble.conformer_graphs is not None
 
@@ -192,14 +189,13 @@ def test_rebuilt_ensemble_nci_centroids_use_aligned_positions() -> None:
 
 
 def test_rebuilt_ensemble_detects_ncis_on_supplied_reference() -> None:
-    path = "examples/structures/bimp.v000.xyz"
     mol = load(
-        path,
+        BIMP_FILE,
         ensemble=True,
         max_frames=2,
         rebuild=True,
         nci_detect=True,
-        reference_mol=load(path),
+        reference_mol=load(BIMP_FILE),
     )
     assert mol.ensemble is not None
     assert mol.ensemble.conformer_graphs is not None
@@ -208,12 +204,7 @@ def test_rebuilt_ensemble_detects_ncis_on_supplied_reference() -> None:
 
 
 def test_load_ensemble_filters_detected_nci_types():
-    mol = load(
-        "examples/structures/bimp.v000.xyz",
-        ensemble=True,
-        max_frames=2,
-        nci_detect=["hb"],
-    )
+    mol = load(BIMP_FILE, ensemble=True, max_frames=2, nci_detect=["hb"])
 
     nci_types = {data["nci_type"] for *_edge, data in mol.graph.edges(data=True) if data.get("NCI")}
     assert nci_types == {"hbond_bifurcated"}
@@ -224,18 +215,22 @@ def test_load_ensemble_filters_detected_nci_types():
         assert frame_types <= {"hbond", "hbond_bifurcated", "hb_pi"}
 
 
-def test_render_ensemble_filters_ncis_per_conformer_without_mutation():
-    from unittest.mock import patch
+@pytest.mark.parametrize("animated", [False, True])
+def test_render_ensemble_filters_ncis_per_conformer_without_mutation(tmp_path: Path, animated: bool) -> None:
+    mol = load(BIMP_FILE, ensemble=True, max_frames=2)
 
-    mol = load("examples/structures/bimp.v000.xyz", ensemble=True, max_frames=2)
+    if animated:
+        with patch("xyzrender.gif._render_rotation_gif") as mock_render:
+            render_gif(mol, gif_rot="y", detect_nci=["hb"], output=tmp_path / "ensemble.gif")
+        rendered_graph = mock_render.call_args.args[0].model.graph
+    else:
+        with (
+            patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
+            patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
+        ):
+            render(mol, detect_nci=["hb"], orient=False)
+        rendered_graph = drawing.call_args.args[0]
 
-    with (
-        patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
-        patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
-    ):
-        render(mol, detect_nci=["hb"], orient=False)
-
-    rendered_graph = drawing.call_args.args[0]
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
     assert nci_types <= {"hbond", "hbond_bifurcated", "hb_pi"}
     assert nci_types
@@ -248,29 +243,8 @@ def test_render_ensemble_filters_ncis_per_conformer_without_mutation():
     assert not any(data.get("NCI") for *_edge, data in mol.graph.edges(data=True))
 
 
-def test_render_gif_ensemble_filters_ncis_per_conformer(tmp_path):
-    from unittest.mock import patch
-
-    from xyzrender import render_gif
-
-    mol = load("examples/structures/bimp.v000.xyz", ensemble=True, max_frames=2)
-
-    with patch("xyzrender.gif._render_rotation_gif") as mock_render:
-        render_gif(mol, gif_rot="y", detect_nci=["hb"], output=tmp_path / "ensemble.gif")
-
-    rendered_graph = mock_render.call_args.args[0].model.graph
-    nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
-    assert nci_types <= {"hbond", "hbond_bifurcated", "hb_pi"}
-    assert nci_types
-    assert any(
-        data.get("molecule_index") == 1 and data.get("nci_type") == "hbond"
-        for *_edge, data in rendered_graph.edges(data=True)
-    )
-
-
-def test_ensemble_opacity(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_opacity=0.4)
+def test_ensemble_opacity(traj_path: Path) -> None:
+    mol = load(traj_path, ensemble=True, ensemble_opacity=0.4)
     ens = mol.ensemble
     assert ens is not None
 
@@ -280,60 +254,36 @@ def test_ensemble_opacity(tmp_path: Path) -> None:
             assert op == 0.4
 
 
-def test_ensemble_no_align_preserves_raw_positions(tmp_path: Path) -> None:
+def test_ensemble_no_align_preserves_raw_positions(traj_path: Path) -> None:
     """auto_align=False uses each frame's raw coordinates — no Kabsch."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, auto_align=False)
+    mol = load(traj_path, ensemble=True, auto_align=False)
     ens = mol.ensemble
     assert ens is not None
 
-    import numpy as np
-
-    from xyzrender.readers import load_trajectory_frames
-
-    raw = load_trajectory_frames(xyz_path)
+    raw = load_trajectory_frames(traj_path)
     for fi, fr in enumerate(raw):
         expected = np.array(fr["positions"], dtype=float)
         assert np.allclose(ens.positions[fi], expected)
 
 
-def test_ensemble_palette_colors(tmp_path: Path) -> None:
-    """Explicit palette → non-None hex colors for all conformers."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="viridis")
-    ens = mol.ensemble
-    assert ens is not None
-
-    assert all(c is not None and c.startswith("#") for c in ens.colors)
-
-
-def test_ensemble_cpk_colors(tmp_path: Path) -> None:
-    """'cpk' → no palette override; all conformer colors None (CPK atom colours)."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="cpk")
-    ens = mol.ensemble
-    assert ens is not None
-
-    assert all(c is None for c in ens.colors)
-
-
-def test_ensemble_single_color_expanded(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="#FF0000")
-    ens = mol.ensemble
-    assert ens is not None
-
-    assert all(c == "#ff0000" for c in ens.colors)
+@pytest.mark.parametrize(
+    ("ensemble_color", "check"),
+    [
+        ("viridis", lambda c: c is not None and c.startswith("#")),
+        ("cpk", lambda c: c is None),
+        ("#FF0000", lambda c: c == "#ff0000"),
+    ],
+    ids=["palette", "cpk", "single-hex"],
+)
+def test_ensemble_colors(traj_path: Path, ensemble_color: str, check) -> None:
+    mol = load(traj_path, ensemble=True, ensemble_color=ensemble_color)
+    assert mol.ensemble is not None
+    assert all(check(c) for c in mol.ensemble.colors)
 
 
 def test_ensemble_reference_frame_nonzero(tmp_path: Path) -> None:
     """Selected reference keeps its pose, styling and owned aromatic metadata."""
-    import copy
-
-    import numpy as np
-    from xyzgraph import read_xyz_file
-
-    atoms = read_xyz_file("examples/structures/benzene.xyz")
+    atoms = read_xyz_file(str(STRUCTURES / "benzene.xyz"))
     frames = [[(symbol, (x + shift, y, z)) for symbol, (x, y, z) in atoms] for shift in (0.0, 0.1, 0.2)]
     xyz_path = tmp_path / "aromatic_frames.xyz"
     _write_multiframe_xyz(xyz_path, frames)
@@ -385,9 +335,8 @@ def test_ensemble_reference_frame_nonzero(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_merge_graphs_structure(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="viridis")
+def test_merge_graphs_structure(traj_path: Path) -> None:
+    mol = load(traj_path, ensemble=True, ensemble_color="viridis")
     ens = mol.ensemble
     assert ens is not None
 
@@ -408,27 +357,16 @@ def test_merge_graphs_structure(tmp_path: Path) -> None:
 
 
 def test_merge_graphs_preserves_each_conformers_nci_centroids() -> None:
-    import networkx as nx
-    import numpy as np
-
-    def _frame_graph(nci_type: str, centroid_x: float) -> nx.Graph:
-        graph = nx.Graph()
-        graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-        graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
-        graph.add_node(2, symbol="*", position=(centroid_x, 0.0, 0.0))
-        graph.add_edge(0, 2, NCI=True, nci_type=nci_type)
-        graph.add_edge(2, 1, NCI=True, nci_type=nci_type)
-        graph.graph["nci_centroid"] = [2]
-        graph.graph["nci_centroid_sites"] = {2: (0, 1)}
-        return graph
+    def _frame_graph(nci_type: str, centroid_x: float):
+        return make_graph(
+            [("C", (0.0, 0.0, 0.0)), ("C", (2.0, 0.0, 0.0)), ("*", (centroid_x, 0.0, 0.0))],
+            [(0, 2, {"NCI": True, "nci_type": nci_type}), (2, 1, {"NCI": True, "nci_type": nci_type})],
+            nci_centroid=[2],
+            nci_centroid_sites={2: (0, 1)},
+        )
 
     frame_graphs = [_frame_graph("pi_frame_0", 1.0), _frame_graph("pi_frame_1", 2.0)]
-    positions = np.array(
-        [
-            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
-            [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
-        ]
-    )
+    positions = np.array([[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]])
 
     merged = merge_graphs(
         frame_graphs[1],
@@ -455,10 +393,9 @@ def test_merge_graphs_preserves_each_conformers_nci_centroids() -> None:
         assert nci_types == {expected_type}
 
 
-def test_merge_graphs_cpk_no_structure_color(tmp_path: Path) -> None:
+def test_merge_graphs_cpk_no_structure_color(traj_path: Path) -> None:
     """'cpk': merge_graphs sets no structure_color override — renderer falls back to CPK."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="cpk")
+    mol = load(traj_path, ensemble=True, ensemble_color="cpk")
     ens = mol.ensemble
     assert ens is not None
 
@@ -466,9 +403,8 @@ def test_merge_graphs_cpk_no_structure_color(tmp_path: Path) -> None:
     assert all("structure_color" not in g.nodes[n] for n in g.nodes())
 
 
-def test_merge_graphs_bond_color_override(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="#FF0000")
+def test_merge_graphs_bond_color_override(traj_path: Path) -> None:
+    mol = load(traj_path, ensemble=True, ensemble_color="#FF0000")
     ens = mol.ensemble
     assert ens is not None
 
@@ -479,10 +415,9 @@ def test_merge_graphs_bond_color_override(tmp_path: Path) -> None:
     assert all("bond_color_override" not in d for d in ref_edges)
 
 
-def test_merge_graphs_z_nudge(tmp_path: Path) -> None:
+def test_merge_graphs_z_nudge(traj_path: Path) -> None:
     """z_nudge=True offsets conformer z-coords; z_nudge=False leaves them exact."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True)
+    mol = load(traj_path, ensemble=True)
     ens = mol.ensemble
     assert ens is not None
 
@@ -504,25 +439,15 @@ def test_merge_graphs_z_nudge(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ensemble_render_produces_svg(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True, ensemble_color="spectral", ensemble_opacity=0.5)
+def test_ensemble_render_produces_svg(tmp_path: Path, traj_path: Path) -> None:
+    mol = load(traj_path, ensemble=True, ensemble_color="spectral", ensemble_opacity=0.5)
     result = render(mol, output=tmp_path / "out.svg")
     assert isinstance(result, SVGResult)
     assert "<svg" in (tmp_path / "out.svg").read_text()
 
 
 def test_ensemble_rotation_gif_preserves_per_conformer_ncis(tmp_path: Path) -> None:
-    from unittest.mock import patch
-
-    from xyzrender import render_gif
-
-    mol = load(
-        "examples/structures/bimp.v000.xyz",
-        ensemble=True,
-        max_frames=2,
-        nci_detect=True,
-    )
+    mol = load(BIMP_FILE, ensemble=True, max_frames=2, nci_detect=True)
 
     with patch("xyzrender.gif._render_rotation_gif") as mock_render:
         render_gif(mol, gif_rot="y", output=tmp_path / "ensemble.gif")
@@ -536,10 +461,9 @@ def test_ensemble_rotation_gif_preserves_per_conformer_ncis(tmp_path: Path) -> N
     assert "hbond" in frame_one_types
 
 
-def test_ensemble_render_twice_no_mutation(tmp_path: Path) -> None:
+def test_ensemble_render_twice_no_mutation(tmp_path: Path, traj_path: Path) -> None:
     """render() must not mutate mol — second call must produce an identical graph."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True)
+    mol = load(traj_path, ensemble=True)
     n_nodes = mol.graph.number_of_nodes()
     node_attrs_before = {n: dict(mol.graph.nodes[n]) for n in mol.graph.nodes()}
 
@@ -554,31 +478,23 @@ def test_ensemble_render_twice_no_mutation(tmp_path: Path) -> None:
     assert "<svg" in (tmp_path / "out2.svg").read_text()
 
 
-def test_ensemble_exclude_filters_all_frames(tmp_path: Path) -> None:
-    xyz_path = _make_triatomic_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True)
-
+def test_ensemble_exclude_filters_all_frames(tmp_path: Path, triatomic_traj_path: Path) -> None:
+    mol = load(triatomic_traj_path, ensemble=True)
     filtered = _filter_molecule_atoms(mol, exclude="2")
 
     assert filtered.graph.number_of_nodes() == 2
     assert filtered.ensemble is not None
     assert filtered.ensemble.positions.shape == (3, 2, 3)
     assert [filtered.graph.nodes[n]["symbol"] for n in filtered.graph.nodes()] == ["C", "H"]
-    result = render(filtered, output=tmp_path / "filtered.svg")
-    assert isinstance(result, SVGResult)
+    assert isinstance(render(filtered, output=tmp_path / "filtered.svg"), SVGResult)
 
 
-def test_build_ensemble_with_filtered_reference_filters_trajectory_frames(tmp_path: Path) -> None:
-    from dataclasses import replace
-
-    import numpy as np
-
-    xyz_path = _make_triatomic_traj(tmp_path)
-    ref = _filter_molecule_atoms(load(xyz_path), exclude="2")
+def test_build_ensemble_with_filtered_reference_filters_trajectory_frames(triatomic_traj_path: Path) -> None:
+    ref = _filter_molecule_atoms(load(triatomic_traj_path), exclude="2")
     source = ref._source()
     ref._source_frame = replace(source, nodes=tuple(reversed(source.nodes)))
 
-    mol = load(xyz_path, ensemble=True, reference_mol=ref)
+    mol = load(triatomic_traj_path, ensemble=True, reference_mol=ref)
 
     assert mol.graph.number_of_nodes() == 2
     assert mol.ensemble is not None
@@ -587,8 +503,6 @@ def test_build_ensemble_with_filtered_reference_filters_trajectory_frames(tmp_pa
 
 
 def test_ensemble_unwrap_keeps_unchanged_manual_reference_owned(tmp_path: Path) -> None:
-    from xyzrender import Molecule
-
     trajectory = tmp_path / "oxygen.xyz"
     trajectory.write_text(
         '2\nLattice="10 0 0 0 10 0 0 0 10" multiplicity=3\nO 0 0 0\nO 1.2 0 0\n'
@@ -601,7 +515,6 @@ def test_ensemble_unwrap_keeps_unchanged_manual_reference_owned(tmp_path: Path) 
     assert mol.graph.edges[0, 1]["bond_order"] == 2.0
 
     assert isinstance(render(mol, unwrap=True, orient=False), SVGResult)
-
     assert mol.graph.edges[0, 1]["bond_order"] == 2.0
 
 
@@ -620,17 +533,15 @@ def test_ensemble_align_mismatched_atoms() -> None:
         align(frames)
 
 
-def test_render_ensemble_opacity_override(tmp_path: Path) -> None:
+def test_render_ensemble_opacity_override(traj_path: Path) -> None:
     """render(ensemble_mol, opacity=...) applies opacity to non-reference conformers."""
-    xyz_path = _make_traj(tmp_path)
-    mol = load(xyz_path, ensemble=True)
+    mol = load(traj_path, ensemble=True)
     default_svg = str(render(mol, orient=False, gradient=False, fog=False))
     faded_svg = str(render(mol, opacity=0.25, orient=False, gradient=False, fog=False))
     assert faded_svg != default_svg
     assert 'opacity="0.25"' in faded_svg
 
 
-def test_ensemble_align_out_of_range_reference(tmp_path: Path) -> None:
-    xyz_path = _make_traj(tmp_path)
+def test_ensemble_align_out_of_range_reference(traj_path: Path) -> None:
     with pytest.raises(ValueError, match="reference_frame"):
-        load(xyz_path, ensemble=True, reference_frame=99)
+        load(traj_path, ensemble=True, reference_frame=99)

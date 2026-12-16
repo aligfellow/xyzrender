@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import re
+from xml.etree import ElementTree as ET
+
 import numpy as np
 import pytest
 
+from tests.conftest import STRUCTURES, make_graph
+from xyzrender import build_config
 from xyzrender.api import load, render
+from xyzrender.colors import Color
 from xyzrender.config import build_render_config
 from xyzrender.interlock import _intersection_circles, compute_interlock_polygons
+from xyzrender.renderer import _banded_polygon_svg
+from xyzrender.types import Molecule
+
+
+@pytest.fixture(scope="module")
+def benzene():
+    return load(STRUCTURES / "benzene.xyz")
 
 
 def _fill_boundary(element):
     """Sample the polygon or closed quadratic contour written by the painter."""
     if "points" in element.attrib:
         return np.array([tuple(map(float, item.split(","))) for item in element.attrib["points"].split()])
-    import re
-
     coordinates = np.array([float(value) for value in re.findall(r"-?\d+(?:\.\d+)?", element.attrib["d"])]).reshape(
         -1, 2
     )
@@ -45,8 +56,7 @@ def test_interlock_no_overlap_returns_all_none():
     """Disjoint atoms fall through to the plain-circle path."""
     centers = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
     radii = np.array([1.0, 1.0, 1.0])
-    polys = compute_interlock_polygons(centers, radii)
-    assert all(p is None for p in polys)
+    assert all(p is None for p in compute_interlock_polygons(centers, radii))
 
 
 def test_interlock_polygons_share_intersection_vertices():
@@ -58,25 +68,19 @@ def test_interlock_polygons_share_intersection_vertices():
     assert polys[1] is not None
     set_a = {tuple(np.round(v, 6)) for v in polys[0]}
     set_b = {tuple(np.round(v, 6)) for v in polys[1]}
-    # At least the two endpoints of the visible cut should coincide.
     assert len(set_a & set_b) >= 2
 
 
 def test_interlock_skip_when_clip_tiny():
     """Sub-threshold overlap stays a circle — keeps file size sane on bubble-like presets."""
-    # Centres 1.999 apart, radii 1.0: the visible cut covers ~1° of each
-    # perimeter, well below the 3% default threshold.
     centers = np.array([[0.0, 0.0, 0.0], [1.999, 0.0, 0.0]])
     radii = np.array([1.0, 1.0])
-    polys = compute_interlock_polygons(centers, radii, min_clip_fraction=0.03)
-    assert all(p is None for p in polys)
+    assert all(p is None for p in compute_interlock_polygons(centers, radii, min_clip_fraction=0.03))
 
 
-def test_render_vdw_preset_emits_polygons():
+def test_render_vdw_preset_emits_polygons(benzene):
     """Space-filling polygons request their own fills without unused circle materials."""
-    from xml.etree import ElementTree as ET
-
-    root = ET.fromstring(str(render(load("examples/structures/benzene.xyz"), config="vdw")))
+    root = ET.fromstring(str(render(benzene, config="vdw")))
     assert len(root.findall("{*}polygon")) >= 6
     fills = {element.attrib["fill"][5:-1] for element in root.iter() if element.get("fill", "").startswith("url(#")}
     gradients = {element.attrib["id"] for element in root.findall(".//{*}radialGradient")}
@@ -84,12 +88,8 @@ def test_render_vdw_preset_emits_polygons():
 
 
 @pytest.mark.parametrize("overlay", [False, True])
-def test_cartoon_interlock_bands_share_one_material_group(overlay):
+def test_cartoon_interlock_bands_share_one_material_group(benzene, overlay):
     """Primary and overlay bands follow the silhouette without repeating alpha/stroke."""
-    from xml.etree import ElementTree as ET
-
-    from xyzrender import build_config
-
     cfg = build_config("default" if overlay else "vdw", gradient="bands", gradient_bands=3, fog=False)
     if overlay:
         cfg.show_vdw = True
@@ -99,7 +99,7 @@ def test_cartoon_interlock_bands_share_one_material_group(overlay):
     else:
         cfg.atom_opacity = {0: 0.5}
         cfg.atom_stroke_width = 1.0
-    root = ET.fromstring(str(render(load("examples/structures/benzene.xyz"), config=cfg)))
+    root = ET.fromstring(str(render(benzene, config=cfg)))
     groups = root.findall(".//{*}g[{*}polygon][{*}path]")
     assert groups
     for group in groups:
@@ -115,13 +115,7 @@ def test_cartoon_interlock_bands_share_one_material_group(overlay):
 
 def test_cartoon_thin_convex_bands_remain_nested():
     """A radius-based highlight offset must not escape a heavily clipped fragment."""
-    from xml.etree import ElementTree as ET
-
-    from xyzrender.colors import Color
-    from xyzrender.renderer import _banded_polygon_svg
-
     points = np.array([[0.0, 0.0], [500.0, 10.0], [500.0, 11.0], [0.0, 1.0]])
-    # A real near-contained sphere produces a thin cap with more than 12 points.
     cap = compute_interlock_polygons(np.array([[0.0, 0.0, 0.0], [1.05, 0.0, 0.0]]), np.array([1.5, 0.5]))[1]
     assert cap is not None
     assert len(cap) > 12
@@ -140,7 +134,6 @@ def test_cartoon_thin_convex_bands_remain_nested():
             edges = np.roll(previous, -1, axis=0) - previous
             to_inner = inner[:, None, :] - previous[None, :, :]
             crosses = edges[None, :, 0] * to_inner[:, :, 1] - edges[None, :, 1] * to_inner[:, :, 0]
-            # SVG rounding is subpixel; accept either winding with that tolerance.
             assert np.all(crosses >= -1.0) or np.all(crosses <= 1.0)
             previous = inner
 
@@ -148,15 +141,7 @@ def test_cartoon_thin_convex_bands_remain_nested():
 @pytest.mark.parametrize(("xs", "polygon_count"), [((-5, 0, 5), 0), ((-1, 0, 6), 2), ((-1, 0, 1), 3)])
 def test_render_overlay_with_interlock_emits_polygons(xs, polygon_count):
     """Mapped VdW colours survive both shape paths without unused definitions."""
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender.types import Molecule
-
-    graph = nx.Graph()
-    for node, x in enumerate(xs):
-        graph.add_node(node, symbol="C", position=(x, 0.0, 0.0))
+    graph = make_graph([("C", (float(x), 0.0, 0.0)) for x in xs])
     cfg = build_render_config(
         {"show_vdw": True, "vdw_opacity": 1.0, "vdw_interlocking": True, "fog": False, "gradient": False}, {}
     )
@@ -174,45 +159,26 @@ def test_render_overlay_with_interlock_emits_polygons(xs, polygon_count):
     assert {gradients[gid][0].attrib["stop-color"] for gid in fills} == primary_colours
 
 
-def test_render_default_emits_no_polygons():
+def test_render_default_emits_no_polygons(benzene):
     """Default preset stays circles-only — catches accidental always-on interlocking."""
-    svg = str(render(load("examples/structures/benzene.xyz")))
-    assert "<polygon" not in svg
+    assert "<polygon" not in str(render(benzene))
 
 
 def test_interlock_coincident_z_aligned_spheres_no_nan():
     """Near-coincident z-aligned spheres never leak NaN coordinates into polygons."""
-    from xyzrender.interlock import compute_interlock_polygons
-
-    centers = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 1e-10],
-            [1.0, 0.0, 0.0],
-        ]
-    )
-    radii = np.array([1.0, 1.0, 1.0])
-    polys = compute_interlock_polygons(centers, radii)
-    for poly in polys:
+    centers = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1e-10], [1.0, 0.0, 0.0]])
+    for poly in compute_interlock_polygons(centers, np.array([1.0, 1.0, 1.0])):
         if poly is not None:
             assert np.all(np.isfinite(poly))
 
 
 def test_tube_hidden_hydrogens_keeps_heavy_atom_marker():
     """Heavy atoms whose only solid bonds go to hidden H atoms still draw a marker circle in tube preset."""
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender.types import Molecule
-
-    g = nx.Graph()
-    g.add_node(0, symbol="C", atomic_number=6, position=(0.0, 0.0, 0.0))
-    for i, pos in enumerate(((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)), start=1):
-        p = np.array(pos, dtype=float)
-        p = p / np.linalg.norm(p) * 1.09
-        g.add_node(i, symbol="H", atomic_number=1, position=tuple(p))
-        g.add_edge(0, i, bond_order=1.0)
+    h_dirs = [(1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)]
+    atoms: list[tuple[str, tuple[float, float, float]]] = [("C", (0.0, 0.0, 0.0))]
+    for d in h_dirs:
+        p = np.array(d, dtype=float)
+        atoms.append(("H", tuple(p / np.linalg.norm(p) * 1.09)))
+    g = make_graph(atoms, [(0, i) for i in range(1, 5)])
     root = ET.fromstring(str(render(Molecule(graph=g), config="tube", orient=False)))
-    radii = [float(el.attrib["r"]) for el in root.findall(".//{*}circle")]
-    assert any(r > 0.0 for r in radii)
+    assert any(float(el.attrib["r"]) > 0.0 for el in root.findall(".//{*}circle"))

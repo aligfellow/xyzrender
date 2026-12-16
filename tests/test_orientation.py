@@ -9,18 +9,17 @@ from __future__ import annotations
 
 import copy
 import re
-from pathlib import Path
 from unittest.mock import patch
 
 import networkx as nx
 import numpy as np
 import pytest
 
-from xyzrender.types import CellData, Molecule
+from tests.conftest import STRUCTURES
+from xyzrender import load, render, render_gif
+from xyzrender.align import prepare_view
+from xyzrender.types import CellData, Molecule, RenderConfig
 from xyzrender.utils import pca_matrix, pca_orient
-
-_STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -80,9 +79,6 @@ def test_pca_matrix_and_pca_orient_agree():
 
 def test_priority_pairs_use_full_rows_and_graph_identity():
     """Graph node pairs bind to full position rows before the masked PCA fit."""
-    from xyzrender.align import prepare_view
-    from xyzrender.types import RenderConfig
-
     pos = np.array(
         [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 5.0]],
         dtype=float,
@@ -120,8 +116,6 @@ def test_priority_pairs_use_full_rows_and_graph_identity():
 @pytest.mark.parametrize("saved_camera", [False, True])
 def test_molecule_pose_preserves_fractional_coordinates(with_cell, saved_camera):
     """PCA and saved cameras keep atoms and both lattice stores in one frame."""
-    from xyzrender.api import Molecule
-
     graph, lattice, origin = _build_periodic_graph()
     fractional = (_positions(graph) - origin) @ np.linalg.inv(lattice)
     cell = CellData(lattice=lattice.copy(), cell_origin=origin.copy()) if with_cell else None
@@ -138,11 +132,7 @@ def test_molecule_pose_preserves_fractional_coordinates(with_cell, saved_camera)
 
 
 def test_molecule_orient_syncs_lattice_storage_locations():
-    """``cell_data.lattice`` and ``graph.graph['lattice']`` must agree after
-    orient — the bug the old ``resolve_orientation`` had.
-    """
-    from xyzrender.api import Molecule
-
+    """``cell_data.lattice`` and ``graph.graph['lattice']`` must agree after orient."""
     graph, lat0, _ = _build_periodic_graph()
     mol = Molecule(graph=graph, cell_data=CellData(lattice=lat0.copy()))
 
@@ -156,10 +146,7 @@ def test_molecule_orient_syncs_lattice_storage_locations():
 
 
 def test_molecule_orient_centers_atoms_at_origin():
-    """Atoms are written back centred at the origin (mean = 0) — matches the
-    surface builders' centred-at-0 frame so cube-grid math stays unchanged."""
-    from xyzrender.api import Molecule
-
+    """Atoms are written back centred at the origin (mean = 0)."""
     graph, _, _ = _build_periodic_graph()
     mol = Molecule(graph=graph)
     mol.orient()
@@ -169,10 +156,7 @@ def test_molecule_orient_centers_atoms_at_origin():
 
 
 def test_molecule_orient_with_tilt_changes_z():
-    """``tilt_degrees=-30`` applies an extra x-axis rotation after PCA: x is
-    preserved, z is not."""
-    from xyzrender.api import Molecule
-
+    """``tilt_degrees=-30`` applies an extra x-axis rotation after PCA: x is preserved, z is not."""
     graph_a, _, _ = _build_periodic_graph()
     graph_b, _, _ = _build_periodic_graph()
     Molecule(graph=graph_a).orient(tilt_degrees=None)
@@ -186,8 +170,6 @@ def test_molecule_orient_with_tilt_changes_z():
 
 def test_molecule_orient_is_idempotent():
     """Second ``orient()`` is a no-op once ``mol.oriented`` is True."""
-    from xyzrender.api import Molecule
-
     graph, lat0, _ = _build_periodic_graph()
     mol = Molecule(graph=graph, cell_data=CellData(lattice=lat0.copy()))
 
@@ -203,8 +185,6 @@ def test_molecule_orient_is_idempotent():
 
 def test_molecule_orient_force_reorients():
     """``force=True`` overrides the idempotence check."""
-    from xyzrender.api import Molecule
-
     graph, _, _ = _build_periodic_graph()
     mol = Molecule(graph=graph, oriented=True)
     pos_before = _positions(mol.graph)
@@ -217,10 +197,7 @@ def test_molecule_orient_force_reorients():
 
 
 def test_molecule_copy_isolates_mutations():
-    """``mol.copy()`` deep-copies the graph and cell_data so orienting the
-    copy doesn't leak back to the original."""
-    from xyzrender.api import Molecule
-
+    """``mol.copy()`` deep-copies graph and cell_data so orienting the copy does not leak back."""
     graph, lat0, _ = _build_periodic_graph()
     mol = Molecule(graph=graph, cell_data=CellData(lattice=lat0.copy()))
     assert mol.lattice is not None
@@ -242,9 +219,7 @@ def test_molecule_copy_isolates_mutations():
 @pytest.mark.parametrize("surface", [False, True])
 def test_render_resolves_view_request_before_drawing(orient, surface):
     """Known views survive omission; an explicit automatic request applies."""
-    from xyzrender.api import load, render
-
-    mol = load(_STRUCTURES / "caffeine_dens.cube")
+    mol = load(STRUCTURES / "caffeine_dens.cube")
     mol._apply_camera(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
     before = _positions(mol.graph)
 
@@ -257,18 +232,11 @@ def test_render_resolves_view_request_before_drawing(orient, surface):
     assert mol.oriented
 
 
-def test_render_does_not_mutate_caller_molecule_graph():
-    """render() must deep-copy at entry so PCA / ghost-atom additions during
-    rendering do not leak back to the caller's mol — render(mol) must be
-    safe to call repeatedly with the same input."""
-    from xyzrender.api import load, render
-
-    mol = load(str(_STRUCTURES / "caffeine.xyz"))
-    pos_before = _positions(mol.graph).copy()
-
-    render(mol)
-
-    assert np.allclose(_positions(mol.graph), pos_before, atol=1e-12)
+def test_render_does_not_mutate_caller_molecule_graph(caffeine):
+    """render() deep-copies at entry so PCA/ghost additions never leak back to caller's mol."""
+    pos_before = _positions(caffeine.graph).copy()
+    render(caffeine)
+    assert np.allclose(_positions(caffeine.graph), pos_before, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -295,15 +263,8 @@ def _normalise_layout(xy: np.ndarray) -> np.ndarray:
     return normed[np.lexsort((normed[:, 1], normed[:, 0]))]
 
 
-def _capture_gif_frame_svg(molecule: str | Molecule, **render_gif_kw) -> str:
-    """Render a 1-frame rotation GIF; return the SVG passed to PNG conversion.
-
-    Forces serial rendering (multiprocessing workers don't see monkey-patches)
-    and intercepts ``svg_to_png_bytes`` to grab the frame SVG before any
-    PNG conversion.
-    """
-    from xyzrender import render_gif
-
+def _capture_gif_frame_svg(molecule: str | Molecule, tmp_path, **render_gif_kw) -> str:
+    """Render a 1-frame rotation GIF and capture the frame SVG before PNG conversion."""
     captured: list[str] = []
 
     def _capture(svg: str, *, size=None, fit_viewbox=False, **kwargs):
@@ -323,16 +284,14 @@ def _capture_gif_frame_svg(molecule: str | Molecule, **render_gif_kw) -> str:
         patch("xyzrender.gif._collect_jobs", side_effect=_serial),
         patch("xyzrender.gif._stitch_gif", lambda *a, **kw: None),
     ):
-        render_gif(molecule, gif_rot="y", rot_frames=1, output="/tmp/_unused.gif", **render_gif_kw)
+        render_gif(molecule, gif_rot="y", rot_frames=1, output=str(tmp_path / "unused.gif"), **render_gif_kw)
     assert captured, "no SVG captured from GIF frame 0"
     return captured[0]
 
 
-def _assert_static_matches_gif_frame0(molecule: str | Molecule, **kw) -> None:
-    from xyzrender import render
-
+def _assert_static_matches_gif_frame0(molecule: str | Molecule, tmp_path, **kw) -> None:
     static_svg = str(render(molecule, **kw))
-    frame_svg = _capture_gif_frame_svg(molecule, **kw)
+    frame_svg = _capture_gif_frame_svg(molecule, tmp_path, **kw)
     s = _normalise_layout(_atom_xy(static_svg))
     f = _normalise_layout(_atom_xy(frame_svg))
     assert s.shape == f.shape, f"atom count differs: static={s.shape}, frame={f.shape}"
@@ -340,39 +299,26 @@ def _assert_static_matches_gif_frame0(molecule: str | Molecule, **kw) -> None:
     assert diff < 1e-3, f"static / GIF-frame-0 atom layout diverged (max diff {diff:.4g})"
 
 
-def test_integration_static_matches_gif_frame0_mo_surface():
-    """MO surface with -30° tilt — regression for the path-based render_gif
-    bug where ``cube_data`` was dropped, silently skipping the MO tilt block."""
-    _assert_static_matches_gif_frame0(str(_STRUCTURES / "caffeine_homo.cube"), mo=True)
+def test_integration_static_matches_gif_frame0_mo_surface(tmp_path):
+    """MO surface with -30° tilt applies identically in static render and GIF frame 0."""
+    _assert_static_matches_gif_frame0(str(STRUCTURES / "caffeine_homo.cube"), tmp_path, mo=True)
 
 
-def test_integration_static_matches_gif_frame0_dens_surface():
+def test_integration_static_matches_gif_frame0_dens_surface(tmp_path):
     """An explicit new view is shared by static and GIF surface consumers."""
-    from xyzrender import load
-
-    mol = load(_STRUCTURES / "caffeine_dens.cube")
+    mol = load(STRUCTURES / "caffeine_dens.cube")
     mol._apply_camera(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-    _assert_static_matches_gif_frame0(mol, dens=True, orient=True)
+    _assert_static_matches_gif_frame0(mol, tmp_path, dens=True, orient=True)
 
 
-def test_integration_static_matches_gif_frame0_overlay_with_align_atoms():
-    """Overlay + ``align_atoms`` (Kabsch alignment) must apply identically.
-
-    ``_apply_overlay`` is shared between the paths so this guards future
-    divergence in the order of overlay vs PCA orient.
-    """
-    main = str(_STRUCTURES / "caffeine.xyz")
-    _assert_static_matches_gif_frame0(main, overlay=main, align_atoms=[1, 2, 3])
+def test_integration_static_matches_gif_frame0_overlay_with_align_atoms(tmp_path):
+    """Overlay + ``align_atoms`` (Kabsch alignment) applies identically in static and GIF."""
+    main = str(STRUCTURES / "caffeine.xyz")
+    _assert_static_matches_gif_frame0(main, tmp_path, overlay=main, align_atoms=[1, 2, 3])
 
 
-def test_integration_static_matches_gif_frame0_overlay_auto_path():
-    """Overlay with no align_atoms (auto MCS/best-fit path).
-
-    Uses benzene (small) as main + caffeine (larger) as overlay so the
-    merged-graph PCA is dominated by caffeine and would diverge from
-    benzene's own PCA — catches GIF-path re-PCA on the merged graph
-    instead of using the base's pre-merge PCA.
-    """
-    main = str(_STRUCTURES / "benzene.xyz")
-    overlay = str(_STRUCTURES / "caffeine.xyz")
-    _assert_static_matches_gif_frame0(main, overlay=overlay)
+def test_integration_static_matches_gif_frame0_overlay_auto_path(tmp_path):
+    """Overlay with auto MCS/best-fit uses base's pre-merge PCA in both static and GIF."""
+    _assert_static_matches_gif_frame0(
+        str(STRUCTURES / "benzene.xyz"), tmp_path, overlay=str(STRUCTURES / "caffeine.xyz")
+    )

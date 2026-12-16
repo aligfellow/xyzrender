@@ -5,16 +5,27 @@ co-registered through every rotation path. If a `rotate_with_viewer` test
 fails, the cell box has drifted relative to the atoms.
 """
 
+import builtins
+import copy
+import sys
+
+import networkx as nx
 import numpy as np
 import pytest
+
+import xyzrender as xr
+from tests.conftest import make_graph
+from xyzrender import load, orient
+from xyzrender import viewer as viewer_mod
+from xyzrender.align import apply_view, hkl_view_pose
+from xyzrender.cube import CubeData
+from xyzrender.types import CellData, Molecule, RenderConfig, VectorArrow
+from xyzrender.utils import RigidTransform
+from xyzrender.viewer import rotate_with_viewer
 
 
 def test_rotate_with_viewer_missing_vmol(monkeypatch):
     """ImportError with helpful message when vmol is not installed."""
-    import builtins
-
-    import networkx as nx
-
     real_import = builtins.__import__
 
     def mock_import(name, *args, **kwargs):
@@ -23,14 +34,8 @@ def test_rotate_with_viewer_missing_vmol(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", mock_import)
-
-    from xyzrender.viewer import rotate_with_viewer
-
-    g = nx.Graph()
-    g.add_node(0, symbol="H", position=(0.0, 0.0, 0.0))
-
     with pytest.raises(ImportError, match="Interactive viewer requires vmol"):
-        rotate_with_viewer(g)
+        rotate_with_viewer(make_graph([("H", (0.0, 0.0, 0.0))]))
 
 
 # ---------------------------------------------------------------------------
@@ -39,32 +44,12 @@ def test_rotate_with_viewer_missing_vmol(monkeypatch):
 
 
 def _triclinic_graph_with_lattice():
-    """Build a small graph with a non-orthogonal lattice — orthorhombic would
-    accidentally pass tests that lose the off-diagonal structure."""
-    import networkx as nx
-
-    g = nx.Graph()
-    lattice = np.array(
-        [
-            [5.0, 0.0, 0.0],
-            [1.0, 5.0, 0.0],
-            [0.5, 0.3, 4.5],
-        ],
-        dtype=float,
-    )
+    """Build a small graph with a non-orthogonal lattice."""
+    lattice = np.array([[5.0, 0.0, 0.0], [1.0, 5.0, 0.0], [0.5, 0.3, 4.5]], dtype=float)
     origin = np.array([0.2, -0.1, 0.05], dtype=float)
-    frac = np.array(
-        [
-            [0.10, 0.25, 0.40],
-            [0.60, 0.55, 0.30],
-            [0.30, 0.80, 0.70],
-        ],
-        dtype=float,
-    )
+    frac = np.array([[0.10, 0.25, 0.40], [0.60, 0.55, 0.30], [0.30, 0.80, 0.70]], dtype=float)
     cart = frac @ lattice + origin
-    for i, (s, p) in enumerate(zip(["C", "O", "N"], cart, strict=True)):
-        g.add_node(i, symbol=s, position=tuple(p.tolist()))
-    g.add_edges_from([(0, 1), (1, 2)])
+    g = make_graph([(s, tuple(p.tolist())) for s, p in zip(["C", "O", "N"], cart, strict=True)], [(0, 1), (1, 2)])
     g.graph["lattice"] = lattice
     g.graph["lattice_origin"] = origin
     return g, frac.copy()
@@ -79,9 +64,6 @@ def _fractional_coords(graph) -> np.ndarray:
 
 def test_hkl_view_pose_and_apply_view_co_rotate_cfg_vectors():
     """The pure HKL pose and apply_view keep atoms, cell and arrows together."""
-    from xyzrender.align import apply_view, hkl_view_pose
-    from xyzrender.types import CellData, Molecule, RenderConfig, VectorArrow
-
     g, fractional = _triclinic_graph_with_lattice()
     cell = CellData(lattice=g.graph["lattice"].copy(), cell_origin=g.graph["lattice_origin"].copy())
 
@@ -126,12 +108,7 @@ def _make_fake_viewer_output(symbols, original_pos, rot, centroid):
 
 
 def test_rotate_with_viewer_preserves_atom_lattice_fractional_coords(monkeypatch):
-    """rotate_with_viewer must rotate the lattice by the same matrix it applies to atoms
-    (viewer.py:114-120)."""
-    from xyzrender import viewer as viewer_mod
-    from xyzrender.api import Molecule, orient
-    from xyzrender.types import CellData
-
+    """rotate_with_viewer rotates the lattice by the same matrix it applies to atoms."""
     g, frac_before = _triclinic_graph_with_lattice()
     symbols = [g.nodes[n]["symbol"] for n in g.nodes()]
     pos = np.array([g.nodes[n]["position"] for n in g.nodes()], dtype=float)
@@ -145,7 +122,7 @@ def test_rotate_with_viewer_preserves_atom_lattice_fractional_coords(monkeypatch
 
     fake_output = _make_fake_viewer_output(symbols, pos, rot, centroid)
     monkeypatch.setattr(viewer_mod, "_run_viewer_with_atoms", lambda *_a, **_kw: fake_output)
-    monkeypatch.setitem(__import__("sys").modules, "vmol", type("FakeVmol", (), {"vmol": object()}))
+    monkeypatch.setitem(sys.modules, "vmol", type("FakeVmol", (), {"vmol": object()}))
 
     companion_graph, _ = _triclinic_graph_with_lattice()
     companion_cell = CellData(
@@ -170,12 +147,6 @@ def test_rotate_with_viewer_preserves_atom_lattice_fractional_coords(monkeypatch
 
 @pytest.mark.parametrize("ensemble", [False, True])
 def test_viewer_wrapping_rebases_source_without_losing_known_view(tmp_path, monkeypatch, ensemble):
-    import copy
-
-    from xyzrender import load, orient
-    from xyzrender.cube import CubeData
-    from xyzrender.utils import RigidTransform
-
     path = tmp_path / "hydrogen.xyz"
     comment = 'Lattice="10 0 0 0 10 0 0 0 10" charge=0 multiplicity=1'
     path.write_text(f"2\n{comment}\nH 0 0 -.37\nH 0 0 .37\n2\n{comment}\nH 1 0 -.37\nH 1 0 .37\n")
@@ -247,11 +218,6 @@ def test_viewer_wrapping_rebases_source_without_losing_known_view(tmp_path, monk
 
 def test_rotate_with_viewer_skips_nci_dummies_and_handles_non_contiguous_ids(monkeypatch):
     """rotate_with_viewer filters '*' dummy nodes and supports non-contiguous node IDs."""
-    import networkx as nx
-    import numpy as np
-
-    import xyzrender.viewer as viewer_mod
-
     graph = nx.Graph()
     graph.add_node(2, symbol="C", position=(1.0, 0.0, 0.0))
     graph.add_node(5, symbol="O", position=(0.0, 1.0, 0.0))
@@ -287,18 +253,15 @@ def test_rotate_with_viewer_skips_nci_dummies_and_handles_non_contiguous_ids(mon
 
 def test_orient_recomputes_nci_centroid_after_wrapping(monkeypatch):
     """Public orient() recomputes derived '*' NCI centroids when the viewer wraps atoms."""
-    import networkx as nx
-    import numpy as np
-
-    import xyzrender as xr
-    import xyzrender.viewer as viewer_mod
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
-    graph.add_node(2, symbol="O", position=(1.0, 2.0, 0.0))
-    graph.add_node(3, symbol="*", position=(1.0, 0.0, 0.0))
-    graph.add_edge(0, 1, bond_order=1.0)
+    graph = make_graph(
+        [
+            ("C", (0.0, 0.0, 0.0)),
+            ("C", (2.0, 0.0, 0.0)),
+            ("O", (1.0, 2.0, 0.0)),
+            ("*", (1.0, 0.0, 0.0)),
+        ],
+        [(0, 1)],
+    )
     graph.add_edge(2, 3, bond_order=0.0, NCI=True)
     graph.graph["nci_centroid"] = [3]
     graph.graph["nci_centroid_sites"] = {3: (0, 1)}
