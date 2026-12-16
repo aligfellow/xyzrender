@@ -85,7 +85,7 @@ All interaction surface flags:
 | `--nci-mode MODE` | Coloring: `mapped` (default), `avg`, `uniform`, or a colour name/hex |
 | `--iso` | Surface isovalue threshold (starting point — tune per cube). Low-field (NCIPLOT RDG) renders regions *below* the cutoff (default `0.3`). High-field (Multiwfn IGMH δg) renders regions *above* the cutoff: default `0.005` for `dg_inter`; `dg_intra` typically needs `0.05`–`0.3` |
 | `--opacity` | Surface opacity (0–1; default: `0.9`) |
-| `--surface-style STYLE` | `banded` (default), `smooth`, `flat`, `mesh`, `contour`, `dot` |
+| `--surface-style STYLE` | `banded` (default), `smooth`, `flat`, `creased`, `mesh`, `contour`, `dot` |
 | `--surface-bands N` | Override shading or colour band count |
 | `--surface-gradient-strength FLOAT` | Surface shading contrast (default: `1.25`; `0` = flat) |
 | `--surface-outline-width [PX]` | Opt-in silhouette outline (default: `0` = off) |

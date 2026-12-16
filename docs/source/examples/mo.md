@@ -53,6 +53,7 @@ xyzrender caffeine_homo.cube --mo --surface-style dot
 | `banded` (default) | 9 matte-satin directional 3D shading bands |
 | `smooth` | 18 matte-satin bands for a softer satin gradient |
 | `flat` | Unshaded translucent fill (legacy MO appearance) |
+| `creased` | Flat fill with ink outline and interior occlusion creases |
 | `mesh` | Warped grid lines emulating a 3D wireframe |
 | `contour` | Iso-value contour rings showing surface depth |
 | `dot` | Stippled contour rings (dots denser toward centre) |
@@ -66,7 +67,7 @@ xyzrender caffeine_homo.cube --mo --surface-style dot
 | `--opacity` | Surface opacity (default: `0.7`) |
 | `--cube-color POS NEG` | Lobe colors as hex or [named color](https://matplotlib.org/stable/gallery/color/named_colors.html) (default: `steelblue` `maroon`) |
 | `--rot SPEC` | Post-orient camera rotation (e.g. `x:0` or `x:-45,y:20`; overrides default `x:-30` MO tilt) |
-| `--surface-style STYLE` | Surface rendering style: `banded` (default), `smooth`, `flat`, `mesh`, `contour`, `dot` |
+| `--surface-style STYLE` | Surface rendering style: `banded` (default), `smooth`, `flat`, `creased`, `mesh`, `contour`, `dot` |
 | `--surface-bands N` | Override band count for `banded`/`smooth` |
 | `--surface-gradient-strength FLOAT` | Surface shading contrast strength (default: `1.25`; `0` = flat) |
 | `--surface-outline-width [PX]` | Opt-in silhouette outline across all surface types (default: 0 = off) |

@@ -110,6 +110,7 @@ xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --iso 0.005 -
 echo "=== Molecular surfaces & internal cavities ==="
 xyzrender "$DIR/caffeine.xyz" --surf -o "$IMG/caffeine_surf.svg"
 xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --void -o "$IMG/pd_cage_void.svg"
+xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --surf --surface-style creased -o "$IMG/pd_cage_surf_creased.svg"
 
 echo "=== GIF animations ==="
 xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_gif.svg" --gif-rot -go "$IMG/caffeine.gif"

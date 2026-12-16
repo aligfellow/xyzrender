@@ -246,7 +246,7 @@ If you find yourself repeating the same `--config + flag` combination across man
 
    Mode defaults are fallbacks for fresh definitions: normal modes and ensembles
    show hydrogens unless the definition or explicit hydrogen flags say otherwise;
-   MO surfaces default to opacity `0.6` unless the definition or `opacity=` sets
+   MO surfaces default to opacity `0.7` unless the definition or `opacity=` sets
    it. A typed config keeps its hydrogen visibility and surface opacity on
    omission. `no_hy=True` wins over `hy`; manually marked TS/NCI hydrogens retain
    their existing visibility exception. An omitted `orient` preserves the base's

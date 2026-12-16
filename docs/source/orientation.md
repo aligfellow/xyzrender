@@ -51,6 +51,17 @@ Camera orientation and viewport fitting are separate. Static auto-fit crops to
 the prepared footprint and reaches the requested canvas size on its longest
 side; GIFs fit one fixed viewport around their prepared frame footprints.
 
+## Post-orient rotation (`--rot`)
+
+Apply deterministic Euler rotations (in degrees) after orientation — useful for tweaking a figure angle without an interactive viewer, or overriding the default `-30°` x-tilt on MO cubes:
+
+```bash
+xyzrender caffeine.xyz --rot x:-30,y:20
+xyzrender caffeine_homo.cube --mo --rot x:0      # override default MO tilt
+```
+
+`--rot` is repeatable and maps directly to `rot="x:-30,y:20"` (or a sequence of specs) in `render()` and `render_gif()`.
+
 ## Interactive rotation (`-I`)
 
 The `-I` flag opens the molecule in an interactive viewer for rotation.

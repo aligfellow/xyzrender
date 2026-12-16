@@ -154,8 +154,9 @@ xyzrender MOF-5.xyz --pore --no-cell -o mof5_pore.svg
 # Faces + pore sphere:
 xyzrender MOF-5.xyz --hull faces --pore --no-cell -o mof5_faces_pore.svg
 
-# Customise pore sphere:
+# Customise pore sphere (spheres also share --surface-style, --surface-bands & --surface-gradient-strength):
 xyzrender MOF-5.xyz --pore --pore-color coral --pore-opacity 0.3 -o mof5_pore_custom.svg
+xyzrender MOF-5.xyz --pore --surface-style flat --no-cell -o mof5_pore_flat.svg
 
 # Animated rotation with faces + pore:
 xyzrender MOF-5.xyz --hull faces --pore --no-cell --gif-rot
