@@ -36,7 +36,7 @@ from xyzrender.renderer import (
     scene_bounds,
 )
 from xyzrender.surfaces import BoundSurface, prime_surface_rotation_bounds, recompute_surface
-from xyzrender.types import BOND_APPEARANCE, Molecule, PreparedScene, SurfParams, VoidParams
+from xyzrender.types import BOND_APPEARANCE, Molecule, PreparedScene, SurfaceCache, SurfParams, VoidParams
 from xyzrender.utils import RigidTransform
 from xyzrender.utils import axis_angle_matrix as _axis_angle_matrix
 
@@ -525,7 +525,7 @@ def _render_rotation_gif(
     else:
         logger.info("Rendering rotation GIF (%d frames, axis=%s)", n_frames, axis)
     # Cube-invariant work remains shared; each worker computes its contours once.
-    surface_caches = tuple({} for _ in surfaces)
+    surface_caches = tuple(SurfaceCache() for _ in surfaces)
     for surface, cache in zip(surfaces, surface_caches, strict=True):
         recompute_surface(surface, graph, config, cache, prime_only=True, legend=scene.legend)
     extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches, clip_radius=focus_clip_r)
@@ -814,7 +814,7 @@ def _render_rot_frame(
     rotation_axis: np.ndarray,
     rotation_center: np.ndarray,
     surfaces: tuple[BoundSurface, ...],
-    surface_caches: tuple[dict, ...],
+    surface_caches: tuple[SurfaceCache, ...],
     spool_dir: str,
     overlay_meta: list[tuple[Any, Any]] = [],  # noqa: B006
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
@@ -972,7 +972,7 @@ def _prepare_frame(
     angle: float | None,
     rotation_center: np.ndarray,
     surfaces: tuple[BoundSurface, ...] = (),
-    surface_caches: tuple[dict, ...] = (),
+    surface_caches: tuple[SurfaceCache, ...] = (),
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
     """Move, finish surfaces and measure one scene, then store that exact scene."""
     pose = None

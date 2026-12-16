@@ -988,12 +988,12 @@ def test_mol_surface_inherits_config_surface_outline(caffeine_mol):
 def test_recompute_surface_esp_without_aux_cube_raises(caffeine_mol, caffeine_dens_cube):
     """recompute_surface raises ValueError (even under python -O) if ESP aux_cube is missing."""
     from xyzrender.surfaces import BoundSurface, recompute_surface
-    from xyzrender.types import RigidTransform
+    from xyzrender.types import RigidTransform, SurfaceCache
 
     pose = RigidTransform(np.eye(3), np.zeros(3), np.zeros(3))
     bound = BoundSurface(caffeine_dens_cube, ESPParams(), pose, aux_cube=None)
     with pytest.raises(ValueError, match="auxiliary potential cube"):
-        recompute_surface(bound, caffeine_mol.graph, RenderConfig(auto_orient=False), {})
+        recompute_surface(bound, caffeine_mol.graph, RenderConfig(auto_orient=False), SurfaceCache())
 
 
 def test_stitch_gif_opaque_global_palette(tmp_path):
@@ -1444,8 +1444,10 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
     g_rep.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
     g_rep.add_node(1, symbol="C", position=(2.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
     cfg_rep = RenderConfig(atom_cmap={0: 0.75})
+    from xyzrender.types import SurfaceCache
+
     surf_b = BoundSurface(None, SurfParams(indices=(1,)), RigidTransform(np.eye(3), np.zeros(3), np.zeros(3)))
-    cache: dict = {}
+    cache = SurfaceCache()
     recompute_surface(surf_b, g_rep, cfg_rep, cache, prime_only=True)
     g_stripped = g_rep.copy()
     del g_stripped.nodes[1][STYLE_SOURCE]
@@ -2032,8 +2034,10 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
         grid_data=(np.exp(-(xx**2 + yy**2 + zz**2) / 1.2)).astype(np.float32),
         mo_index=1,
     )
+    from xyzrender.types import SurfaceCache
+
     lobes = find_3d_lobes(tmp_cube.grid_data, 0.2, steps=tmp_cube.steps)
-    op_cache: dict = {}
+    op_cache = SurfaceCache()
     b1 = _get_mo_lobe_batch(tmp_cube, 0.2, lobes, cache=op_cache)
     assert _get_mo_lobe_batch(tmp_cube, 0.2, lobes, cache=op_cache) is b1
     assert _get_mo_lobe_batch(tmp_cube, 0.2, lobes) is not b1
@@ -2249,9 +2253,11 @@ def test_pore_cube_binary_and_sdf_spacings_auto_interleaved_dens(tmp_path, caffe
         _write_pore_cube(bin_cube, sp, binary=True)
         _write_pore_cube(sdf_cube, sp, binary=False)
 
+        from xyzrender.types import SurfaceCache
+
         parsed_bin = parse_cube(bin_cube)
         assert is_binary_grid(parsed_bin.grid_data) is True
-        op_cache: dict = {}
+        op_cache = SurfaceCache()
         sm = smooth_binary_cube(parsed_bin, 0.5, cache=op_cache)
         assert sm is not parsed_bin
         assert is_binary_grid(sm.grid_data) is False
@@ -2344,7 +2350,7 @@ def test_cavity_tight_dimer_and_unprimed_void_pose():
 
     from xyzrender.mol_surface import compute_cavity_volume
     from xyzrender.surfaces import BoundSurface, recompute_surface
-    from xyzrender.types import RenderConfig, VoidParams
+    from xyzrender.types import RenderConfig, SurfaceCache, VoidParams
     from xyzrender.utils import RigidTransform, axis_angle_matrix
 
     dirs = np.array(
@@ -2377,7 +2383,7 @@ def test_cavity_tight_dimer_and_unprimed_void_pose():
 
     cfg_unprimed = RenderConfig(auto_orient=False)
     bound = BoundSurface(None, VoidParams(), pose)
-    recompute_surface(bound, g_rot, cfg_unprimed, cache={})
+    recompute_surface(bound, g_rot, cfg_unprimed, cache=SurfaceCache())
     assert len(cfg_unprimed.mol_surfaces) == 1
     ms = cfg_unprimed.mol_surfaces[0]
     # Center of rotated cage is at (0, +4, 0), NOT (-4, 0, 0) from double-rotating by 180 deg!
@@ -2663,7 +2669,7 @@ def test_nci_worker_cache_compact_and_paired_axis_refinement():
     """M3/L1: prime_nci_cache omits giant cubes/batches; paired NCI cubes stay shape-aligned across threshold."""
     from xyzrender.cube import BOHR_TO_ANG, CubeData
     from xyzrender.cube_surfaces import _prepare_nci_cubes, prime_nci_cache
-    from xyzrender.types import NCIParams
+    from xyzrender.types import NCIParams, SurfaceCache
 
     n = 12
     # Put axis-0 right on the 0.40 Bohr coarse threshold with a 1e-7 mismatch between grad and dens
@@ -2685,12 +2691,10 @@ def test_nci_worker_cache_compact_and_paired_axis_refinement():
     field_c, dens_r = _prepare_nci_cubes(grad_cube, dens_cube, 0.3, surface_mode="low_field")
     assert field_c.grid_shape == dens_r.grid_shape == (2 * n - 1, n, n)
 
-    cache: dict = {}
+    cache = SurfaceCache()
     prime_nci_cache(dens_cube, grad_cube, NCIParams(isovalue=0.3), cache)
-    assert "nci_regions" in cache
-    assert "nci_field_cube" not in cache
-    assert "nci_dens_cube" not in cache
-    assert "nci_lobe_batch" not in cache
+    assert cache.nci_regions is not None
+    assert not cache.nci_worker_data
 
 
 def test_unified_cube_color_opacity_and_camera_rot(tmp_path, monkeypatch):
@@ -2912,7 +2916,7 @@ def test_prime_cube_caches_skip_redundant_prepare_cube(monkeypatch, tmp_path):
     import xyzrender.cube as cube_mod
     import xyzrender.cube_surfaces as cs_mod
     from xyzrender.cube import BOHR_TO_ANG, CubeData
-    from xyzrender.types import ESPParams, Molecule, RenderConfig
+    from xyzrender.types import ESPParams, Molecule, RenderConfig, SurfaceCache
 
     n = 16
     step_ang = 0.5
@@ -2947,12 +2951,12 @@ def test_prime_cube_caches_skip_redundant_prepare_cube(monkeypatch, tmp_path):
     monkeypatch.setattr(cs_mod, "prepare_cube", _count_prep)
 
     # Non-schematic prime_dens_cache must not call prepare_cube at all.
-    cs_mod.prime_dens_cache(bin_cube, 0.5, "banded", {})
+    cs_mod.prime_dens_cache(bin_cube, 0.5, "banded", SurfaceCache())
     assert prep_calls == 0
 
     # ESP with explicit cmap_range + banded style needs neither _upper_dens nor _esp_range.
     cfg_explicit = RenderConfig(surface_style="banded", cmap_range=(-0.1, 0.1))
-    cs_mod.prime_esp_cache(bin_cube, esp_cube, ESPParams(isovalue=0.5), cfg_explicit, {})
+    cs_mod.prime_esp_cache(bin_cube, esp_cube, ESPParams(isovalue=0.5), cfg_explicit, SurfaceCache())
     assert prep_calls == 0
 
     # Inline multi-frame binary surface GIF runs edt_3d only once (2 calls: d_in + d_out) for all 4 frames.

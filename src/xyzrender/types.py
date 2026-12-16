@@ -22,12 +22,13 @@ if TYPE_CHECKING:
 
     from xyzrender.annotations import Annotation
     from xyzrender.colors import Color
-    from xyzrender.contours import SurfaceContours
+    from xyzrender.contours import Lobe3D, SurfaceContours
     from xyzrender.cube import CubeData
     from xyzrender.cube_surfaces import ESPSurface, NCIContours
-    from xyzrender.mol_surface import MolecularSurface
+    from xyzrender.mol_surface import CavityVolume3D, MolecularSurface
     from xyzrender.parsers import MolData
     from xyzrender.protein_io import ProteinData
+    from xyzrender.raycast import MOLobeBatch, _ActiveIsosurfaceCells
 
 
 class BondStyle(Enum):
@@ -732,6 +733,54 @@ class NCIParams:
     color: str = "forestgreen"
     color_mode: str = DEFAULT_NCI_MODE
     dens_cutoff: float | None = None
+
+
+@dataclass
+class SurfaceCache:
+    """Run-owned typed cache for rotation-invariant surface geometry and raycast helpers.
+
+    One fresh instance is allocated per bound surface per render or GIF call so
+    derived grids, lobe indices, and bounding envelopes are reused across frames
+    without retaining cross-render state or untyped string-keyed dictionaries.
+    """
+
+    fixed_bounds: tuple[float, float, float, float] | None = None
+    bounding_radius: float | None = None
+    prepared_cubes: dict[tuple[str, float | None], CubeData] = field(default_factory=dict)
+    refined_cubes: dict[tuple[int, int, tuple[int, ...]] | tuple[int, int, float, int], CubeData] = field(
+        default_factory=dict
+    )
+    binary_cubes: dict[tuple[int, int, float], CubeData] = field(default_factory=dict)
+    active_cells: dict[tuple[int, int, float], _ActiveIsosurfaceCells | None] = field(default_factory=dict)
+    upper_dens: float | None = None
+    esp_range: tuple[float, float] | None = None
+    mo_lobes_3d: list[Lobe3D] | None = None
+    mo_lobe_pos: list[np.ndarray] | None = None
+    mo_lobe_batches: dict[tuple[int, int, float], MOLobeBatch] = field(default_factory=dict)
+    nci_mode: str | None = None
+    nci_iso: float | None = None
+    nci_regions: list[Lobe3D] | None = None
+    nci_lobe_pos: list[np.ndarray] | None = None
+    nci_color_range: tuple[float, float] | None = None
+    nci_worker_data: dict[
+        tuple[int, int, int, int, str, float, float | None], tuple[CubeData, CubeData, MOLobeBatch | None]
+    ] = field(default_factory=dict)
+    surf_atoms: tuple[np.ndarray, np.ndarray] | None = None
+    surf_scalars: tuple[np.ndarray | None, tuple[float, float] | None] | None = None
+    protein_surf_specs: dict[
+        str | None,
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+            str,
+            tuple[float, float] | None,
+            np.ndarray | None,
+            tuple[str, ...] | None,
+        ],
+    ] = field(default_factory=dict)
+    cavity_vol: CavityVolume3D | None = None
+    cavity_vol_computed: bool = False
 
 
 @dataclass

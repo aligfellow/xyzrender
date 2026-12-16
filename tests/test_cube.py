@@ -401,7 +401,9 @@ def test_refine_coarse_cube_accuracy_per_axis_and_gc():
     assert capped.grid_shape == (8, 5, 11)
 
     # Operation-scoped cache hit (GIF worker reuse) vs fresh computation without cache (in-place mutation safety)
-    op_cache: dict = {}
+    from xyzrender.types import SurfaceCache
+
+    op_cache = SurfaceCache()
     cached_ref = refine_coarse_cube(coarse, cache=op_cache)
     assert refine_coarse_cube(coarse, cache=op_cache) is cached_ref
     coarse.grid_data[:] += 10.0
@@ -416,7 +418,7 @@ def test_coarse_nci_recompute_handles_refined_grid():
 
     from xyzrender.cube_surfaces import build_nci_contours, project_cube_surface
     from xyzrender.surfaces import BoundSurface
-    from xyzrender.types import NCIParams, RenderConfig
+    from xyzrender.types import NCIParams, RenderConfig, SurfaceCache
     from xyzrender.utils import RigidTransform
 
     n = 11
@@ -451,7 +453,7 @@ def test_coarse_nci_recompute_handles_refined_grid():
         aux_cube=grad_cube,
         iso_was_explicit=True,
     )
-    cache: dict = {}
+    cache = SurfaceCache()
     project_cube_surface(g, cfg, surf, cache=cache)
     assert cfg.nci_contours is not None
     assert cfg.nci_contours.lobes
@@ -500,7 +502,9 @@ def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
     )
     regions = find_nci_regions(fine.grid_data, fine.steps, isovalue=0.04, mode="high_field")
     assert regions
-    op_cache: dict = {}
+    from xyzrender.types import SurfaceCache
+
+    op_cache = SurfaceCache()
     d1 = _get_nci_worker_data(
         fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
     )
@@ -551,7 +555,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     from xyzrender.contours import cube_corners_ang, cube_frame_bounds, gaussian_blur_2d
     from xyzrender.raycast import _get_isosurface_active_cells
     from xyzrender.surfaces import bind_surface, prime_surface_rotation_bounds, recompute_surface
-    from xyzrender.types import DensParams, MOParams, RenderConfig
+    from xyzrender.types import DensParams, MOParams, RenderConfig, SurfaceCache
 
     mol_mo = load("examples/structures/caffeine_homo.cube")
     mol_d = load("examples/structures/caffeine_dens.cube")
@@ -564,12 +568,12 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
         assert mol.cube_data is not None
         pivot = np.array([d["position"] for _, d in mol.graph.nodes(data=True)], dtype=float).mean(axis=0)
         surf = bind_surface(mol, mol.cube_data, params)
-        cache: dict = {}
+        cache = SurfaceCache()
         recompute_surface(surf, mol.graph, cfg, cache, prime_only=True)
         prime_surface_rotation_bounds((surf,), pivot, (cache,))
-        assert "fixed_bounds" in cache
+        assert cache.fixed_bounds is not None
         _, ac, _, fb = cube_frame_bounds(mol.cube_data, mol.graph, cache, surf.pose)
-        assert fb == cache["fixed_bounds"]
+        assert fb == cache.fixed_bounds
         full_cube_span = 2.0 * float(np.linalg.norm(cube_corners_ang(mol.cube_data) - ac, axis=1).max())
         assert (fb[1] - fb[0]) < 0.7 * full_cube_span
 
@@ -588,7 +592,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
     ref = sliding_window_view(np.pad(ref, ((pad, pad), (0, 0)), mode="edge"), size, axis=0) @ k
     np.testing.assert_allclose(got, ref, atol=1e-6)
 
-    # 3. _get_isosurface_active_cells caches inside an explicit operation dict and skips global caching
+    # 3. _get_isosurface_active_cells caches inside an explicit SurfaceCache and skips global caching
     tmp = CubeData(
         atoms=[("H", (0.0, 0.0, 0.0))],
         origin=np.zeros(3),
@@ -597,7 +601,7 @@ def test_centralized_tight_bounds_fast_blur_and_active_cache():
         grid_data=np.ones((5, 5, 5), dtype=np.float32),
         mo_index=None,
     )
-    op_cache: dict = {}
+    op_cache = SurfaceCache()
     res1 = _get_isosurface_active_cells(tmp, 0.5, cache=op_cache)
     assert res1 is not None
     assert _get_isosurface_active_cells(tmp, 0.5, cache=op_cache) is res1
@@ -615,7 +619,7 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
     from xyzrender.cube_surfaces import ESPSurface, build_mo_contours, prime_mo_cache, project_cube_surface
     from xyzrender.renderer import drawing_scene, scene_bounds
     from xyzrender.surfaces import BoundSurface, resolve_surface_nodes
-    from xyzrender.types import STYLE_SOURCE, MOParams, RenderConfig
+    from xyzrender.types import STYLE_SOURCE, MOParams, RenderConfig, SurfaceCache
     from xyzrender.utils import RigidTransform
 
     # 1. MO cube with step=0.90 Bohr (> 2 * 0.40): must refine once, never crash or drop lobes in project_cube_surface
@@ -648,12 +652,12 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
         cube=cube,
     )
     cfg1 = RenderConfig(auto_orient=False)
-    project_cube_surface(g, cfg1, surf_mo, cache={})
+    project_cube_surface(g, cfg1, surf_mo, cache=SurfaceCache())
     assert cfg1.mo_contours is not None
     assert len(cfg1.mo_contours.lobes) == 2
 
     cfg2 = RenderConfig(auto_orient=False)
-    cache2: dict = {}
+    cache2 = SurfaceCache()
     prime_mo_cache(cube, params.isovalue, cache2)
     project_cube_surface(g, cfg2, surf_mo, cache=cache2)
     assert cfg2.mo_contours is not None
