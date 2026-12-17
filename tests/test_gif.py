@@ -23,7 +23,7 @@ import graphrc
 import networkx as nx
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageSequence
 from xyzgraph import DATA
 from xyzgraph.nci import NCIData
 
@@ -1710,7 +1710,7 @@ def test_gif_shared_surfaces_mmap_and_spawn_parity(tmp_path, monkeypatch):
         render_gif(mo_path, mo=True, gif_rot="y", rot_frames=3, orient=False, canvas_size=120, output=out)
         assert gif._POOL_SHARED_SURFACES.get() is None
         with Image.open(out) as im:
-            return [np.array(im.convert("RGBA")) for i in range(im.n_frames) if im.seek(i) is None]
+            return [np.array(frame.convert("RGBA")) for frame in ImageSequence.Iterator(im)]
 
     for a, b in zip(_frames(10**12, "nommap.gif"), _frames(1024, "mmap.gif"), strict=True):
         np.testing.assert_array_equal(a, b)
