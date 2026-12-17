@@ -42,7 +42,7 @@ from xyzrender.raycast import raycast_cube_isosurface, square_ray_grid
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SurfaceCache
 
 logger = logging.getLogger(__name__)
 
@@ -872,7 +872,7 @@ def project_cavity_surface(
     fixed_bounds: tuple[float, float, float, float] | None = None,
     outline_width: float | None = None,
     outline_color: str = "",
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> MolecularSurface:
     """Project a precomputed :class:`CavityVolume3D` to a pure-vector shaded surface."""
     color = resolve_color(color)

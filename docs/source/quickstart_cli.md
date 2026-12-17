@@ -19,6 +19,7 @@ Specify output path and format with `-o` (extension controls format):
 xyzrender caffeine.xyz -o render.svg
 xyzrender caffeine.xyz -o render.png
 xyzrender caffeine.xyz -o render.pdf
+xyzrender caffeine.xyz -o render.tiff
 ```
 
 From QM output (ORCA, Gaussian, Q-Chem — auto-detected from content):

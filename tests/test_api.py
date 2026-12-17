@@ -4,23 +4,68 @@ Overlays and style params are tested in combinations where possible to
 minimise the number of full render calls.
 """
 
+import copy
+import inspect
+import json
 import re
 import subprocess
 import sys
+import tracemalloc
+from dataclasses import fields
+from io import StringIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 import networkx as nx
+import numpy as np
 import pytest
+from xyzgraph.nci import NCIData
 
-from xyzrender import appearance, build_config, load, measure, render, renderer
-from xyzrender.api import Molecule, SVGResult
-from xyzrender.appearance import _stereocenter_hydrogens
-from xyzrender.selectors import original_index_map
-from xyzrender.types import ATOM_APPEARANCE, RenderConfig
-
-STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
-
+from tests.conftest import STRUCTURES, make_graph
+from xyzrender import align, api, appearance, build_config, load, measure, readers, render, render_gif, renderer
+from xyzrender import config as cfg_mod
+from xyzrender.align import _greedy_nn
+from xyzrender.annotations import AtomValueLabel, check_atom, parse_annotations
+from xyzrender.api import EnsembleFrames, Molecule, SVGResult, _prepare_source_style
+from xyzrender.appearance import _stereocenter_hydrogens, bind_appearance, capture_hydrogen_visibility
+from xyzrender.bond_rules import apply_bond_rules
+from xyzrender.cmap import bond_color_hex
+from xyzrender.config import _merge_onto_default, load_config
+from xyzrender.diffuse import diffuse_frames
+from xyzrender.hull import resolve_hull_rings
+from xyzrender.inputs import parse_qe_input
+from xyzrender.interlock import compute_interlock_polygons
+from xyzrender.mcs import _ring_seeds
+from xyzrender.measure import all_bond_angles, print_measurements
+from xyzrender.nci_filter import _filter_nci_types, resolve_nci_types
+from xyzrender.overlay import align as overlay_align
+from xyzrender.pore import _build_metal_net, _CoarseResult
+from xyzrender.scene import (
+    CellOptions,
+    HullOptions,
+    ProteinOptions,
+    StyleOptions,
+    SurfaceOptions,
+    _apply_cell_config,
+    _filter_molecule_atoms,
+    _resolve_atom_opacity,
+    _resolve_bond_cmap,
+    _resolve_ensemble_colors,
+    resolve_source_indices,
+)
+from xyzrender.selectors import original_index_map, resolve_atom_indices
+from xyzrender.types import (
+    ATOM_APPEARANCE,
+    BOND_APPEARANCE,
+    CellData,
+    ElementStyle,
+    RenderConfig,
+    SceneState,
+    StyleRegion,
+    VectorArrow,
+)
 
 # ---------------------------------------------------------------------------
 # load()
@@ -43,17 +88,12 @@ def test_load_cube_sets_cube_data(caplog, ts_detect):
     assert ("ts_detect has no effect on cube input" in caplog.text) is ts_detect
 
 
-def test_load_cell_sets_cell_data():
-    mol = load(STRUCTURES / "caffeine_cell.xyz", cell=True)
-    assert mol.cell_data is not None
-    assert mol.cell_data.lattice.shape == (3, 3)
+def test_load_cell_sets_cell_data(caffeine_cell):
+    assert caffeine_cell.cell_data is not None
+    assert caffeine_cell.cell_data.lattice.shape == (3, 3)
 
 
 def test_load_stream_retains_state_cell_and_first_frame_boundary(tmp_path):
-    from io import StringIO
-
-    import numpy as np
-
     text = '1\nLattice="10 0 0 0 10 0 0 0 10" Origin="1 2 3" charge=-1 multiplicity=1\nCl 1.2 2.3 3.4\n'
     stream = StringIO("skip this prefix\n" + text + "malformed unused frame\n")
     stream.readline()
@@ -106,10 +146,6 @@ def test_load_nci_detect_filters_by_group():
 
 
 def test_nci_type_groups_and_exact_names_resolve_distinctly():
-    from xyzgraph.nci import NCIData
-
-    from xyzrender.nci_filter import _filter_nci_types, resolve_nci_types
-
     assert resolve_nci_types("hbond") == {"hbond"}
     assert resolve_nci_types("HB") == {"hbond", "hbond_bifurcated", "hb_pi"}
     assert resolve_nci_types("pi") == {
@@ -134,10 +170,6 @@ def test_nci_type_groups_and_exact_names_resolve_distinctly():
 
 
 def test_nci_type_selection_rejects_unknown_names():
-    from io import StringIO
-
-    from xyzrender.nci_filter import resolve_nci_types
-
     with pytest.raises(ValueError, match="Unknown NCI type or group 'dispersion'"):
         resolve_nci_types("dispersion")
 
@@ -152,7 +184,7 @@ def test_render_detect_nci_filters_without_mutating_molecule():
     original_nodes = mol.graph.number_of_nodes()
     original_edges = mol.graph.number_of_edges()
 
-    svg = str(render(mol, detect_nci=["hb"], orient=False))
+    svg = str(render(mol, nci=["hb"], orient=False))
 
     assert "stroke-dasharray" in svg
     assert mol.graph.number_of_nodes() == original_nodes
@@ -164,15 +196,13 @@ def test_render_refilters_previously_detected_ncis():
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=True)
     original_nci_types = {data["nci_type"] for *_edge, data in mol.graph.edges(data=True) if data.get("NCI")}
 
-    svg = str(render(mol, detect_nci=["hb"], orient=False))
+    svg = str(render(mol, nci=["hb"], orient=False))
 
     assert "stroke-dasharray" in svg
     assert {data["nci_type"] for *_edge, data in mol.graph.edges(data=True) if data.get("NCI")} == original_nci_types
 
 
 def test_render_can_change_a_previous_nci_selection():
-    from unittest.mock import patch
-
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=["hb"])
     original_rings = {frozenset(ring) for ring in mol.graph.graph["aromatic_rings"]}
 
@@ -180,7 +210,7 @@ def test_render_can_change_a_previous_nci_selection():
         patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
         patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
     ):
-        render(mol, detect_nci=["pi"], exclude="2", orient=False)
+        render(mol, nci=["pi"], exclude="2", orient=False)
 
     rendered_graph = drawing.call_args.args[0]
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
@@ -226,8 +256,6 @@ def test_load_cjson_mol_frame(tmp_path):
 
 
 def test_svgresult_str(caffeine, tmp_path):
-    from xml.etree import ElementTree as ET
-
     result = render(caffeine, orient=False)
     assert isinstance(result, SVGResult)
     svg = str(result)
@@ -279,32 +307,21 @@ def test_render_path_and_output_admission(tmp_path, monkeypatch):
 
 
 def _linear_test_molecule() -> Molecule:
-    g = nx.Graph()
-    atoms = [
-        ("C", (0.0, 0.0, 0.0)),
-        ("O", (1.2, 0.0, 0.0)),
-        ("N", (2.4, 0.0, 0.0)),
-        ("Na", (0.0, 20.0, 0.0)),
-    ]
-    for i, (sym, pos) in enumerate(atoms):
-        g.add_node(i, symbol=sym, position=pos)
-    g.add_edge(0, 1, bond_order=1)
-    g.add_edge(1, 2, bond_order=1)
+    g = make_graph(
+        [("C", (0.0, 0.0, 0.0)), ("O", (1.2, 0.0, 0.0)), ("N", (2.4, 0.0, 0.0)), ("Na", (0.0, 20.0, 0.0))],
+        [(0, 1), (1, 2)],
+    )
     return Molecule(g)
 
 
 def test_render_exclude_removes_atoms_and_incident_bonds():
-    mol = _linear_test_molecule()
-    svg = str(render(mol, exclude="2", orient=False, gradient=False))
-
+    svg = str(render(_linear_test_molecule(), exclude="2", orient=False, gradient=False))
     assert svg.count("<circle ") == 3
     assert "<line " not in svg
 
 
 def test_render_only_keeps_atoms_and_intra_bonds():
-    mol = _linear_test_molecule()
-    svg = str(render(mol, only="1-3", orient=False, gradient=False))
-
+    svg = str(render(_linear_test_molecule(), only="1-3", orient=False, gradient=False))
     assert svg.count("<circle ") == 3
     assert svg.count("<line ") == 2
 
@@ -312,14 +329,6 @@ def test_render_only_keeps_atoms_and_intra_bonds():
 @pytest.mark.parametrize("animated", [False, True])
 @pytest.mark.parametrize("source_kind", ["path", "model", "filtered", "ensemble", "filtered_ensemble"])
 def test_render_unwrap_preserves_full_scaffold_chemistry(tmp_path, monkeypatch, animated, source_kind):
-    import copy
-    from unittest.mock import patch
-
-    import numpy as np
-
-    from xyzrender import readers, render_gif
-    from xyzrender.scene import _filter_molecule_atoms
-
     path = tmp_path / "wrapped_water.xyz"
     path.write_text('3\nLattice="10 0 0 0 10 0 0 0 10"\nO .2 .2 .2\nH 9.24 .2 .2\nH .2 1.16 .2\n' * 2)
     ensemble = source_kind in {"ensemble", "filtered_ensemble"}
@@ -407,9 +416,6 @@ def test_render_unwrap_preserves_full_scaffold_chemistry(tmp_path, monkeypatch, 
 
 
 def test_filtered_graph_selectors_use_original_indices():
-    from xyzrender.scene import _filter_molecule_atoms
-    from xyzrender.selectors import resolve_atom_indices
-
     filtered = _filter_molecule_atoms(_linear_test_molecule(), only="2-3")
 
     assert list(filtered.graph.nodes()) == [0, 1]
@@ -418,29 +424,17 @@ def test_filtered_graph_selectors_use_original_indices():
 
 
 def test_filtered_annotations_use_original_indices():
-    from xyzrender.annotations import AtomValueLabel, parse_annotations
-    from xyzrender.scene import _filter_molecule_atoms
-
     filtered = _filter_molecule_atoms(_linear_test_molecule(), only="2-3")
-
-    annotations = parse_annotations([["2", "mark"]], None, filtered.graph)
-
-    assert annotations == [AtomValueLabel(0, "mark")]
+    assert parse_annotations([["2", "mark"]], None, filtered.graph) == [AtomValueLabel(0, "mark")]
 
 
 def test_filtered_annotations_reject_excluded_original_index():
-    from xyzrender.annotations import parse_annotations
-    from xyzrender.scene import _filter_molecule_atoms
-
     filtered = _filter_molecule_atoms(_linear_test_molecule(), exclude="2")
-
     with pytest.raises(ValueError, match="may have been excluded"):
         parse_annotations([["2", "mark"]], None, filtered.graph)
 
 
 def test_filter_then_highlight_list_uses_original_indices():
-    from unittest.mock import patch
-
     with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as paint:
         svg = str(
             render(
@@ -465,10 +459,7 @@ def test_filter_then_highlight_list_uses_original_indices():
 
 
 def test_auto_orient_runs_after_atom_filter(monkeypatch):
-    from xyzrender import align
-
     seen_shapes = []
-
     original = align.pca_transform
 
     def record_pca_fit(pos, *args, **kwargs):
@@ -476,48 +467,36 @@ def test_auto_orient_runs_after_atom_filter(monkeypatch):
         return original(pos, *args, **kwargs)
 
     monkeypatch.setattr(align, "pca_transform", record_pca_fit)
-
     render(_linear_test_molecule(), only="1-3")
-
     assert seen_shapes == [(3, 3)]
 
 
 def test_filter_preserves_cell_data_for_periodic():
-    from xyzrender.scene import _filter_molecule_atoms
-
     mol = load(STRUCTURES / "caffeine_cell.xyz", vibration_mode=0)
     assert mol.cell_data is not None
 
     filtered = _filter_molecule_atoms(mol, only="C,N")
 
     assert filtered.cell_data is not None
-    # cell_data is deep-copied, not aliased
     assert filtered.cell_data is not mol.cell_data
     assert filtered.graph is not mol.graph
     assert filtered._input is mol._input
     assert mol._vibration is not None
     assert filtered._vibration is mol._vibration
     assert filtered._source().atoms == mol._source().atoms
-    # Only C and N survived
-    syms = {filtered.graph.nodes[n]["symbol"] for n in filtered.graph.nodes()}
-    assert syms == {"C", "N"}
+    assert {filtered.graph.nodes[n]["symbol"] for n in filtered.graph.nodes()} == {"C", "N"}
 
 
-def test_render_periodic_with_only_filter(tmp_path):
-    mol = load(STRUCTURES / "caffeine_cell.xyz")
-    result = render(mol, only="C,N", orient=False, output=tmp_path / "cell_only.svg")
+def test_render_periodic_with_only_filter(caffeine_cell, tmp_path):
+    result = render(caffeine_cell, only="C,N", orient=False, output=tmp_path / "cell_only.svg")
     assert isinstance(result, SVGResult)
-    svg = (tmp_path / "cell_only.svg").read_text()
-    # Cell box edges still drawn for the filtered render
-    assert 'class="cell-edge"' in svg
+    assert 'class="cell-edge"' in (tmp_path / "cell_only.svg").read_text()
 
 
-def test_render_periodic_filter_then_supercell_replicates():
-    mol = load(STRUCTURES / "caffeine_cell.xyz")
-    unit = str(render(mol, only="C,N", orient=False))
-    super_2x = str(render(mol, only="C,N", supercell=(2, 1, 1), orient=False))
+def test_render_periodic_filter_then_supercell_replicates(caffeine_cell):
+    unit = str(render(caffeine_cell, only="C,N", orient=False))
+    super_2x = str(render(caffeine_cell, only="C,N", supercell=(2, 1, 1), orient=False))
 
-    # Supercell render must have more rendered atoms than the unit cell render
     assert super_2x.count("<circle ") > unit.count("<circle ")
     assert 'class="cell-edge"' in super_2x
 
@@ -529,8 +508,6 @@ def test_render_periodic_filter_then_supercell_replicates():
 
 def test_render_ts_and_nci_bonds(caffeine):
     """1-indexed ts_bonds and nci_bonds are accepted and produce valid SVG."""
-    from unittest.mock import patch
-
     with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as paint:
         result = render(caffeine, ts_bonds=[(5, 1), (1, 5), (5, 1)], nci_bonds=[(2, 7)], orient=False)
     cfg = paint.call_args.args[0].config
@@ -551,10 +528,6 @@ def test_render_vdw_all(ethanol):
 
 
 def test_render_vdw_specific(ethanol):
-    from unittest.mock import patch
-
-    from xyzrender import renderer
-
     definition = {"vdw_indices": [2], "colors": {"O": "teal"}}
     with patch.object(renderer, "_paint_svg", wraps=renderer._paint_svg) as painter:
         result = render(ethanol, config=definition, vdw=[1, 3], exclude="2", orient=False)
@@ -573,56 +546,52 @@ def test_render_vdw_specific(ethanol):
 def test_render_idx(caffeine):
     """Index label modes: bool, 's', 'n', 'sn'."""
     for mode in (True, "s", "n", "sn"):
-        svg = str(render(caffeine, idx=mode, orient=False))
-        assert svg.startswith("<svg")
+        assert str(render(caffeine, idx=mode, orient=False)).startswith("<svg")
 
 
-def test_render_atom_cmap_with_range(caffeine):
+@pytest.mark.parametrize(
+    ("extra_kwargs", "expected_tokens"),
+    [
+        ({}, ["<svg"]),
+        ({"cmap_palette": "coolwarm", "cbar": True}, ["#b40426", "#3b4cc0"]),
+    ],
+    ids=["default-palette", "coolwarm-cbar"],
+)
+def test_render_atom_cmap(caffeine, extra_kwargs, expected_tokens):
     n = caffeine.graph.number_of_nodes()
     cmap = {i + 1: float(i) / n for i in range(n)}
-    result = render(caffeine, cmap=cmap, cmap_range=(0.0, 1.0), orient=False)
-    assert str(result).startswith("<svg")
+    svg = str(render(caffeine, cmap=cmap, cmap_range=(0.0, 1.0), orient=False, **extra_kwargs))
+    assert svg.startswith("<svg")
+    for token in expected_tokens:
+        assert token in svg
 
 
-def test_render_atom_cmap_with_non_default_palette(caffeine):
-    n = caffeine.graph.number_of_nodes()
-    cmap = {i + 1: float(i) / n for i in range(n)}
-    svg = str(render(caffeine, cmap=cmap, cmap_range=(0.0, 1.0), cmap_palette="coolwarm", cbar=True, orient=False))
-    assert "#b40426" in svg
-    assert "#3b4cc0" in svg
-
-
-def test_render_bond_cmap(ethanol):
-    from xyzrender.cmap import bond_color_hex
-
+@pytest.mark.parametrize(
+    ("bond_cmap", "extra_kwargs", "check_cbar"),
+    [
+        ({(2, 3): 0.0, (1, 2): 1.0}, {"fog": False}, False),
+        ({(2, 3): 1.0}, {"cbar": True}, True),
+    ],
+    ids=["colors", "colorbar"],
+)
+def test_render_bond_cmap(ethanol, bond_cmap, extra_kwargs, check_cbar):
     vmin, vmax = 0.0, 1.0
     svg = str(
         render(
             ethanol,
-            bond_cmap={(2, 3): vmin, (1, 2): vmax},
+            bond_cmap=bond_cmap,
             cmap_range=(vmin, vmax),
             cmap_palette="coolwarm",
-            fog=False,
             orient=False,
+            **extra_kwargs,
         )
     )
     assert svg.startswith("<svg")
-    assert bond_color_hex(vmin, "coolwarm", vmin, vmax) in svg
-    assert bond_color_hex(vmax, "coolwarm", vmin, vmax) in svg
-
-
-def test_render_bond_cmap_with_colorbar(ethanol):
-    svg = str(
-        render(
-            ethanol,
-            bond_cmap={(2, 3): 1.0},
-            cmap_range=(0.0, 1.0),
-            cmap_palette="coolwarm",
-            cbar=True,
-            orient=False,
-        )
-    )
-    assert "linearGradient" in svg or "stop-color" in svg
+    if check_cbar:
+        assert "linearGradient" in svg or "stop-color" in svg
+    else:
+        assert bond_color_hex(vmin, "coolwarm", vmin, vmax) in svg
+        assert bond_color_hex(vmax, "coolwarm", vmin, vmax) in svg
 
 
 @pytest.mark.parametrize("from_file", [False, True])
@@ -630,7 +599,7 @@ def test_render_missing_bond_cmap_does_not_mutate_input(ethanol, tmp_path, from_
     mol = ethanol.copy()
     i, j = next((i, j) for i in mol.graph for j in mol.graph if i < j and not mol.graph.has_edge(i, j))
     original_edges = set(mol.graph.edges)
-    values = {(i + 1, j + 1): 0.5}
+    values: Any = {(i + 1, j + 1): 0.5}
     if from_file:
         values = tmp_path / "bonds.txt"
         values.write_text(f"{i + 1} {j + 1} 0.5\n")
@@ -651,7 +620,7 @@ def test_render_bond_cmap_rejects_self_pair_without_mutation(ethanol):
 
 @pytest.mark.parametrize("from_file", [False, True])
 def test_bond_cmap_keeps_original_atom_numbers_after_filtering(ethanol, tmp_path, monkeypatch, from_file):
-    values = {(2, 3): 0.5}
+    values: Any = {(2, 3): 0.5}
     if from_file:
         values = tmp_path / "bonds.txt"
         values.write_text("2 3 0.5\n")
@@ -668,11 +637,9 @@ def test_bond_cmap_keeps_original_atom_numbers_after_filtering(ethanol, tmp_path
 
 @pytest.mark.parametrize("from_file", [False, True])
 def test_resolve_bond_cmap_is_topology_readonly(ethanol, tmp_path, from_file):
-    from xyzrender.scene import _resolve_bond_cmap
-
     graph = ethanol.graph.copy()
     assert not graph.has_edge(2, 3)
-    values = {(3, 4): 0.5}
+    values: Any = {(3, 4): 0.5}
     if from_file:
         values = tmp_path / "bonds.txt"
         values.write_text("3 4 0.5\n")
@@ -689,7 +656,6 @@ def test_resolve_bond_cmap_is_topology_readonly(ethanol, tmp_path, from_file):
 def test_render_hy_flags(caffeine):
     svg_all = str(render(caffeine, hy=True, orient=False))
     svg_none = str(render(caffeine, no_hy=True, orient=False))
-    # Show-all should produce more atoms than hide-all
     assert svg_all.count("<circle") > svg_none.count("<circle")
     h = next(node for node, data in caffeine.graph.nodes(data=True) if data["symbol"] == "H")
     conflict = str(render(caffeine, config=build_config("default"), hy=[h + 1], no_hy=True, orient=False))
@@ -697,18 +663,12 @@ def test_render_hy_flags(caffeine):
 
 
 def test_render_hy_specific(caffeine):
-    # Just must not raise
     render(caffeine, hy=[1], orient=False)
 
 
-def test_render_no_hy_keeps_h_in_manual_nci_bond(caffeine):
-    """A C-H referenced by a manual NCI bond must stay visible under --no-hy.
-
-    Manual nci_bonds live on cfg only (not in the graph), so without the
-    auto-show carve-out the renderer would hide the H and leave the dotted
-    bond pointing to nothing.
-    """
-    # Find a C-H hydrogen and an O/N partner
+@pytest.mark.parametrize("kwarg", ["nci_bonds", "ts_bonds"])
+def test_render_no_hy_keeps_h_in_manual_bond(caffeine, kwarg):
+    """A C-H referenced by a manual NCI or TS bond must stay visible under --no-hy."""
     h_idx = next(
         n
         for n in caffeine.graph.nodes()
@@ -718,49 +678,29 @@ def test_render_no_hy_keeps_h_in_manual_nci_bond(caffeine):
     heavy_idx = next(n for n in caffeine.graph.nodes() if caffeine.graph.nodes[n]["symbol"] in ("O", "N"))
 
     n_no_hy = str(render(caffeine, no_hy=True, orient=False)).count("<circle")
-    n_with_nci = str(render(caffeine, no_hy=True, nci_bonds=[(h_idx + 1, heavy_idx + 1)], orient=False)).count(
-        "<circle"
-    )
-    assert n_with_nci == n_no_hy + 1
-
-
-def test_render_no_hy_keeps_h_in_manual_ts_bond(caffeine):
-    """Same auto-show carve-out applies to manual ts_bonds."""
-    h_idx = next(
-        n
-        for n in caffeine.graph.nodes()
-        if caffeine.graph.nodes[n]["symbol"] == "H"
-        and all(caffeine.graph.nodes[m]["symbol"] == "C" for m in caffeine.graph.neighbors(n))
-    )
-    heavy_idx = next(n for n in caffeine.graph.nodes() if caffeine.graph.nodes[n]["symbol"] in ("O", "N"))
-
-    n_no_hy = str(render(caffeine, no_hy=True, orient=False)).count("<circle")
-    n_with_ts = str(render(caffeine, no_hy=True, ts_bonds=[(h_idx + 1, heavy_idx + 1)], orient=False)).count("<circle")
-    assert n_with_ts == n_no_hy + 1
+    pair = [(h_idx + 1, heavy_idx + 1)]
+    n_with_bond = str(
+        render(
+            caffeine,
+            no_hy=True,
+            orient=False,
+            nci_bonds=pair if kwarg == "nci_bonds" else None,
+            ts_bonds=pair if kwarg == "ts_bonds" else None,
+        )
+    ).count("<circle")
+    assert n_with_bond == n_no_hy + 1
 
 
 def _tetrahedral_carbon_graph(substituents: tuple[str, str, str, str]) -> nx.Graph:
     """Build a tetrahedral carbon with the given substituent symbols."""
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    positions = [
-        (1.0, 1.0, 1.0),
-        (1.0, -1.0, -1.0),
-        (-1.0, 1.0, -1.0),
-        (-1.0, -1.0, 1.0),
-    ]
-    for index, (symbol, position) in enumerate(zip(substituents, positions, strict=True), start=1):
-        graph.add_node(index, symbol=symbol, position=position)
-        graph.add_edge(0, index, bond_order=1.0)
-    return graph
+    positions = [(1.0, 1.0, 1.0), (1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, 1.0)]
+    atoms = [("C", (0.0, 0.0, 0.0)), *zip(substituents, positions, strict=True)]
+    return make_graph(atoms, [(0, i) for i in range(1, 5)])
 
 
 def test_stereocenter_hydrogens():
-    stereogenic = _tetrahedral_carbon_graph(("H", "F", "Cl", "Br"))
-    non_stereogenic = _tetrahedral_carbon_graph(("H", "F", "F", "Br"))
-
-    assert _stereocenter_hydrogens(stereogenic) == {1}
-    assert _stereocenter_hydrogens(non_stereogenic) == set()
+    assert _stereocenter_hydrogens(_tetrahedral_carbon_graph(("H", "F", "Cl", "Br"))) == {1}
+    assert _stereocenter_hydrogens(_tetrahedral_carbon_graph(("H", "F", "F", "Br"))) == set()
 
 
 def test_render_wires_stereocenter_hydrogens(monkeypatch):
@@ -772,7 +712,6 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
         return {1}
 
     monkeypatch.setattr(appearance, "_stereocenter_hydrogens", track_call)
-
     render(Molecule(graph), no_hy=True, orient=False, gradient=False)
 
     assert len(calls) == 1
@@ -784,19 +723,12 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_render_preset_flat(caffeine):
-    result = render(caffeine, config="flat", orient=False)
-    assert str(result).startswith("<svg")
-
-
-def test_render_preset_paton(caffeine):
-    result = render(caffeine, config="paton", orient=False)
-    assert str(result).startswith("<svg")
+@pytest.mark.parametrize("preset", ["flat", "paton"])
+def test_render_preset_smoke(caffeine, preset):
+    assert str(render(caffeine, config=preset, orient=False)).startswith("<svg")
 
 
 def test_render_preset_graph(caffeine):
-    import re
-
     svg = str(render(caffeine, config="graph", orient=False))
     assert svg.startswith("<svg")
     assert 'stroke="#202124"' in svg
@@ -821,32 +753,27 @@ def test_render_preset_graph_no_wash(caffeine):
     assert 'fill="#202124"' in svg
 
 
-def test_render_ts_bond_color_integration():
-    import networkx as nx
-
-    g = nx.Graph()
-    g.add_node(0, symbol="*", position=[0.0, 0.0, 0.0])
-    g.add_node(1, symbol="*", position=[1.2, 0.0, 0.0])
-    g.add_edge(0, 1, bond_order=1.0)
-    mol = Molecule(graph=g)
-    svg = str(render(mol, ts_bonds=[(1, 2)], ts_color="cyan", fog=False, gradient=False, orient=False))
+@pytest.mark.parametrize(
+    ("kind", "color_name", "expected_hex"),
+    [("ts", "cyan", "#00ffff"), ("nci", "magenta", "#ff00ff")],
+)
+def test_render_special_bond_color_integration(kind, color_name, expected_hex):
+    g = make_graph([("*", (0.0, 0.0, 0.0)), ("*", (1.2, 0.0, 0.0))], [(0, 1)])
+    svg = str(
+        render(
+            Molecule(graph=g),
+            fog=False,
+            gradient=False,
+            orient=False,
+            ts_bonds=[(1, 2)] if kind == "ts" else None,
+            ts_color=color_name if kind == "ts" else None,
+            nci_bonds=[(1, 2)] if kind == "nci" else None,
+            nci_color=color_name if kind == "nci" else None,
+        )
+    )
     dashed = [line for line in svg.split("\n") if "stroke-dasharray" in line and "<line" in line]
     assert len(dashed) > 0
-    assert any("#00ffff" in line for line in dashed)
-
-
-def test_render_nci_bond_color_integration():
-    import networkx as nx
-
-    g = nx.Graph()
-    g.add_node(0, symbol="*", position=[0.0, 0.0, 0.0])
-    g.add_node(1, symbol="*", position=[1.2, 0.0, 0.0])
-    g.add_edge(0, 1, bond_order=1.0)
-    mol = Molecule(graph=g)
-    svg = str(render(mol, nci_bonds=[(1, 2)], nci_color="magenta", fog=False, gradient=False, orient=False))
-    dotted = [line for line in svg.split("\n") if "stroke-dasharray" in line and "<line" in line]
-    assert len(dotted) > 0
-    assert any("#ff00ff" in line for line in dotted)
+    assert any(expected_hex in line for line in dashed)
 
 
 # ---------------------------------------------------------------------------
@@ -856,8 +783,6 @@ def test_render_nci_bond_color_integration():
 
 def test_render_prebuilt_config_reuse(caffeine, ethanol):
     """Explicit style overrides affect output without changing the reusable base."""
-    from xml.etree import ElementTree as ET
-
     cfg = build_config("flat", atom_scale=1.3, gradient=False)
     for base in ("flat", cfg):
         result = render(caffeine, config=base, atom_scale=1.3, canvas_size=320, gradient=True, background="ivory")
@@ -885,43 +810,25 @@ def test_render_prebuilt_config_reuse(caffeine, ethanol):
 
 @pytest.mark.parametrize("animated", [False, True])
 @pytest.mark.parametrize("vector_input", ["config", "argument"])
-def test_preparation_preserves_caller_regions_and_vectors(animated, vector_input, tmp_path):
+def test_preparation_preserves_caller_regions_and_vectors(caffeine_cell, animated, vector_input, tmp_path):
     """Both API paths own the state that region binding and HKL orientation write."""
-    import numpy as np
-
-    from xyzrender import render_gif
-    from xyzrender.types import VectorArrow
-
-    mol = load(STRUCTURES / "caffeine_cell.xyz")
     cfg = build_config("flat")
     arrow = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.zeros(3))
     cfg.vectors = [arrow] if vector_input == "config" else []
     vector = [arrow] if vector_input == "argument" else None
+    common: dict[str, Any] = {
+        "config": cfg,
+        "vector": vector,
+        "axis": "110",
+        "axes": False,
+        "ghosts": False,
+        "orient": False,
+        "regions": [("1-3", "flat")],
+    }
     if animated:
-        render_gif(
-            mol,
-            gif_rot="y",
-            rot_frames=2,
-            output=tmp_path / "owned.gif",
-            config=cfg,
-            vector=vector,
-            axis="110",
-            axes=False,
-            ghosts=False,
-            orient=False,
-            regions=[("1-3", "flat")],
-        )
+        render_gif(caffeine_cell, gif_rot="y", rot_frames=2, output=tmp_path / "owned.gif", **common)
     else:
-        render(
-            mol,
-            config=cfg,
-            vector=vector,
-            axis="110",
-            axes=False,
-            ghosts=False,
-            orient=False,
-            regions=[("1-3", "flat")],
-        )
+        render(caffeine_cell, **common)
     assert cfg.style_regions == []
     assert len(cfg.vectors) == (1 if vector_input == "config" else 0)
     assert np.array_equal(arrow.vector, [1.0, 0.0, 0.0])
@@ -931,14 +838,10 @@ def test_preparation_preserves_caller_regions_and_vectors(animated, vector_input
 @pytest.mark.parametrize("decorated", [False, True])
 def test_source_style_uses_covalent_ligands(decorated):
     """Preloaded NCI decoration must not change source-domain ligand selection."""
-    from xyzrender.api import _prepare_source_style
-
-    graph = nx.Graph()
-    for node, symbol in enumerate(("Fe", "N", "O")):
-        graph.add_node(node, symbol=symbol, position=(float(node), 0.0, 0.0))
-    graph.add_edges_from([(0, 1), (1, 2)])
+    edges: list[tuple[Any, ...]] = [(0, 1), (1, 2)]
     if decorated:
-        graph.add_edge(0, 2, NCI=True)
+        edges.append((0, 2, {"NCI": True}))
+    graph = make_graph([("Fe", (0.0, 0.0, 0.0)), ("N", (1.0, 0.0, 0.0)), ("O", (2.0, 0.0, 0.0))], edges)
     cfg = _prepare_source_style("flat", Molecule(graph), highlight="L", glow="L", regions=[("L", "flat")])
     assert cfg.highlight_groups[0].indices == [1]
     assert cfg.glow_indices == [1]
@@ -946,13 +849,9 @@ def test_source_style_uses_covalent_ligands(decorated):
     assert graph.has_edge(0, 2) == decorated
 
 
-def test_periodic_constraints_cover_region_styles():
-    from xyzrender.api import _prepare_source_style
-    from xyzrender.types import RenderConfig, StyleRegion
-
-    molecule = load(STRUCTURES / "caffeine_cell.xyz")
+def test_periodic_constraints_cover_region_styles(caffeine_cell):
     base = RenderConfig(style_regions=[StyleRegion([0, 1], RenderConfig(bond_orders=True))])
-    cfg = _prepare_source_style(base, molecule, bo=True)
+    cfg = _prepare_source_style(base, caffeine_cell, bo=True)
     assert cfg.bond_orders is False
     assert all(region.config.bond_orders is False for region in cfg.style_regions)
     assert base.bond_orders is True
@@ -965,10 +864,6 @@ def test_periodic_constraints_cover_region_styles():
 
 
 def test_render_inline_labels(tmp_path):
-    from unittest.mock import patch
-
-    from xyzrender import renderer
-
     source = tmp_path / "two.xyz"
     source.write_text(((STRUCTURES / "asparagine.xyz").read_text().rstrip() + "\n") * 2)
     mol = load(source, ensemble=True, auto_align=False)
@@ -983,11 +878,7 @@ def test_render_inline_labels(tmp_path):
 
 
 def test_render_label_file():
-    result = render(
-        STRUCTURES / "sn2.out",
-        label_file=str(STRUCTURES / "sn2_label.txt"),
-        orient=False,
-    )
+    result = render(STRUCTURES / "sn2.out", label_file=str(STRUCTURES / "sn2_label.txt"), orient=False)
     assert str(result).startswith("<svg")
 
 
@@ -997,11 +888,8 @@ def test_render_label_file():
 
 
 def test_measure_all_keys(capsys):
-    from xyzrender.measure import print_measurements
-
     graph = nx.Graph()
-    positions = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)]
-    for node, position in zip([2, 4, 7, 9], positions, strict=True):
+    for node, position in zip([2, 4, 7, 9], [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)], strict=True):
         graph.add_node(node, symbol="C", position=position)
     graph.add_edges_from([(2, 4), (4, 7), (7, 9)])
     data = measure(Molecule(graph=graph))
@@ -1075,98 +963,52 @@ def test_render_fog_without_gradient_uses_circles(ethanol):
 
 
 # ---------------------------------------------------------------------------
-# render() — remaining style params
+# render() — remaining style params & smoke renders
 # ---------------------------------------------------------------------------
 
 
-def test_render_background(ethanol):
-    svg = str(render(ethanol, background="#ff0000", orient=False))
-    assert "#ff0000" in svg
-
-
 def test_render_bond_orders_off(caffeine):
-    svg = str(render(caffeine, bo=False, orient=False))
-    assert "<svg" in svg
+    assert "<svg" in str(render(caffeine, bo=False, orient=False))
 
 
 def test_render_color_overrides_via_prebuilt_config(ethanol):
     """color_overrides is set on a pre-built config then passed to render()."""
     cfg = build_config("flat")  # no gradient so color appears on atoms directly
     cfg.color_overrides = {"O": "#00ff00"}
-    svg = str(render(ethanol, config=cfg, orient=False))
-    assert "#00ff00" in svg
+    assert "#00ff00" in str(render(ethanol, config=cfg, orient=False))
 
 
-# ---------------------------------------------------------------------------
-# render() — various molecules
-# ---------------------------------------------------------------------------
-
-
-def test_render_benzene():
-    """Aromatic molecule renders without error."""
-    svg = str(render(STRUCTURES / "benzene.xyz", bo=True, hy=True, orient=False))
-    assert "<line" in svg
-
-
-def test_render_asparagine():
-    svg = str(render(STRUCTURES / "asparagine.xyz", orient=False))
+@pytest.mark.parametrize(
+    ("filename", "kwargs", "expected", "requires"),
+    [
+        ("benzene.xyz", {"bo": True, "hy": True}, "<line", None),
+        ("asparagine.xyz", {}, "<svg", None),
+        ("water_mol2.mol2", {}, "<circle", None),
+        ("ala_phe_ala.pdb", {}, "<circle", None),
+        ("caffeine_sdf.sdf", {}, "<circle", "rdkit"),
+    ],
+    ids=["benzene", "asparagine", "mol2", "pdb", "sdf"],
+)
+def test_render_structure_smoke(filename, kwargs, expected, requires):
+    if requires is not None:
+        pytest.importorskip(requires, reason=f"{requires} required")
+    svg = str(render(STRUCTURES / filename, orient=False, **kwargs))
     assert svg.startswith("<svg")
-
-
-# ---------------------------------------------------------------------------
-# render() — format files (end-to-end load + render)
-# ---------------------------------------------------------------------------
-
-
-def test_render_mol2():
-    svg = str(render(STRUCTURES / "water_mol2.mol2", orient=False))
-    assert svg.startswith("<svg")
-    assert "<circle" in svg
-
-
-def test_render_pdb():
-    svg = str(render(STRUCTURES / "ala_phe_ala.pdb", orient=False))
-    assert svg.startswith("<svg")
-    assert "<circle" in svg
-
-
-def test_render_sdf():
-    pytest.importorskip("rdkit", reason="rdkit required")
-    svg = str(render(STRUCTURES / "caffeine_sdf.sdf", orient=False))
-    assert svg.startswith("<svg")
-    assert "<circle" in svg
+    assert expected in svg
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning:ase")
 def test_render_cif_with_cell_data():
     pytest.importorskip("ase", reason="ase required")
     mol = load(STRUCTURES / "caffeine_cif.cif")
-    from xyzrender.types import CellData
-
     assert isinstance(mol.cell_data, CellData)
-    svg = str(render(mol, orient=False))
-    assert svg.startswith("<svg")
+    assert str(render(mol, orient=False)).startswith("<svg")
 
 
 def test_atom_opacity_affects_atom_not_bonds(caffeine):
     """Per-atom fill opacity renders on the atom circle without dimming adjacent bonds."""
-    import re
-
-    # API uses 1-indexed keys; 1 and 2 are the first two atoms (bonded in caffeine).
-    svg = str(
-        render(
-            caffeine,
-            atom_opacity={1: 0.3},
-            orient=False,
-            gradient=False,
-            fog=False,
-            bo=False,
-        )
-    )
-    # At least one atom circle carries opacity="0.30".
+    svg = str(render(caffeine, atom_opacity={1: 0.3}, orient=False, gradient=False, fog=False, bo=False))
     assert 'opacity="0.30"' in svg
-    # No bond stroke inherits the 0.30 value — the per-atom flag must be bond-agnostic.
-    # Every <path/line with stroke-opacity must not use 0.30 unless structure_opacity set it.
     bond_ops = re.findall(r'<(?:path|line)[^>]*stroke-opacity="([0-9.]+)"', svg)
     assert all(op != "0.30" for op in bond_ops), f"bond inherited per-atom opacity: {bond_ops}"
 
@@ -1174,8 +1016,6 @@ def test_atom_opacity_affects_atom_not_bonds(caffeine):
 @pytest.mark.parametrize("spec", ["all", "*"])
 def test_atom_opacity_all_fades_every_atom(caffeine, spec):
     """`all` / `*` selectors fade every (real) atom in one shot."""
-    from xyzrender.scene import _resolve_atom_opacity
-
     resolved = _resolve_atom_opacity(
         [(spec, 0.3)], caffeine.graph, mapping=original_index_map(caffeine.graph, real_atoms=True)
     )
@@ -1194,28 +1034,15 @@ def test_atom_opacity_all_fades_every_atom(caffeine, spec):
 )
 def test_atom_opacity_selector_form(caffeine, spec):
     """Selector-list spec (mirroring radius_scale) resolves the same as the dict form."""
-    svg = str(
-        render(
-            caffeine,
-            atom_opacity=spec,
-            orient=False,
-            gradient=False,
-            fog=False,
-            bo=False,
-        )
-    )
-    # 6 atoms faded → 6 atom circles carry opacity="0.40".
+    svg = str(render(caffeine, atom_opacity=spec, orient=False, gradient=False, fog=False, bo=False))
     assert svg.count('opacity="0.40"') >= 6
 
 
 def test_atom_opacity_selector_overwrites_earlier(caffeine):
     """Later selector spec overwrites earlier values for overlapping atoms."""
-    from xyzrender.scene import _resolve_atom_opacity
-
     resolved = _resolve_atom_opacity(
         [("1-3", 0.3), ("2", 0.7)], caffeine.graph, mapping=original_index_map(caffeine.graph, real_atoms=True)
     )
-    # Atom 2 (0-indexed 1) should carry the later value.
     assert resolved[0] == pytest.approx(0.3)
     assert resolved[1] == pytest.approx(0.7)
     assert resolved[2] == pytest.approx(0.3)
@@ -1224,10 +1051,6 @@ def test_atom_opacity_selector_overwrites_earlier(caffeine):
 @pytest.mark.parametrize("spec", ["all", "*"])
 def test_unbond_all_removes_every_covalent_bond(caffeine, spec):
     """``--unbond all`` (or ``*``) strips every covalent bond while keeping atoms."""
-    import copy
-
-    from xyzrender.bond_rules import apply_bond_rules
-
     g = copy.deepcopy(caffeine.graph)
     assert g.number_of_edges() > 0
     cfg = build_config("default")
@@ -1238,22 +1061,12 @@ def test_unbond_all_removes_every_covalent_bond(caffeine, spec):
 
 
 @pytest.mark.parametrize("value", [-1.0, 0.25, 1.0])
-def test_rendered_atom_and_bond_share_color_with_explicit_common_range(value):
-    from pathlib import Path
-    from xml.etree import ElementTree as ET
-
-    from xyzrender import render
-    from xyzrender.cmap import bond_color_hex
-    from xyzrender.types import RenderConfig
-
-    structure = Path(__file__).resolve().parent.parent / "examples/structures/ethanol.xyz"
+def test_rendered_atom_and_bond_share_color_with_explicit_common_range(ethanol, value):
     config = RenderConfig(
         cmap_range=(-1, 1), cmap_palette="coolwarm", gradient=False, fog=False, auto_orient=False, bond_orders=False
     )
-    atom_svg = str(render(structure, cmap={1: value}, config=config))
-    bond_svg = str(render(structure, bond_cmap={(1, 2): value}, config=config))
-    atom_root = ET.fromstring(atom_svg)
-    bond_root = ET.fromstring(bond_svg)
+    atom_root = ET.fromstring(str(render(ethanol, cmap={1: value}, config=config)))
+    bond_root = ET.fromstring(str(render(ethanol, bond_cmap={(1, 2): value}, config=config)))
     namespaces = {"svg": "http://www.w3.org/2000/svg"}
     expected = bond_color_hex(value, "coolwarm", -1, 1)
     assert any(circle.attrib.get("fill") == expected for circle in atom_root.findall(".//svg:circle", namespaces))
@@ -1264,14 +1077,8 @@ def test_rendered_atom_and_bond_share_color_with_explicit_common_range(value):
     ("configured", "requested"),
     [("none", "both"), ("atom", "bond"), ("bond", "atom"), ("both", "none"), ("none", "empty")],
 )
-def test_conflicting_maps_rejected_before_resolution_or_graph_mutation(configured, requested):
-    from pathlib import Path
-
-    from xyzrender import load, render
-    from xyzrender.types import RenderConfig
-
-    structure = Path(__file__).resolve().parent.parent / "examples/structures/ethanol.xyz"
-    mol = load(structure)
+def test_conflicting_maps_rejected_before_resolution_or_graph_mutation(ethanol, configured, requested):
+    mol = ethanol.copy()
     before = list(mol.graph.edges(data=True))
     config = RenderConfig(
         atom_cmap={0: 0.2} if configured in {"atom", "both"} else None,
@@ -1296,23 +1103,10 @@ def test_conflicting_maps_rejected_before_resolution_or_graph_mutation(configure
     ],
 )
 def test_explicit_missing_bond_survives_scene_preparation_without_mutating_input(tmp_path, source, scene, detect):
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-    import numpy as np
-
-    from xyzrender import render
-    from xyzrender.api import EnsembleFrames, Molecule
-    from xyzrender.cmap import bond_color_hex
-    from xyzrender.types import RenderConfig
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(-2.0, 0.0, 0.0))
-    graph.add_node(1, symbol="O", position=(2.0, 0.0, 0.0))
-    graph.graph["ncis"] = []  # Re-detection removes old NCI edges before rebuilding.
+    graph = make_graph([("C", (-2.0, 0.0, 0.0)), ("O", (2.0, 0.0, 0.0))], ncis=[])
     mol = Molecule(graph)
     config = RenderConfig(cmap_range=(0, 1), cmap_palette="viridis", fog=False, gradient=False, auto_orient=False)
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if source == "config":
         config.bond_cmap = {(0, 1): 1.0}
     elif source == "file":
@@ -1326,7 +1120,7 @@ def test_explicit_missing_bond_survives_scene_preparation_without_mutating_input
         mol.ensemble = EnsembleFrames(positions, [None, None], [None, None])
     elif scene == "overlay":
         kwargs.update(overlay=mol.copy(), auto_align=False)
-    svg = str(render(mol, config=config, detect_nci=detect, **kwargs))
+    svg = str(render(mol, config=config, nci=detect, **kwargs))
     expected = bond_color_hex(1, "viridis", 0, 1)
     root = ET.fromstring(svg)
     dotted = [el for el in root.iter() if "stroke-dasharray" in el.attrib]
@@ -1338,37 +1132,16 @@ def test_explicit_missing_bond_survives_scene_preparation_without_mutating_input
 
 @pytest.mark.parametrize("target", ["atom", "bond"])
 def test_render_rejects_nonfinite_colormap_values(ethanol, target):
-    from typing import Any
-
     kwargs: dict[str, Any] = {"cmap": {1: float("nan")}} if target == "atom" else {"bond_cmap": {(1, 2): float("nan")}}
     with pytest.raises(ValueError, match="Colormap scalar values must be finite"):
         render(ethanol, **kwargs)
 
 
-def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
+def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, caffeine_cell, tmp_path):
     """Edge cases for hy=False, named colors, atom bounds, NCI dummies, crystal/pore, and GIF helpers."""
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender import build_config, render_gif
-    from xyzrender.bond_rules import apply_bond_rules
-    from xyzrender.config import load_config
-    from xyzrender.diffuse import diffuse_frames
-    from xyzrender.hull import resolve_hull_rings
-    from xyzrender.inputs import parse_qe_input
-    from xyzrender.measure import all_bond_angles
-    from xyzrender.overlay import align as overlay_align
-    from xyzrender.pore import _build_metal_net, _CoarseResult
-    from xyzrender.scene import _resolve_ensemble_colors
-    from xyzrender.selectors import resolve_atom_indices
-    from xyzrender.types import RenderConfig
-
     # 1. hy=False hides C-H hydrogens (even on auto_hide_h=False presets like vdw)
-    svg_hy_false = str(render(ethanol, hy=False, orient=False))
-    svg_hy_true = str(render(ethanol, hy=True, orient=False))
-    n_circles_false = len(ET.fromstring(svg_hy_false).findall(".//{*}circle"))
-    n_circles_true = len(ET.fromstring(svg_hy_true).findall(".//{*}circle"))
+    n_circles_false = len(ET.fromstring(str(render(ethanol, hy=False, orient=False))).findall(".//{*}circle"))
+    n_circles_true = len(ET.fromstring(str(render(ethanol, hy=True, orient=False))).findall(".//{*}circle"))
     assert n_circles_false < n_circles_true
 
     # 2. Named colors in color_overrides and cmap_unlabeled do not crash; load_config preserves default C
@@ -1383,16 +1156,12 @@ def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
         render(ethanol, highlight=[999], orient=False)
 
     # 4. orient=True works on periodic crystals & axis arrows respect axis_width_scale
-    cryst = load(STRUCTURES / "caffeine_cell.xyz")
-    svg_no_orient = str(render(cryst, orient=False))
-    svg_orient = str(render(cryst, orient=True))
-    assert svg_orient != svg_no_orient
+    assert str(render(caffeine_cell, orient=True)) != str(render(caffeine_cell, orient=False))
     cfg_ax = build_config("default", cell_width=8.0)
     cfg_ax.axis_width_scale = 2.5
-    from xyzrender.scene import _apply_cell_config
-
-    c_copy = cryst.copy()
-    _apply_cell_config(c_copy, cfg_ax, axes=True, axis=None, supercell=(1, 1, 1), ghosts=False)
+    _apply_cell_config(
+        caffeine_cell.copy(), cfg_ax, SceneState(), axes=True, axis=None, supercell=(1, 1, 1), ghosts=False
+    )
     assert any(v.is_axis and v.width == pytest.approx(20.0) for v in cfg_ax.vectors)
 
     # 5. NCI '*' dummy nodes do not crash hull='rings' or break overlay align_atoms
@@ -1405,18 +1174,14 @@ def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
     g_ref = ethanol.graph.copy()
     g_mob = ethanol.graph.copy()
     g_ref.add_node(99, symbol="*", position=(5.0, 5.0, 5.0))
-    aligned = overlay_align(g_ref, g_mob, align_atoms=[0, 1, 2])
-    assert aligned.shape == (g_mob.number_of_nodes(), 3)
+    assert overlay_align(g_ref, g_mob, align_atoms=[0, 1, 2]).shape == (g_mob.number_of_nodes(), 3)
 
     # 6. Empty graph with haptic=True does not crash
     apply_bond_rules(nx.Graph(), RenderConfig(haptic=True))
 
     # 7. _build_metal_net finds linker paths even when a shorter metal-metal path exists
-    cg = nx.Graph()
-    cg.add_edges_from([(0, 2), (2, 1), (0, 3), (3, 4), (4, 1)])
-    g_m = nx.Graph()
-    for n, s in ((0, "Fe"), (1, "Fe"), (2, "Fe"), (3, "C"), (4, "C")):
-        g_m.add_node(n, symbol=s, position=(float(n), 0.0, 0.0))
+    cg = nx.Graph([(0, 2), (2, 1), (0, 3), (3, 4), (4, 1)])
+    g_m = make_graph([(s, (float(n), 0.0, 0.0)) for n, s in enumerate(("Fe", "Fe", "Fe", "C", "C"))])
     cr = _CoarseResult(graph=cg, cluster_atoms={n: [n] for n in range(5)}, coarse_pos={})
     net = _build_metal_net(cg, cr, g_m)
     assert net is not None
@@ -1429,11 +1194,7 @@ def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
     assert len(atoms_qe) == 1
     assert lat_qe is None
     assert resolve_atom_indices(" C ", ethanol.graph) == resolve_atom_indices("C", ethanol.graph)
-    g_ang = nx.Graph()
-    g_ang.add_node(0, symbol="H", position=(1.0, 0.0, 0.0))
-    g_ang.add_node(1, symbol="O", position=(0.0, 0.0, 0.0))
-    g_ang.add_node(2, symbol="H", position=(0.0, 1.0, 0.0))
-    g_ang.add_edges_from([(1, 2), (1, 0)])
+    g_ang = make_graph([("H", (1.0, 0.0, 0.0)), ("O", (0.0, 0.0, 0.0)), ("H", (0.0, 1.0, 0.0))], [(1, 2), (1, 0)])
     assert all(i < k for i, _, k, _ in all_bond_angles(g_ang))
 
     # 9. GIF & ensemble validation rejects invalid params loudly
@@ -1449,36 +1210,23 @@ def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
 
 def test_pr208_p0_edge_cases(ethanol, tmp_path):
     """Regression coverage for P0 validation & geometry edge cases."""
-    import networkx as nx
-    import numpy as np
-
-    from xyzrender.annotations import check_atom
-    from xyzrender.api import render_gif
-    from xyzrender.config import _merge_onto_default
-    from xyzrender.interlock import compute_interlock_polygons
-    from xyzrender.overlay import align as align_overlay
-    from xyzrender.scene import resolve_source_indices
-
     # 1. overlay align_atoms requires >= 3 atoms
     with pytest.raises(ValueError, match="at least 3"):
-        align_overlay(ethanol.graph, ethanol.graph, align_atoms=[0, 1])
+        overlay_align(ethanol.graph, ethanol.graph, align_atoms=[0, 1])
 
     # 2. _merge_onto_default handles None colors/color_overrides safely
     merged = _merge_onto_default({"colors": None, "color_overrides": {"N": "#0000ff"}})
     assert merged["color_overrides"]["N"] == "#0000ff"
 
     # 3. check_atom rejects "*" dummy nodes and counts only real atoms
-    g_dum = nx.Graph()
-    g_dum.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    g_dum.add_node(1, symbol="*", position=(1.0, 0.0, 0.0))
+    g_dum = make_graph([("C", (0.0, 0.0, 0.0)), ("*", (1.0, 0.0, 0.0))])
     with pytest.raises(ValueError, match="1 atoms"):
         check_atom(2, g_dum, None)
 
     # 4. interlock ignores zero-radius (hidden) spheres
     centers = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=float)
     radii = np.array([1.0, 0.0, 1.0], dtype=float)
-    polys = compute_interlock_polygons(centers, radii)
-    assert polys == [None, None, None]
+    assert compute_interlock_polygons(centers, radii) == [None, None, None]
 
     # 5. resolve_source_indices / anchor rejects out-of-range numeric strings just like lists
     with pytest.raises(ValueError, match="Atom index 999"):
@@ -1489,12 +1237,6 @@ def test_pr208_p0_edge_cases(ethanol, tmp_path):
 
 def test_ring_seeds_samples_both_structures_uniformly_with_bounded_memory():
     """_ring_seeds samples both molecules before pairing so 64x64 rings cover both sides in O(1) memory."""
-    import tracemalloc
-
-    import networkx as nx
-    import numpy as np
-
-    from xyzrender.mcs import _ring_seeds
 
     def _grid_rings(n_rings: int, z_shift: float) -> tuple[nx.Graph, np.ndarray, list[int]]:
         g = nx.Graph()
@@ -1519,10 +1261,7 @@ def test_ring_seeds_samples_both_structures_uniformly_with_bounded_memory():
     g2, p2, n2 = _grid_rings(64, 10.0)
     seeds = _ring_seeds(g1, g2, p1, p2, n1, n2)
     assert len(seeds) == 128  # 64 pairs * 2 normal signs
-    # Every seed maps pos2's centroid to (c1 - c2) + pos2.mean(); distinct offsets prove 2D coverage of BOTH sides.
     offsets = {tuple(np.round(s.mean(axis=0), 2)) for s in seeds[::2]}
-    # If all pairs used f2[0], every offset would just be c1_i - c2_0 (same spacing as f1).
-    # With 8x8 sampling of both grids, many distinct (c1 - c2) vectors span negative & positive axes.
     xs = {o[0] for o in offsets}
     ys = {o[1] for o in offsets}
     assert min(xs) < -10.0
@@ -1545,10 +1284,6 @@ def test_ring_seeds_samples_both_structures_uniformly_with_bounded_memory():
 
 def test_greedy_nn_exact_parity_and_subcubic_on_translated_clouds():
     """_greedy_nn matches brute-force greedy pairing and avoids cubic slowdown on translated point sets."""
-    import numpy as np
-
-    from xyzrender.align import _greedy_nn
-
     rng = np.random.default_rng(7)
     ref = rng.normal(size=(30, 3))
     mob = ref + np.array([50.0, 0.0, 0.0])
@@ -1588,3 +1323,83 @@ def test_greedy_nn_exact_parity_and_subcubic_on_translated_clouds():
     assert len(pr_big) == 400
     assert len(set(pm_big)) == 400
     assert np.isfinite(rmsd_big)
+
+
+def test_option_groups_scene_state_element_style_and_single_config_load(ethanol, tmp_path, monkeypatch):
+    """Verify option-group parity, SceneState separation, ElementStyle decoupling, and single config load."""
+    # 1. Option groups match render() and render_gif() parameter contracts exactly.
+    render_params = inspect.signature(api.render).parameters
+    gif_params = inspect.signature(api.render_gif).parameters
+    build_params = inspect.signature(build_config).parameters
+    for cls in (StyleOptions, ProteinOptions, SurfaceOptions, CellOptions):
+        for f in fields(cls):
+            assert f.name in render_params
+            assert f.name in gif_params
+            assert render_params[f.name].default == gif_params[f.name].default
+    assert set(StyleOptions().build_config_kwargs()) <= set(build_params)
+    default_ns = {name: p.default for name, p in render_params.items() if p.default is not inspect.Parameter.empty}
+    assert HullOptions.from_namespace(default_ns) == HullOptions()
+
+    # 2. Runtime SceneState fields do not exist on RenderConfig and are rejected in JSON presets.
+    assert {f.name for f in fields(SceneState)}.isdisjoint({f.name for f in fields(RenderConfig)})
+    for key in ("protein_data", "mo_contours", "cell_data", "mol_surfaces"):
+        with pytest.raises(ValueError, match="Unrecognized config key"):
+            build_config({key: None})
+
+    # 3. Bound graph appearance holds frozen ElementStyle rather than RenderConfig.
+    g = ethanol.graph.copy()
+    cfg_def = build_config("default")
+    capture_hydrogen_visibility(g, cfg_def)
+    bind_appearance(g, cfg_def)
+    assert isinstance(g.nodes[0][ATOM_APPEARANCE].style, ElementStyle)
+    assert isinstance(next(iter(g.edges.values()))[BOND_APPEARANCE].config, ElementStyle)
+
+    # 4. Rendering a protein with a JSON config file loads that file strictly once.
+    preset_path = tmp_path / "prot_preset.json"
+    preset_path.write_text(json.dumps({"protein_color": "steelblue", "protein_style": "cartoon"}))
+    load_calls = 0
+    orig_load = cfg_mod.load_config
+
+    def _counting_load(name_or_path, *, merge_defaults=True):
+        nonlocal load_calls
+        if isinstance(name_or_path, str) and name_or_path == str(preset_path):
+            load_calls += 1
+        return orig_load(name_or_path, merge_defaults=merge_defaults)
+
+    monkeypatch.setattr(cfg_mod, "load_config", _counting_load)
+    monkeypatch.setattr(api, "load_config", _counting_load)
+    assert "<svg" in str(render(STRUCTURES / "7rpz.pdb", config=str(preset_path), canvas_size=200))
+    assert load_calls == 1
+
+
+def test_stereocenter_hydrogens_ignores_nci_edges():
+    """_stereocenter_hydrogens preserves aromatic_rings when NCI/TS edges are added."""
+    ga = make_graph(
+        [
+            ("C", (0.0, 0.0, 0.0)),
+            ("C", (1.4, 0.0, 0.0)),
+            ("C", (0.7, 1.2, 0.0)),
+            ("H", (-0.8, -0.7, 0.0)),
+            ("Fe", (0.0, 0.0, 2.0)),
+            ("O", (2.5, 0.0, 0.0)),
+            ("N", (0.7, 2.4, 0.0)),
+        ],
+        [(0, 1), (1, 2), (2, 0), (0, 3), (0, 4), (1, 5), (2, 6)],
+    )
+    ga.graph["aromatic_rings"] = [[0, 1, 2]]
+    base_h = _stereocenter_hydrogens(ga)
+    ga.add_edge(5, 6, NCI=True)
+    assert _stereocenter_hydrogens(ga) == base_h
+
+
+def test_render_accepts_flexible_bond_pair_and_rule_specs(ethanol):
+    """ts_bonds, nci_bonds, bond, and unbond accept strings, single pairs, and sequences."""
+    svg_str = str(render(ethanol, ts_bonds="1-2", nci_bonds="2-3", orient=False, gradient=False, canvas_size=200))
+    svg_tup = str(render(ethanol, ts_bonds=[(1, 2)], nci_bonds=[(2, 3)], orient=False, gradient=False, canvas_size=200))
+    svg_single = str(render(ethanol, ts_bonds=(1, 2), nci_bonds=["2-3"], orient=False, gradient=False, canvas_size=200))
+    assert svg_str == svg_tup == svg_single
+
+    svg_unbond_str = str(render(ethanol, unbond="1-2", bond="2-3", orient=False, gradient=False, canvas_size=200))
+    svg_unbond_list = str(render(ethanol, unbond=["1-2"], bond=["2-3"], orient=False, gradient=False, canvas_size=200))
+    svg_unbond_tup = str(render(ethanol, unbond=(1, 2), bond=[(2, 3)], orient=False, gradient=False, canvas_size=200))
+    assert svg_unbond_str == svg_unbond_list == svg_unbond_tup

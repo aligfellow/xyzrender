@@ -21,35 +21,15 @@ auto-orientation is computed from the atoms that remain in the render.
 
 ### View and motion defaults
 
-The API resolves the initial view before projection. Static and GIF modes share
-view-transform code; their existing fitting and motion policies differ:
-
 | Mode | Automatic initial view | Motion / centering |
 |------|------------------------|--------------------|
-| Ordinary static | PCA of real atoms, prioritizing TS pairs | Fit the prepared scene |
-| Rotation / bounce | PCA including display centroids | Rotate the finished scene about its declared pivot |
-| Surface | Retain a known view when orientation is omitted; requested PCA includes the MO tilt | Project the volume using its known pose |
-| Vibration / trajectory | Explicit reference, then requested PCA or retained known view | Normal modes use their equilibrium center; TS and trajectories retain their mode-specific frame centering |
+| Ordinary static | PCA of real atoms (prioritising TS pairs) | Fit the prepared scene |
+| Rotation / bounce | PCA including display centroids | Rotate about the scene pivot |
+| Surface | Keep existing orientation when omitted; PCA adds default `-30°` x-tilt on MOs | Project volume using its tracked pose |
+| Vibration / trajectory | Explicit `ref`, then requested PCA or retained pose | Normal modes centre on equilibrium; TS/trajectories keep per-frame centering |
 
-An existing `ref` file or explicit trajectory reference owns the orientation.
-Otherwise `orient=True` requests a fresh PCA view in every supported rendering
-mode. Omitting `orient` retains a known view; `orient=False` keeps the model's
-admitted axes without PCA. Fresh inputs without a known view use their config
-or preset's automatic default. Motion pivots and centering remain mode-specific.
-
-The standalone `compute_*_surface` helpers retain an already oriented model;
-use the high-level `render(..., orient=True)` to request a fresh surface view.
-
-For file paths, explicit `orient=True` or `orient=False` suppresses saved-camera
-loading before selection and style binding, matching the CLI orientation flags.
-Omitting `orient` retains a saved camera. Already loaded models retain their
-admitted axes: `render(mol, orient=False)` suppresses PCA without undoing a camera
-previously applied by `load`. Use `load(path, camera=False)` when the model itself
-should start in raw file coordinates.
-
-Camera orientation and viewport fitting are separate. Static auto-fit crops to
-the prepared footprint and reaches the requested canvas size on its longest
-side; GIFs fit one fixed viewport around their prepared frame footprints.
+- **Precedence**: an existing `--ref` / `ref=` file always wins. Otherwise explicit `orient=True` (`--orient`) forces PCA, `orient=False` (`--no-orient`) keeps raw/existing coordinates, and omitting `orient` preserves any saved camera (e.g. Avogadro CJSON) or prior `orient(mol)` call. Use `load(path, camera=False)` to load CJSON in raw file coordinates.
+- **Viewport fitting**: static renders auto-fit to the longest canvas side; GIFs fit one shared viewport across all frames.
 
 ## Post-orient rotation (`--rot`)
 

@@ -1,21 +1,48 @@
 """Tests for crystal structure loading and rendering."""
 
-import copy
-from pathlib import Path
+from __future__ import annotations
 
+import copy
+import logging
+from typing import Any
+
+import networkx as nx
 import numpy as np
 import pytest
 
-EXAMPLES = Path(__file__).parent.parent / "examples" / "structures"
-VASP_FILE = EXAMPLES / "NV63.vasp"
-QE_FILE = EXAMPLES / "NV63.in"
-EXTXYZ_FILE = EXAMPLES / "caffeine_cell.xyz"
+from tests.conftest import STRUCTURES, apply_hkl, make_graph
+from xyzrender import api, build_config, load, render
+from xyzrender.api import _resolve_render_molecule
+from xyzrender.crystal import (
+    _add_crystal_images_generic,
+    _add_crystal_images_supercell,
+    _build_elem_thresh,
+    _find_bonded_pairs,
+    add_crystal_images,
+    build_supercell,
+    unwrap_molecules,
+)
+from xyzrender.readers import load_molecule
+from xyzrender.renderer import render_svg
+from xyzrender.types import (
+    ATOM_APPEARANCE,
+    BOND_APPEARANCE,
+    STYLE_SOURCE,
+    BondStyle,
+    CellData,
+    Molecule,
+    RenderConfig,
+    SceneState,
+)
+from xyzrender.utils import RigidTransform, axis_angle_matrix
+
+VASP_FILE = STRUCTURES / "NV63.vasp"
+QE_FILE = STRUCTURES / "NV63.in"
+EXTXYZ_FILE = STRUCTURES / "caffeine_cell.xyz"
 
 
 @pytest.fixture(scope="module")
 def vasp_crystal():
-    from xyzrender import load
-
     mol = load(VASP_FILE)
     assert mol.cell_data is not None
     return mol.graph, mol.cell_data
@@ -23,11 +50,29 @@ def vasp_crystal():
 
 @pytest.fixture(scope="module")
 def qe_crystal():
-    from xyzrender import load
-
     mol = load(QE_FILE)
     assert mol.cell_data is not None
     return mol.graph, mol.cell_data
+
+
+@pytest.fixture(scope="module")
+def extxyz_graph():
+    graph, _ = load_molecule(EXTXYZ_FILE)
+    return graph
+
+
+def _capture_scenes(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Spy on ``api._finish_scene`` and collect prepared scene objects."""
+    finish = api._finish_scene
+    prepared: list[Any] = []
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        scene = finish(*args, **kwargs)
+        prepared.append(scene)
+        return scene
+
+    monkeypatch.setattr(api, "_finish_scene", capture)
+    return prepared
 
 
 # ---------------------------------------------------------------------------
@@ -35,29 +80,16 @@ def qe_crystal():
 # ---------------------------------------------------------------------------
 
 
-def test_load_crystal_vasp(vasp_crystal):
-    graph, cell_data = vasp_crystal
-    assert graph.number_of_nodes() == 63
-    assert cell_data.lattice.shape == (3, 3)
-
-
-def test_load_crystal_qe(qe_crystal):
-    graph, cell_data = qe_crystal
-    assert graph.number_of_nodes() == 63
-    assert cell_data.lattice.shape == (3, 3)
-
-
-def test_load_crystal_vasp_qe_same_lattice(vasp_crystal, qe_crystal):
-    """VASP and QE files describe the same structure — lattices must match."""
-    _, cd_vasp = vasp_crystal
-    _, cd_qe = qe_crystal
-    np.testing.assert_allclose(cd_vasp.lattice, cd_qe.lattice, atol=1e-3)
+def test_load_crystal_vasp_and_qe(vasp_crystal, qe_crystal):
+    """VASP and QE files load 63 atoms and describe the same (3, 3) lattice."""
+    for graph, cell_data in (vasp_crystal, qe_crystal):
+        assert graph.number_of_nodes() == 63
+        assert cell_data.lattice.shape == (3, 3)
+    np.testing.assert_allclose(vasp_crystal[1].lattice, qe_crystal[1].lattice, atol=1e-3)
 
 
 def test_crystal_images(vasp_crystal):
-    """add_crystal_images produces image nodes each bonded to ≥1 cell atom."""
-    from xyzrender.crystal import add_crystal_images
-
+    """add_crystal_images produces image nodes each linked by an image_bond=True edge to a cell atom."""
     graph, cell_data = copy.deepcopy(vasp_crystal)
     n_cell = graph.number_of_nodes()
     n_added = add_crystal_images(graph, cell_data)
@@ -68,100 +100,49 @@ def test_crystal_images(vasp_crystal):
     for node_id, attrs in graph.nodes(data=True):
         if not attrs.get("image", False):
             continue
-        # Every image atom must have at least one bond to a cell atom
-        neighbors = list(graph.neighbors(node_id))
-        cell_neighbors = [nb for nb in neighbors if nb in cell_ids]
-        assert cell_neighbors, f"Image node {node_id} (sym={attrs['symbol']}) has no bond to a cell atom"
-
-
-def test_crystal_images_no_orphans(vasp_crystal):
-    """No image node may exist without at least one image_bond=True edge to a cell atom."""
-    from xyzrender.crystal import add_crystal_images
-
-    graph, cell_data = copy.deepcopy(vasp_crystal)
-    n_cell = graph.number_of_nodes()
-    add_crystal_images(graph, cell_data)
-
-    cell_ids = set(range(n_cell))
-    for node_id, attrs in graph.nodes(data=True):
-        if not attrs.get("image", False):
-            continue
+        # Every image atom must have at least one image_bond=True edge to a cell atom (no orphans).
         image_bonds_to_cell = [
             nb
             for nb in graph.neighbors(node_id)
             if nb in cell_ids and graph.edges[node_id, nb].get("image_bond", False)
         ]
-        assert image_bonds_to_cell, f"Image node {node_id} has no image_bond edge to a cell atom"
+        assert image_bonds_to_cell, (
+            f"Image node {node_id} (sym={attrs['symbol']}) has no image_bond edge to a cell atom"
+        )
 
 
-def test_build_supercell_repeats_atoms(vasp_crystal):
-    """build_supercell replicates the unit cell correctly."""
-    import copy
-
-    from xyzrender.crystal import build_supercell
-
+def test_build_supercell_2x1x1(vasp_crystal):
+    """build_supercell replicates atoms, preserves intra-replica edges, and adds cross-boundary bonds."""
     graph, cell_data = copy.deepcopy(vasp_crystal)
     n0 = graph.number_of_nodes()
+    e0 = graph.number_of_edges()
     a = cell_data.lattice[0].copy()
 
     g2 = build_supercell(graph, cell_data, (2, 1, 1))
     assert g2.number_of_nodes() == 2 * n0
 
-    # For at least one atom, there must be a copy at +a.
+    # Atom 0 must have a replicated copy at +a.
     p0 = np.array(g2.nodes[0]["position"], dtype=float)
-    target = p0 + a
     pos_all = np.array([g2.nodes[i]["position"] for i in g2.nodes()], dtype=float)
-    dists = np.linalg.norm(pos_all - target[None, :], axis=1)
+    dists = np.linalg.norm(pos_all - (p0 + a)[None, :], axis=1)
     assert float(dists.min()) < 1e-6, "Expected a replicated atom at +a in the (2,1,1) supercell"
 
-
-def test_build_supercell_preserves_intra_edges(vasp_crystal):
-    """Intra-replica edges and their attributes are preserved from the unit cell."""
-    import copy
-
-    from xyzrender.crystal import build_supercell
-
-    graph, cell_data = copy.deepcopy(vasp_crystal)
-    e0 = graph.number_of_edges()
-    n0 = graph.number_of_nodes()
-
-    g2 = build_supercell(graph, cell_data, (2, 1, 1))
-    # Must have at least 2x original edges (intra-replica) plus some cross-boundary
+    # Must have at least 2x original edges (intra-replica) plus cross-boundary edges.
     assert g2.number_of_edges() >= 2 * e0
-
-    # First replica edges (indices 0..n0-1) should match original edge count
     replica0_edges = [(u, v) for u, v in g2.edges() if u < n0 and v < n0]
     assert len(replica0_edges) == e0
 
-
-def test_build_supercell_cross_boundary_bonds(vasp_crystal):
-    """Cross-boundary bonds exist between adjacent replicas in the supercell."""
-    import copy
-
-    from xyzrender.crystal import build_supercell
-
-    graph, cell_data = copy.deepcopy(vasp_crystal)
-    n0 = graph.number_of_nodes()
-
-    g2 = build_supercell(graph, cell_data, (2, 1, 1))
-    # Cross-boundary edges: one endpoint in [0, n0) and the other in [n0, 2*n0)
     cross_edges = [(u, v) for u, v in g2.edges() if (u < n0) != (v < n0)]
     assert len(cross_edges) > 0, "Expected cross-boundary bonds between replicas"
 
 
-def test_build_supercell_different_axes():
+def test_build_supercell_different_axes(extxyz_graph):
     """Non-trivial supercell along different axes produces correct atom counts."""
-    from xyzrender.crystal import build_supercell
-    from xyzrender.readers import load_molecule
-    from xyzrender.types import CellData
-
-    g, _ = load_molecule(EXTXYZ_FILE)
-    n0 = g.number_of_nodes()
-    lat = np.array(g.graph["lattice"], dtype=float)
-    cd = CellData(lattice=lat)
+    n0 = extxyz_graph.number_of_nodes()
+    cd = CellData(lattice=np.array(extxyz_graph.graph["lattice"], dtype=float))
 
     for repeats, factor in [((1, 2, 1), 2), ((1, 1, 3), 3), ((2, 2, 2), 8)]:
-        g2 = build_supercell(g, cd, repeats)
+        g2 = build_supercell(extxyz_graph, cd, repeats)
         assert g2.number_of_nodes() == factor * n0, f"repeats={repeats}"
 
 
@@ -187,27 +168,20 @@ def test_find_bonded_pairs_spatial_hash_square_grid(seed: int):
     b_order expansion, and final d² threshold filter.  Regression for MOF-scale
     cells where a broken mask broadcast raised ValueError.
     """
-    from xyzrender.crystal import _build_elem_thresh, _find_bonded_pairs
-
     rng = np.random.default_rng(seed)
     n = 240
     assert n * n > 50_000
     pos = rng.uniform(0.0, 50.0, size=(n, 3))
-    syms = ["C"] * n
-    elem_thresh, eidx, max_cutoff = _build_elem_thresh(syms)
-    shift = np.array([0.05, 0.0, 0.0], dtype=float)
-    pos_b = pos
-    pos_a = pos + shift
+    elem_thresh, eidx, max_cutoff = _build_elem_thresh(["C"] * n)
+    pos_a = pos + np.array([0.05, 0.0, 0.0], dtype=float)
 
-    pairs_cell = set(_find_bonded_pairs(pos_a, pos_b, eidx, eidx, elem_thresh, max_cutoff))
-    pairs_ref = _reference_bonded_pairs(pos_a, pos_b, eidx, eidx, elem_thresh)
+    pairs_cell = set(_find_bonded_pairs(pos_a, pos, eidx, eidx, elem_thresh, max_cutoff))
+    pairs_ref = _reference_bonded_pairs(pos_a, pos, eidx, eidx, elem_thresh)
     assert pairs_cell == pairs_ref
 
 
 def test_find_bonded_pairs_spatial_hash_rectangular_na_nb():
     """Same spatial-hash branch with na != nb but na * nb still > 50_000."""
-    from xyzrender.crystal import _build_elem_thresh, _find_bonded_pairs
-
     rng = np.random.default_rng(7)
     na, nb = 300, 200
     assert na * nb > 50_000
@@ -215,8 +189,7 @@ def test_find_bonded_pairs_spatial_hash_rectangular_na_nb():
     pos_b = rng.uniform(0.0, 40.0, size=(nb, 3))
     # One (E, E) matrix for C/O pairs; indices match a=all C, b=all O.
     elem_thresh, eidx_stacked, max_cutoff = _build_elem_thresh(["C"] * na + ["O"] * nb)
-    eidx_a = eidx_stacked[:na]
-    eidx_b = eidx_stacked[na:]
+    eidx_a, eidx_b = eidx_stacked[:na], eidx_stacked[na:]
 
     pairs_cell = set(_find_bonded_pairs(pos_a, pos_b, eidx_a, eidx_b, elem_thresh, max_cutoff))
     pairs_ref = _reference_bonded_pairs(pos_a, pos_b, eidx_a, eidx_b, elem_thresh)
@@ -229,26 +202,17 @@ def test_find_bonded_pairs_spatial_hash_rectangular_na_nb():
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_build_supercell_node_ordering_matches_ids(reverse):
+def test_build_supercell_node_ordering_matches_ids(extxyz_graph, reverse):
     """Nodes must be inserted in ascending-id order so list(graph.nodes())[:n_base]
     is the unit cell. _add_crystal_images_supercell slices that to find base positions."""
-    from xyzrender.crystal import build_supercell
-    from xyzrender.readers import load_molecule
-    from xyzrender.types import STYLE_SOURCE, Molecule
-
-    g, _ = load_molecule(EXTXYZ_FILE)
+    g = extxyz_graph
     if reverse:
-        import networkx as nx
-
         ordered = nx.Graph()
         ordered.graph.update(g.graph)
         ordered.add_nodes_from(reversed(list(g.nodes(data=True))))
         ordered.add_edges_from(g.edges(data=True))
         g = ordered
-    lat = np.array(g.graph["lattice"], dtype=float)
-    from xyzrender.types import CellData
-
-    cd = CellData(lattice=lat)
+    cd = CellData(lattice=np.array(g.graph["lattice"], dtype=float))
 
     sc = build_supercell(g, cd, (2, 2, 1))
     nodes = list(sc.nodes())
@@ -257,8 +221,6 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
 
     # Public helper output can be declared as a new primary, including without
     # a cell. Old display origins must not redirect newly bound input requests.
-    from xyzrender.api import _resolve_render_molecule
-
     for only in (None, "2,3"):
         primary = _resolve_render_molecule(Molecule(sc), unwrap=False, only=only)
         assert all(STYLE_SOURCE not in data for data in primary.graph.nodes.values())
@@ -267,16 +229,7 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
 
 def test_add_crystal_images_supercell_matches_generic():
     """Supercell-optimized and generic ghost paths must agree on a real crystal."""
-    from xyzrender.crystal import (
-        _add_crystal_images_generic,
-        _add_crystal_images_supercell,
-        build_supercell,
-    )
-    from xyzrender.readers import load_molecule
-    from xyzrender.types import CellData
-
-    src = EXAMPLES / "NV63_cell.xyz"
-    g, _ = load_molecule(src)
+    g, _ = load_molecule(STRUCTURES / "NV63_cell.xyz")
     lat = np.array(g.graph["lattice"], dtype=float)
     cd = CellData(lattice=lat)
 
@@ -299,68 +252,32 @@ def test_add_crystal_images_supercell_matches_generic():
 # ---------------------------------------------------------------------------
 
 
-def test_render_crystal_cell_box(vasp_crystal):
-    """render_svg with cell_data + show_cell=True produces exactly 12 cell edges."""
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
+@pytest.mark.parametrize(
+    ("show_cell", "with_cell_data", "expected_edges"),
+    [(True, True, 12), (False, True, 0), (True, False, 0)],
+    ids=["shown", "hidden", "no-cell-data"],
+)
+def test_render_crystal_cell_box(vasp_crystal, show_cell, with_cell_data, expected_edges):
+    """render_svg emits 12 cell-edge lines iff cell_data is present and show_cell=True."""
     graph, cell_data = vasp_crystal
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True)
-    svg = render_svg(graph, cfg)
-
-    # Count lines tagged as cell edges
+    cfg = RenderConfig(show_cell=show_cell)
+    state = SceneState(cell_data=cell_data) if with_cell_data else None
+    svg = render_svg(graph, cfg, state=state)
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
-    assert len(cell_lines) == 12, f"Expected 12 cell-box lines, got {len(cell_lines)}"
+    assert len(cell_lines) == expected_edges
 
 
-def test_render_no_cell(vasp_crystal):
-    """render_svg with show_cell=False produces no cell-edge lines."""
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph, cell_data = vasp_crystal
-    cfg = RenderConfig(cell_data=cell_data, show_cell=False)
-    svg = render_svg(graph, cfg)
-
-    cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
-    assert len(cell_lines) == 0
-
-
-def test_render_crystal_no_cell_data(vasp_crystal):
-    """Crystal-specific SVG elements are absent when cell_data is None."""
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph, _cell_data = vasp_crystal
-    cfg = RenderConfig()
-    svg = render_svg(graph, cfg)
-    assert 'class="cell-edge"' not in svg
-
-
-def test_render_crystal_with_images(vasp_crystal):
-    """Image atoms render with opacity and produce a valid SVG."""
-    from xyzrender.crystal import add_crystal_images
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph, cell_data = copy.deepcopy(vasp_crystal)
-    add_crystal_images(graph, cell_data)
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True, periodic_image_opacity=0.5)
-    svg = render_svg(graph, cfg)
+@pytest.mark.parametrize("with_images", [True, False], ids=["with-images", "no-images"])
+def test_render_crystal_images_opacity(vasp_crystal, with_images):
+    """Image atoms render with configured opacity; absent images emit no image opacity."""
+    graph, cell_data = copy.deepcopy(vasp_crystal) if with_images else vasp_crystal
+    if with_images:
+        add_crystal_images(graph, cell_data)
+    cfg = RenderConfig(show_cell=True, periodic_image_opacity=0.5)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
     assert svg.startswith("<svg")
     assert "</svg>" in svg
-    assert 'opacity="0.50"' in svg
-
-
-def test_render_crystal_no_images(vasp_crystal):
-    """Without add_crystal_images, no opacity attributes appear in atoms/bonds."""
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph, cell_data = vasp_crystal
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True, periodic_image_opacity=0.5)
-    svg = render_svg(graph, cfg)
-    assert 'opacity="0.50"' not in svg
+    assert ('opacity="0.50"' in svg) is with_images
 
 
 # ---------------------------------------------------------------------------
@@ -368,23 +285,10 @@ def test_render_crystal_no_images(vasp_crystal):
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def extxyz_graph():
-    from xyzrender.readers import load_molecule
-
-    graph, _ = load_molecule(EXTXYZ_FILE)
-    return graph
-
-
 def test_extxyz_lattice_parsed(extxyz_graph):
-    """extXYZ file with Lattice= stores a (3, 3) lattice on graph.graph."""
+    """extXYZ file with Lattice= stores a (3, 3) row-major lattice on graph.graph."""
     lat = np.array(extxyz_graph.graph["lattice"])
     assert lat.shape == (3, 3)
-
-
-def test_extxyz_lattice_values(extxyz_graph):
-    """Lattice= row-major values are parsed correctly."""
-    lat = np.array(extxyz_graph.graph["lattice"])
     # caffeine_cell.xyz: Lattice="14.8 0.0 0.0  0.0 16.7 0.0  -0.484 0.0 3.940"
     np.testing.assert_allclose(lat[0, 0], 14.8, atol=1e-3)
     np.testing.assert_allclose(lat[1, 1], 16.7, atol=1e-3)
@@ -393,51 +297,34 @@ def test_extxyz_lattice_values(extxyz_graph):
 
 def test_extxyz_cell_box_renders(extxyz_graph):
     """extXYZ --cell path: CellData from graph.graph produces 12 cell edges."""
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import CellData, RenderConfig
-
-    cfg = RenderConfig(
-        cell_data=CellData(lattice=np.array(extxyz_graph.graph["lattice"], dtype=float)),
-        show_cell=True,
-    )
-    svg = render_svg(extxyz_graph, cfg)
+    cfg = RenderConfig(show_cell=True)
+    state = SceneState(cell_data=CellData(lattice=np.array(extxyz_graph.graph["lattice"], dtype=float)))
+    svg = render_svg(extxyz_graph, cfg, state=state)
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
     assert len(cell_lines) == 12
 
 
 def test_extxyz_supercell_builds(extxyz_graph):
     """Supercell expansion works for any input that carries a lattice (extXYZ)."""
-    from xyzrender.crystal import build_supercell
-    from xyzrender.types import CellData
-
     g = extxyz_graph
-    n0 = g.number_of_nodes()
     lat = np.array(g.graph["lattice"], dtype=float)
     origin = np.array(g.graph.get("lattice_origin", np.zeros(3)), dtype=float)
-    cd = CellData(lattice=lat, cell_origin=origin)
-
-    g2 = build_supercell(g, cd, (2, 2, 1))
-    assert g2.number_of_nodes() == 4 * n0
+    g2 = build_supercell(g, CellData(lattice=lat, cell_origin=origin), (2, 2, 1))
+    assert g2.number_of_nodes() == 4 * g.number_of_nodes()
 
 
-def test_supercell_ghosts_no_overlap():
+def test_supercell_ghosts_no_overlap(extxyz_graph):
     """Ghost atoms on a supercell must not overlap with real supercell atoms."""
-    from xyzrender.crystal import add_crystal_images, build_supercell
-    from xyzrender.readers import load_molecule
-    from xyzrender.types import CellData
-
-    g, _ = load_molecule(EXTXYZ_FILE)
-    lat = np.array(g.graph["lattice"], dtype=float)
+    lat = np.array(extxyz_graph.graph["lattice"], dtype=float)
     cd = CellData(lattice=lat)
 
     repeats = (2, 1, 1)
-    g2 = build_supercell(g, cd, repeats)
+    g2 = build_supercell(extxyz_graph, cd, repeats)
     real_pos = np.array([g2.nodes[i]["position"] for i in g2.nodes()], dtype=float)
 
     # Use supercell lattice for ghosts (as api.py now does)
     sc_lat = np.vstack([repeats[0] * lat[0], repeats[1] * lat[1], repeats[2] * lat[2]])
-    ghost_cd = CellData(lattice=sc_lat, cell_origin=cd.cell_origin)
-    add_crystal_images(g2, ghost_cd)
+    add_crystal_images(g2, CellData(lattice=sc_lat, cell_origin=cd.cell_origin))
 
     # Check no ghost overlaps with any real atom
     for nid in g2.nodes():
@@ -448,65 +335,34 @@ def test_supercell_ghosts_no_overlap():
         assert dists.min() > 0.1, f"Ghost {nid} at {gpos} overlaps with real atom (min dist {dists.min():.3f})"
 
 
-def _apply_hkl(graph, cell_data, axis_str: str, cfg) -> None:
-    from xyzrender.align import apply_view, hkl_view_pose
-    from xyzrender.types import Molecule
-
-    apply_view(Molecule(graph=graph, cell_data=cell_data), cfg, hkl_view_pose(graph, cell_data, axis_str))
-
-
 def test_orient_hkl_cell_corotates_with_atoms(vasp_crystal):
-    """hkl_view_pose + apply_view keeps lattice and atom positions mutually consistent."""
-    import copy
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
+    """hkl_view_pose + apply_view rotates lattice and cell_origin consistently and keeps 12 edges."""
     graph, cell_data = copy.deepcopy(vasp_crystal)
     lat_before = cell_data.lattice.copy()
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True)
-    _apply_hkl(graph, cell_data, "100", cfg)
-
-    # Lattice must have been rotated
-    assert not np.allclose(cell_data.lattice, lat_before, atol=1e-6)
-    # Render must still produce exactly 12 cell edges
-    svg = render_svg(graph, cfg)
-    cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
-    assert len(cell_lines) == 12
-
-
-def test_orient_hkl_cell_origin_updated_from_zero(vasp_crystal):
-    """hkl_view_pose + apply_view updates cell_origin from its zero default value."""
-    import copy
-
-    from xyzrender.types import RenderConfig
-
-    graph, cell_data = copy.deepcopy(vasp_crystal)
     assert np.allclose(cell_data.cell_origin, np.zeros(3))
 
-    cfg = RenderConfig()
-    _apply_hkl(graph, cell_data, "100", cfg)
+    cfg = RenderConfig(show_cell=True)
+    apply_hkl(graph, cell_data, "100", cfg)
 
+    assert not np.allclose(cell_data.lattice, lat_before, atol=1e-6)
     # cell_origin is rotated around the atom centroid; since the centroid is
     # not at the origin the rotated zero-origin is non-zero
     assert not np.allclose(cell_data.cell_origin, np.zeros(3), atol=1e-6), (
         f"cell_origin should be non-zero after HKL rotation (got {cell_data.cell_origin})"
     )
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
+    cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
+    assert len(cell_lines) == 12
 
 
 def test_orient_hkl_fractional_coords_preserved(vasp_crystal):
     """hkl_view_pose + apply_view preserves the fractional coordinates of all atoms."""
-    import copy
-
-    from xyzrender.types import RenderConfig
-
     graph, cell_data = copy.deepcopy(vasp_crystal)
     node_ids = list(graph.nodes())
     pos0 = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
     frac_before = np.linalg.solve(cell_data.lattice.T, (pos0 - cell_data.cell_origin).T).T
 
-    cfg = RenderConfig()
-    _apply_hkl(graph, cell_data, "111", cfg)
+    apply_hkl(graph, cell_data, "111", RenderConfig())
 
     pos1 = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
     frac_after = np.linalg.solve(cell_data.lattice.T, (pos1 - cell_data.cell_origin).T).T
@@ -521,21 +377,15 @@ def test_orient_hkl_fractional_coords_preserved(vasp_crystal):
 
 def test_orient_hkl_cell_corotates_with_ghost_atoms(vasp_crystal):
     """hkl_view_pose + apply_view rotates all ghost atoms and keeps 12 cell edges."""
-    import copy
-
-    from xyzrender.crystal import add_crystal_images
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
     graph, cell_data = copy.deepcopy(vasp_crystal)
     n_real = graph.number_of_nodes()
     add_crystal_images(graph, cell_data)
     assert graph.number_of_nodes() > n_real, "Ghost atoms must have been added"
 
-    cfg = RenderConfig(cell_data=cell_data, show_cell=True, auto_orient=False)
-    _apply_hkl(graph, cell_data, "110", cfg)
+    cfg = RenderConfig(show_cell=True, auto_orient=False)
+    apply_hkl(graph, cell_data, "110", cfg)
 
-    svg = render_svg(graph, cfg)
+    svg = render_svg(graph, cfg, state=SceneState(cell_data=cell_data))
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
     assert len(cell_lines) == 12
 
@@ -552,34 +402,26 @@ def test_rigid_transform_axis_angle_keeps_ghost_atoms_with_parent_offset():
     pre-rotation offset rotated by the same matrix (i.e. ghosts move rigidly with
     their source). Catches a class of bug where ghosts get treated as independent
     atoms during rotation rather than rigid extensions of their unit-cell parent."""
-    import networkx as nx
-
-    from xyzrender.crystal import _add_crystal_images_generic
-    from xyzrender.types import CellData
-    from xyzrender.utils import RigidTransform, axis_angle_matrix
-
     # Tight periodic chain — two carbons inside a 1.5 Å cell so the
     # nearest-image bond crosses every face → guaranteed ghost atoms.
-    g = nx.Graph()
-    g.add_node(0, symbol="C", position=(0.2, 0.2, 0.2))
-    g.add_node(1, symbol="C", position=(0.5, 0.5, 0.5))
-    g.add_edge(0, 1, bond_order=1.0)
-    lat = np.array([[1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 1.5]], dtype=float)
-    g.graph["lattice"] = lat
-    g.graph["lattice_origin"] = np.zeros(3)
-    cell = CellData(lattice=lat.copy(), cell_origin=np.zeros(3))
-    _add_crystal_images_generic(g, cell)
+    lat = np.diag([1.5, 1.5, 1.5])
+    g = make_graph(
+        [("C", (0.2, 0.2, 0.2)), ("C", (0.5, 0.5, 0.5))],
+        [(0, 1)],
+        lattice=lat,
+        lattice_origin=np.zeros(3),
+    )
+    _add_crystal_images_generic(g, CellData(lattice=lat.copy(), cell_origin=np.zeros(3)))
 
     ghosts = [n for n in g.nodes() if g.nodes[n].get("image", False)]
     if not ghosts:
         pytest.skip("Periodic chain fixture failed to produce ghost atoms")
 
-    offsets_before = {}
-    for gh in ghosts:
-        src = g.nodes[gh]["source"]
-        offsets_before[gh] = np.asarray(g.nodes[gh]["position"], dtype=float) - np.asarray(
-            g.nodes[src]["position"], dtype=float
-        )
+    offsets_before = {
+        gh: np.asarray(g.nodes[gh]["position"], dtype=float)
+        - np.asarray(g.nodes[g.nodes[gh]["source"]]["position"], dtype=float)
+        for gh in ghosts
+    }
 
     axis = np.array([1.0, 2.0, -1.0]) / np.sqrt(6.0)
     angle = 47.0
@@ -606,29 +448,14 @@ def test_rigid_transform_axis_angle_keeps_ghost_atoms_with_parent_offset():
 # unwrap_molecules (--unwrap) tests — small mock cells, no rendering
 # ---------------------------------------------------------------------------
 
-_CUBE10 = np.array([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], dtype=float)
-
-
-def _mock_graph(atoms, edges=()):
-    """Build a bare graph from (symbol, position) atoms and optional edges."""
-    import networkx as nx
-
-    g = nx.Graph()
-    for i, (sym, pos) in enumerate(atoms):
-        g.add_node(i, symbol=sym, position=pos)
-    for u, v in edges:
-        g.add_edge(u, v, bond_order=1.0)
-    return g
+_CUBE10 = np.diag([10.0, 10.0, 10.0])
 
 
 def test_unwrap_reassembles_split_molecule():
     """A diatomic split across the x boundary is reassembled to its true bond."""
-    from xyzrender.crystal import unwrap_molecules
-    from xyzrender.types import CellData
-
     # Atoms at x=0.2 and x=9.8: in-cell gap is 9.6 Å, but the image at -0.2 is
     # 0.4 Å from atom 0, so they are one molecule split across the boundary.
-    g = _mock_graph([("Cl", (0.2, 5.0, 5.0)), ("Cl", (9.8, 5.0, 5.0))])
+    g = make_graph([("Cl", (0.2, 5.0, 5.0)), ("Cl", (9.8, 5.0, 5.0))])
     unwrap_molecules(g, CellData(lattice=_CUBE10))
 
     bond = np.linalg.norm(np.subtract(g.nodes[0]["position"], g.nodes[1]["position"]))
@@ -643,13 +470,7 @@ def test_unwrap_anchors_at_majority_position():
     keeps the majority in place and moves the wrapped atom out to 10.2 — this is
     modal-shift anchoring, not a centre-of-mass wrap.
     """
-    from xyzrender.crystal import unwrap_molecules
-    from xyzrender.types import CellData
-
-    g = _mock_graph(
-        [("Cl", (9.6, 5.0, 5.0)), ("Cl", (9.9, 5.0, 5.0)), ("Cl", (0.2, 5.0, 5.0))],
-        edges=[(0, 1)],
-    )
+    g = make_graph([("Cl", (9.6, 5.0, 5.0)), ("Cl", (9.9, 5.0, 5.0)), ("Cl", (0.2, 5.0, 5.0))], [(0, 1)])
     unwrap_molecules(g, CellData(lattice=_CUBE10))
 
     assert g.nodes[0]["position"][0] == pytest.approx(9.6, abs=1e-6)
@@ -658,30 +479,21 @@ def test_unwrap_anchors_at_majority_position():
     assert g.has_edge(1, 2)
 
 
-def test_unwrap_already_whole_is_noop():
-    """A contiguous molecule is left completely unchanged (no moves, no edges)."""
-    from xyzrender.crystal import unwrap_molecules
-    from xyzrender.types import CellData
-
-    g = _mock_graph([("Cl", (4.9, 5.0, 5.0)), ("Cl", (5.3, 5.0, 5.0))], edges=[(0, 1)])
+@pytest.mark.parametrize(
+    ("atoms", "edges"),
+    [
+        ([("Cl", (4.9, 5.0, 5.0)), ("Cl", (5.3, 5.0, 5.0))], [(0, 1)]),
+        ([("Na", (1.0, 1.0, 1.0)), ("Cl", (5.0, 5.0, 5.0))], []),
+    ],
+    ids=["already-whole", "disconnected"],
+)
+def test_unwrap_noop(atoms, edges):
+    """Contiguous in-cell molecules and disconnected atoms are left unchanged."""
+    g = make_graph(atoms, edges)
     pos0 = {n: g.nodes[n]["position"] for n in g.nodes()}
     unwrap_molecules(g, CellData(lattice=_CUBE10))
 
-    assert g.number_of_edges() == 1
-    for n in g.nodes():
-        assert np.allclose(g.nodes[n]["position"], pos0[n])
-
-
-def test_unwrap_disconnected_atoms_untouched():
-    """Atoms with no bonds (nor image bonds) are each their own component: no-op."""
-    from xyzrender.crystal import unwrap_molecules
-    from xyzrender.types import CellData
-
-    g = _mock_graph([("Na", (1.0, 1.0, 1.0)), ("Cl", (5.0, 5.0, 5.0))])
-    pos0 = {n: g.nodes[n]["position"] for n in g.nodes()}
-    unwrap_molecules(g, CellData(lattice=_CUBE10))
-
-    assert g.number_of_edges() == 0
+    assert g.number_of_edges() == len(edges)
     for n in g.nodes():
         assert np.allclose(g.nodes[n]["position"], pos0[n])
 
@@ -689,14 +501,9 @@ def test_unwrap_disconnected_atoms_untouched():
 def test_unwrap_framework_is_noop_and_warns(caplog):
     """A fully-connected periodic network (1D chain bonding to its own image) is
     detected as a framework: positions unchanged, no edges added, warning logged."""
-    import logging
-
-    from xyzrender.crystal import unwrap_molecules
-    from xyzrender.types import CellData
-
     # Cell edge 2 Å along x: atom 1 bonds atom 0's +x image → infinite chain.
-    lat = np.array([[2.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 20.0]], dtype=float)
-    g = _mock_graph([("C", (0.0, 0.0, 0.0)), ("C", (1.0, 0.0, 0.0))], edges=[(0, 1)])
+    lat = np.diag([2.0, 20.0, 20.0])
+    g = make_graph([("C", (0.0, 0.0, 0.0)), ("C", (1.0, 0.0, 0.0))], [(0, 1)])
     pos0 = {n: g.nodes[n]["position"] for n in g.nodes()}
 
     with caplog.at_level(logging.WARNING, logger="xyzrender.crystal"):
@@ -712,11 +519,6 @@ def test_unwrap_framework_is_noop_and_warns(caplog):
 @pytest.mark.parametrize("filtered", [False, True])
 def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse, filtered):
     """Source requests survive filtering, replication and periodic ghosting."""
-    import networkx as nx
-
-    from xyzrender import api, build_config, render
-    from xyzrender.types import ATOM_APPEARANCE, CellData, Molecule
-
     graph = nx.Graph()
     atoms = [("C", (0.2, 3.0, 2.0)), ("C", (2.8, 3.5, 2.0)), ("H", (0.3, 3.9, 2.0))]
     if filtered:
@@ -730,15 +532,7 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
     graph.graph.update(lattice=lattice, lattice_origin=np.zeros(3))
     molecule = Molecule(graph, cell_data=CellData(lattice=lattice))
     region = build_config("flat", atom_scale=1.3, atom_stroke_width=3.0)
-    finish = api._finish_scene
-    prepared = []
-
-    def capture(*args, **kwargs):
-        scene = finish(*args, **kwargs)
-        prepared.append(scene)
-        return scene
-
-    monkeypatch.setattr(api, "_finish_scene", capture)
+    prepared = _capture_scenes(monkeypatch)
     svg = str(
         render(
             molecule,
@@ -792,7 +586,6 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
         assert np.isclose(atom.radius, base.radius)
         assert np.isclose(atom.vdw_radius, base.vdw_radius)
         assert atom.opacity == (min(0.5, base.opacity) if data.get("image") else base.opacity)
-    from xyzrender.types import BOND_APPEARANCE, STYLE_SOURCE, BondStyle
 
     first_src = next(
         data.get(STYLE_SOURCE, node)
@@ -821,27 +614,15 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
 
 def test_periodic_copies_inherit_bond_cmap(monkeypatch):
     """bond_cmap colors carry across supercell replicas via STYLE_SOURCE."""
-    import networkx as nx
-
-    from xyzrender import api, render
-    from xyzrender.types import BOND_APPEARANCE, CellData, Molecule
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.2, 3.0, 2.0))
-    graph.add_node(1, symbol="H", position=(0.3, 3.9, 2.0))
-    graph.add_edge(0, 1, bond_order=1.0)
     lattice = np.diag([3.0, 8.0, 8.0])
-    graph.graph.update(lattice=lattice, lattice_origin=np.zeros(3))
+    graph = make_graph(
+        [("C", (0.2, 3.0, 2.0)), ("H", (0.3, 3.9, 2.0))],
+        [(0, 1)],
+        lattice=lattice,
+        lattice_origin=np.zeros(3),
+    )
     molecule = Molecule(graph, cell_data=CellData(lattice=lattice))
-    finish = api._finish_scene
-    prepared = []
-
-    def capture(*args, **kwargs):
-        scene = finish(*args, **kwargs)
-        prepared.append(scene)
-        return scene
-
-    monkeypatch.setattr(api, "_finish_scene", capture)
+    prepared = _capture_scenes(monkeypatch)
     render(
         molecule,
         config="flat",

@@ -1,6 +1,6 @@
 # Basics
 
-> **Python.** Most `xyzrender` flags below map 1:1 to keyword arguments on `render()` (`--config flat` → `config="flat"`, `--hy` → `hy=True`, `--vdw "1-6"` → `vdw=[1, 2, 3, 4, 5, 6]` or `vdw="1-6"`). Input/parsing options (e.g. `--charge`, `--smiles`) go to `load()` instead. Most snippets on this page are CLI; equivalent Python is shown where the call shape adds something (lists for selections, kwargs for DoF/glow strength). See the [Python API guide](../python_api.md).
+> **Python.** Most `xyzrender` flags below map 1:1 to keyword arguments on `render()` (`--config flat` → `config="flat"`, `--hy` → `hy=True`, `--vdw "1-6"` → `vdw=[1, 2, 3, 4, 5, 6]` or `vdw="1-6"`). Input/parsing options (e.g. `--charge`, `--smi`) go to `load()` instead. Most snippets on this page are CLI; equivalent Python is shown where the call shape adds something (lists for selections, kwargs for DoF/glow strength). See the [Python API guide](../python_api.md).
 
 ## Presets
 
@@ -132,7 +132,7 @@ xyzrender mof.xyz --vdw --vdw-outline-width 3 --vdw-outline-color black
 xyzrender mof.xyz --vdw --vdw-outline-width 0   # no outline
 ```
 
-`--vdw-outline-width` / `--vdw-outline-color` fall back to `--atom-stroke-width` / `--atom-stroke-color` when unset, so they only diverge when you set them explicitly.
+`--vdw-outline-width` / `--vdw-outline-color` fall back to `atom_stroke_width` / `atom_stroke_color` when unset, so they only diverge when you set them explicitly.
 
 ## Depth of field
 

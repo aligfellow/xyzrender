@@ -10,7 +10,6 @@ mkdir -p "$IMG"
 
 echo "=== Presets ==="
 xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_default.svg"
-xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_default.png"
 xyzrender "$DIR/caffeine.xyz" --config flat -o "$IMG/caffeine_flat.svg"
 xyzrender "$DIR/caffeine.xyz" --config graph -o "$IMG/caffeine_graph.svg"
 xyzrender "$DIR/caffeine.xyz" --config paton -o "$IMG/caffeine_paton.svg"
@@ -53,20 +52,20 @@ xyzrender "$DIR/mn-h2.log" -o "$IMG/mn-h2_qm.svg" --ts
 echo "=== Input files ==="
 xyzrender "$DIR/ala_phe_ala.pdb" -o "$IMG/ala_phe_ala.svg"
 xyzrender --smi "C1CCCCC1" --hy -o "$IMG/cyclohexane_smi.svg"
+rm -f "$IMG/cyclohexane_smi.xyz"
 
 echo "=== TS and NCI options ==="
 xyzrender "$DIR/sn2.out" --ts-bond "1-2" -o "$IMG/sn2_ts_man.svg"
 xyzrender "$DIR/sn2.out" --ts --hy -o "$IMG/sn2_ts.svg"
-xyzrender "$DIR/bimp.out" --nci -o "$IMG/bimp_nci.svg"
 xyzrender "$DIR/bimp.out" --nci hb -o "$IMG/bimp_nci_hb.svg"
 xyzrender "$DIR/Hbond.xyz" --hy --nci-bond "8-9" -o "$IMG/nci_man.svg"  # specific NCI bond only
-xyzrender "$DIR/Hbond.xyz" --hy --nci -o "$IMG/nci.svg"  # specific NCI bond only
+xyzrender "$DIR/Hbond.xyz" --hy --nci -o "$IMG/nci.svg"                 # auto-detected NCI bonds
 xyzrender "$DIR/bimp.out" --ts --nci --vdw "84-169" --ts-color magenta --nci-color teal -o "$IMG/bimp_ts_nci_custom.svg"
 
 echo "=== Annotations & measurements ==="
-xyzrender "$DIR/caffeine.xyz" --idx -o "$IMG/caffeine_idx.svg" 
-xyzrender "$DIR/caffeine.xyz" --idx n --hy --label-size 25 -o "$IMG/caffeine_idx_n.svg" 
-xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" -o "$IMG/caffeine_cmap.svg" --gif-rot -go "$IMG/caffeine_cmap.gif"
+xyzrender "$DIR/caffeine.xyz" --idx -o "$IMG/caffeine_idx.svg"
+xyzrender "$DIR/caffeine.xyz" --idx n --hy --label-size 25 -o "$IMG/caffeine_idx_n.svg"
+xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" --gif-rot -go "$IMG/caffeine_cmap.gif"
 xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" -o "$IMG/caffeine_cmap.svg" --cmap-range -0.5 0.5
 xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" --cbar -o "$IMG/caffeine_cmap_colorbar.svg"
 xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --cbar -o "$IMG/caffeine_esp_cbar.svg"
@@ -113,15 +112,15 @@ xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138
 xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --surf --surface-style creased -o "$IMG/pd_cage_surf_creased.svg"
 
 echo "=== GIF animations ==="
-xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_gif.svg" --gif-rot -go "$IMG/caffeine.gif"
-xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_xy.svg" --gif-rot xy -go "$IMG/caffeine_xy.gif"
-xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_bounce_50.svg" --gif-bounce 50 -go "$IMG/caffeine_bounce_50.gif"
-xyzrender "$DIR/bimp.out" -o "$IMG/bimp_rot.svg" --gif-rot --gif-ts --vdw 84-169 -go "$IMG/bimp.gif"
-xyzrender "$DIR/bimp.out" -o "$IMG/bimp_trj.svg" --gif-trj --ts -go "$IMG/bimp_trj.gif"
+xyzrender "$DIR/caffeine.xyz" --gif-rot -go "$IMG/caffeine.gif"
+xyzrender "$DIR/caffeine.xyz" --gif-rot xy -go "$IMG/caffeine_xy.gif"
+xyzrender "$DIR/caffeine.xyz" --gif-bounce 50 -go "$IMG/caffeine_bounce_50.gif"
+xyzrender "$DIR/bimp.out" --gif-rot --gif-ts --vdw 84-169 -go "$IMG/bimp.gif"
+xyzrender "$DIR/bimp.out" --gif-trj --ts -go "$IMG/bimp_trj.gif"
 xyzrender "$DIR/sn2.v000.xyz" --gif-trj --trj-bonds -go "$IMG/sn2_trj_bonds.gif"
-xyzrender "$DIR/mn-h2.log" -o "$IMG/mn-h2_gif.svg" --gif-ts -go "$IMG/mn-h2.gif"
+xyzrender "$DIR/mn-h2.log" --gif-ts -go "$IMG/mn-h2.gif"
 xyzrender "$DIR/bimp.out" -o "$IMG/bimp_ts_nci.svg" --ts --gif-trj --vdw 84-169 --nci -go "$IMG/bimp_nci_trj.gif"
-xyzrender "$DIR/bimp.out" -o "$IMG/bimp_ts_nci.svg" --gif-ts --gif-rot --vdw 84-169 --nci -go "$IMG/bimp_nci_ts.gif"
+xyzrender "$DIR/bimp.out" --gif-ts --gif-rot --vdw 84-169 --nci -go "$IMG/bimp_nci_ts.gif"
 
 echo "=== Diffuse ==="
 xyzrender "$DIR/caffeine.xyz" --gif-diffuse -go "$IMG/caffeine_diffuse.gif" --gif-rot xy --diffuse-rot 180
@@ -146,7 +145,6 @@ xyzrender "$DIR/NV63_cell.xyz" --no-cell -o "$IMG/NV63_cell_no_cell.svg"
 xyzrender "$DIR/NV63_cell.xyz" --supercell 2 2 1 --no-axes -o "$IMG/NV63_cell_supercell_221.svg"                    # with ghosts
 xyzrender "$DIR/NV63_cell.xyz" --axis 001 -o "$IMG/NV63_001.svg"   # looking down [001]
 xyzrender "$DIR/NV63_cell.xyz" --axis 111 --gif-rot 111 -o "$IMG/NV63_111.svg" -go "$IMG/NV63_111.gif"  # look down [111], rotate around [111]
-xyzrender "$DIR/roy.res" --axis 100 --unwrap -o "$IMG/roy_shelxl.svg"  # SHELXL .res (view down short a-axis; requires [shelxl])
 
 echo "=== Highlight ==="
 xyzrender "$DIR/caffeine.xyz" --hl "1-3,7" -o "$IMG/caffeine_hl.svg" --gif-rot -go "$IMG/caffeine_hl.gif"
@@ -155,11 +153,11 @@ xyzrender "$DIR/caffeine.xyz" --hl "1-3,5,10,11,15,16,19,21" darkorchid --hl "4,
 xyzrender "$DIR/caffeine.xyz" --hl "1-3,5,10,11,15,16,19,21" --mol-color mediumseagreen --hy --idx n -o "$IMG/caffeine_mol_color_hl_idx.svg"
 
 echo "=== Optional scaling ==="
-xyzrender "$DIR/CoCl6.xyz" --radius-scale "Co" 2 -o "$IMG/CoCl6_scaled_Co18.svg"
+xyzrender "$DIR/CoCl6.xyz" --radius-scale "Co" 2 -o "$IMG/CoCl6_scaled_Co2.svg"
 xyzrender "$DIR/caffeine.xyz" --hy --radius-scale "N,O" 1.4 --radius-scale "H" 0.8 -o "$IMG/caffeine_scaled_multigroup.svg"
 
 echo "=== Depth of field ==="
-xyzrender "$DIR/caffeine.xyz" --dof --no-orient -o "$IMG/caffeine_dof.svg" --gif-rot -go "$IMG/caffeine_dof.gif" 
+xyzrender "$DIR/caffeine.xyz" --dof --no-orient -o "$IMG/caffeine_dof.svg" --gif-rot -go "$IMG/caffeine_dof.gif"
 
 echo "=== Glow ==="
 xyzrender "$DIR/caffeine.xyz" --glow "N,O" --glow-strength 4 -o "$IMG/caffeine_glow.svg"
@@ -167,22 +165,21 @@ xyzrender "$DIR/caffeine.xyz" --glow "N,O" --glow-strength 4 -o "$IMG/caffeine_g
 echo "=== Overlays ==="
 xyzrender "$DIR/isothio_xtb.xyz" --overlay "$DIR/isothio_uma.xyz" -c 1 --hy -o "$IMG/isothio_overlay.svg" --gif-rot -go "$IMG/isothio_overlay.gif"
 xyzrender "$DIR/isothio_xtb.xyz" --overlay "$DIR/isothio_uma.xyz" -c 1 -o "$IMG/isothio_overlay_custom.svg" --no-orient --overlay-color green -a 2
-xyzrender "$DIR/isothio_xtb.xyz" --overlay "$DIR/isothio_uma.xyz" -c 1 --hy --align-atoms "1,2,3" -o "$IMG/isothio_overlay_align.svg"
 xyzrender "$DIR/isothio_xtb.xyz" --overlay "$DIR/isothio_fused.xyz" -c 1 --hy -o "$IMG/isothio_overlay_cross.svg" --gif-rot -go "$IMG/isothio_overlay_cross.gif"
 xyzrender "$DIR/isothio_xtb.xyz" --overlay "$DIR/isothio_uma.xyz" -c 1 --overlay-color teal --opacity 0.5 --overlay-atom-scale 1.5 --overlay-bond-width 15 -o "$IMG/isothio_overlay_styled.svg"
 
 xyzrender "$DIR/caffeine.xyz" --atom-opacity "1-6" 0.5 --radius-scale "4-8" 1.5 -o "$IMG/caffeine_atom_opacity.svg"
 
 echo "=== Ensemble ==="
-xyzrender "$DIR/triphenylbenzol.xyz" --ensemble -o "$IMG/triphenylbenzol_ensemble.svg" --gif-rot -go "$IMG/triphenylbenzol_ensemble.gif"
+xyzrender "$DIR/triphenylbenzol.xyz" --ensemble -o "$IMG/triphenylbenzol_ensemble.svg"
 xyzrender "$DIR/triphenylbenzol.xyz" --ensemble --ensemble-color cpk -o "$IMG/triphenylbenzol_ensemble_cpk.svg"
 xyzrender "$DIR/triphenylbenzol.xyz" --ensemble --align-atoms 21,22,23 --ensemble-color viridis --opacity 0.4 -o "$IMG/triphenylbenzol_ensemble_custom.svg"
 
 echo "=== Convex hull ==="
-xyzrender "$DIR/benzene.xyz" --hy --hull 1-6 -o "$IMG/benzene_ring_hull.svg" 
-xyzrender "$DIR/anthracene.xyz" --hull -o "$IMG/anthracene_hull_one.svg" 
+xyzrender "$DIR/benzene.xyz" --hy --hull 1-6 -o "$IMG/benzene_ring_hull.svg"
+xyzrender "$DIR/anthracene.xyz" --hull -o "$IMG/anthracene_hull_one.svg"
 xyzrender "$DIR/anthracene.xyz" --hull 1-6 4,6-10 8,10-14 -o "$IMG/anthracene_hull.svg" --gif-rot -go "$IMG/anthracene_hull.gif"
-xyzrender "$DIR/CoCl6.xyz" --hull --hull-color teal --hull-opacity 0.5 -o "$IMG/CoCl6_octahedron_hull.svg" --gif-rot -go "$IMG/CoCl6_octahedron_hull.gif"
+xyzrender "$DIR/CoCl6.xyz" --hull --hull-color teal --hull-opacity 0.5 -o "$IMG/CoCl6_octahedron_hull.svg"
 xyzrender "$DIR/mn-h2.log" --ts --hull rings --hull-color teal -o "$IMG/mnh_hull_rings.svg"
 
 echo "=== Metal coordination polyhedra ==="
@@ -203,12 +200,11 @@ echo "=== Bond-order colormap ==="
 xyzrender "$DIR/caffeine_bonds.xyz" --hy --no-bo \
   --bond-cmap "$DIR/caffeine_bond_orders.txt" \
   --cmap-range 0 3 --cmap-palette white_reverse_plasma \
-  -o "$IMG/systems_bonds_caffeine.svg" --gif-rot -go "$IMG/systems_bonds_caffeine.gif"
+  --gif-rot -go "$IMG/systems_bonds_caffeine.gif"
 xyzrender "$DIR/c6h6.xyz" --config "$DIR/c6h6.json" --hy --no-bo \
   --bond-cmap "$DIR/c6h6_bond_orders.txt" \
   --cmap-range 0 3 --cmap-palette white_reverse_plasma \
   -o "$IMG/systems_bonds_c6h6.svg"
-# Overwrite static SVG with colorbar version (GIF already written above).
 # No c6h6.json here: fixed_span fills the canvas and overlaps --cbar.
 xyzrender "$DIR/caffeine_bonds.xyz" --hy --no-bo \
   --bond-cmap "$DIR/caffeine_bond_orders.txt" \

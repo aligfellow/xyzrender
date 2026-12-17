@@ -1,15 +1,11 @@
-"""Library-callable surface builders.
+"""Internal surface orchestration and low-level surface builders.
 
-Each ``compute_*_surface()`` function handles the full surface pipeline:
-
-1. Apply PCA auto-orientation (if ``cfg.auto_orient`` is set) and resolve
-   the volume pose through the molecule-owned source binding.
-2. Build the 2-D surface contours / raster.
-3. Store the result on *cfg* (mutates in-place).
-
-These are the entry points for programmatic use (notebooks, scripts).
-The high-level API prepares the view before calling the internal contour
-consumers; these public entry points retain standalone view preparation.
+High-level callers render surfaces through :func:`xyzrender.render` and
+:func:`xyzrender.render_gif`.  The ``compute_*_surface()`` helpers in this
+module resolve standalone view orientation, project volumetric or molecular
+surfaces, populate an optional :class:`~xyzrender.types.SceneState`, and return
+the computed surface object without mutating reusable :class:`RenderConfig`
+preferences.
 """
 
 from __future__ import annotations
@@ -42,8 +38,10 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.config import SurfaceOverrides
+    from xyzrender.contours import SurfaceContours
     from xyzrender.cube import CubeData
-    from xyzrender.types import DensParams, Molecule, RenderConfig, ScalarLegend
+    from xyzrender.cube_surfaces import ESPSurface, NCIContours
+    from xyzrender.types import DensParams, Molecule, RenderConfig, ScalarLegend, SceneState, SurfaceCache
     from xyzrender.utils import RigidTransform
 
 # Shared framing & surface cropping constants for protein --focus / --surf
@@ -165,13 +163,13 @@ def _load_cube_input(
     return parse_cube(str(arg))
 
 
-def cube_supplies_density(cube: object, cube_map: object, esp: object, nci: object) -> bool:
-    """Return True when ``cube=`` supplies the density grid for ``esp=`` or single-cube ``nci=``."""
+def cube_supplies_density(cube: object, cube_map: object, esp: object, nci_surf: object) -> bool:
+    """Return True when ``cube=`` supplies the density grid for ``esp=`` or single-cube ``nci_surf=``."""
     return (
         cube is not None
         and cube is not False
         and cube_map is None
-        and (esp is not None or (nci is not None and not isinstance(nci, tuple)))
+        and (esp is not None or (nci_surf is not None and not isinstance(nci_surf, tuple)))
     )
 
 
@@ -185,12 +183,16 @@ def resolve_cube_surface(
     mo: bool = False,
     dens: bool = False,
     esp: str | os.PathLike | CubeData | None = None,
-    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None,
+    nci_surf: str
+    | os.PathLike
+    | CubeData
+    | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]
+    | None = None,
 ) -> BoundSurface | None:
     """Resolve generic ``cube``/``cube_map`` or a chemistry wrapper into one ``BoundSurface``.
 
     Generic ``cube`` / ``cube_map`` forms the base layer; ``dens``, ``esp``, ``mo``,
-    and ``nci`` are thin chemistry-default wrappers over the same bound-surface
+    and ``nci_surf`` are thin chemistry-default wrappers over the same bound-surface
     primitives (shared by both static ``render()`` and rotating ``render_gif()``).
     """
     from xyzrender.colors import DEFAULT_CMAP_PALETTE, DEFAULT_ESP_PALETTE
@@ -199,8 +201,8 @@ def resolve_cube_surface(
     from xyzrender.types import DensParams
 
     has_esp = esp is not None
-    has_nci = nci is not None
-    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
+    has_nci = nci_surf is not None
+    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci_surf)
     has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
     if has_cube:
         cols = normalize_cube_color(overrides.cube_color)
@@ -234,14 +236,14 @@ def resolve_cube_surface(
         return None
 
     cube_data = _load_cube_input(mol.cube_data, cube, what="cube") if cube_supplies_dens else mol.cube_data
-    if isinstance(nci, tuple) and len(nci) != 2:
-        raise ValueError("nci=(dens_cube, grad_cube) tuple must contain exactly 2 paths")
+    if isinstance(nci_surf, tuple) and len(nci_surf) != 2:
+        raise ValueError("nci_surf=(dens_cube, grad_cube) tuple must contain exactly 2 paths")
     if has_esp and cube_data is None:
         raise ValueError("esp= requires a density .cube/.cub file loaded via load() (or pass cube=dens_cube)")
-    if has_nci and not isinstance(nci, tuple) and cube_data is None:
+    if has_nci and not isinstance(nci_surf, tuple) and cube_data is None:
         raise ValueError(
-            "nci= requires a density .cube/.cub file loaded via load() "
-            "(or pass cube=dens_cube / nci=(dens_cube, grad_cube))"
+            "nci_surf= requires a density .cube/.cub file loaded via load() "
+            "(or pass cube=dens_cube / nci_surf=(dens_cube, grad_cube))"
         )
 
     mo_p, dens_p, esp_p, nci_p = build_surface_params(
@@ -262,15 +264,15 @@ def resolve_cube_surface(
         esp_cube = _load_cube_input(None, esp, what="esp")
         esp_p = replace(esp_p, palette=cfg.cmap_palette or DEFAULT_ESP_PALETTE)
         return bind_surface(mol, cube_data, esp_p, aux_cube=esp_cube)
-    if nci_p is not None and nci is not None:
-        if isinstance(nci, tuple):
-            nci_d, nci_g = cast("tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]", nci)
-            nci_dens_cube = _load_cube_input(None, nci_d, what="nci")
-            nci_grad_cube = _load_cube_input(None, nci_g, what="nci")
+    if nci_p is not None and nci_surf is not None:
+        if isinstance(nci_surf, tuple):
+            nci_d, nci_g = cast("tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]", nci_surf)
+            nci_dens_cube = _load_cube_input(None, nci_d, what="nci_surf")
+            nci_grad_cube = _load_cube_input(None, nci_g, what="nci_surf")
             return bind_surface(
                 mol, nci_dens_cube, nci_p, aux_cube=nci_grad_cube, iso_was_explicit=overrides.iso is not None
             )
-        nci_cube = _load_cube_input(None, nci, what="nci")
+        nci_cube = _load_cube_input(None, nci_surf, what="nci_surf")
         return bind_surface(mol, cube_data, nci_p, aux_cube=nci_cube, iso_was_explicit=overrides.iso is not None)
     return None
 
@@ -362,9 +364,10 @@ def _append_extra_surface_atoms(
 
 def protein_surf_arrays(
     cfg: RenderConfig,
+    state: SceneState,
     *,
     mode: str | None = None,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
     graph: nx.Graph | None = None,
     extra_indices: tuple[int, ...] | None = None,
 ) -> SurfaceAtoms:
@@ -373,12 +376,11 @@ def protein_surf_arrays(
     from xyzrender.protein import protein_chain_colors
     from xyzrender.protein_io import transform_protein_points
 
-    assert cfg.protein_data is not None
-    cache_key = ("protein_surf", mode)
-    if cache is not None and cache_key in cache:
-        raw_pos, rad, scalars, palette, scalar_range, atom_groups, group_colors = cache[cache_key]
+    assert state.protein_data is not None
+    if cache is not None and mode in cache.protein_surf_specs:
+        raw_pos, rad, scalars, palette, scalar_range, atom_groups, group_colors = cache.protein_surf_specs[mode]
     else:
-        raw_pos, rad, vals = cfg.protein_data.all_polymer_atoms(prop=mode)
+        raw_pos, rad, vals = state.protein_data.all_polymer_atoms(prop=mode)
         scalars: np.ndarray | None = None
         atom_groups: np.ndarray | None = None
         group_colors: tuple[str, ...] | None = None
@@ -388,15 +390,15 @@ def protein_surf_arrays(
             scalar_range = cfg.cmap_range or _HYDROPHOBICITY_RANGE
         elif mode == "chain":
             atom_groups = vals.astype(np.int16) if vals is not None else None
-            group_colors = protein_chain_colors(cfg.protein_data, cfg)
+            group_colors = protein_chain_colors(state.protein_data, cfg)
             palette = cfg.cmap_palette or DEFAULT_CMAP_PALETTE
             scalar_range = None
         else:
             palette = cfg.cmap_palette or DEFAULT_CMAP_PALETTE
             scalar_range = cfg.cmap_range
         if cache is not None:
-            cache[cache_key] = (raw_pos, rad, scalars, palette, scalar_range, atom_groups, group_colors)
-    pos = transform_protein_points(raw_pos, cfg.protein_pose)
+            cache.protein_surf_specs[mode] = (raw_pos, rad, scalars, palette, scalar_range, atom_groups, group_colors)
+    pos = transform_protein_points(raw_pos, state.protein_pose)
     if graph is not None and extra_indices:
         pos, rad, scalars, atom_groups = _append_extra_surface_atoms(
             pos, rad, scalars, graph, extra_indices, atom_groups
@@ -415,11 +417,12 @@ def protein_surf_arrays(
 def protein_focus_surf_bounds(
     graph: nx.Graph,
     cfg: RenderConfig,
+    state: SceneState,
 ) -> tuple[float, float, float, float] | None:
     """Return focused XY ray-cast bounds ``(x_min, x_max, y_min, y_max)`` for a protein pocket SES."""
-    if not cfg.protein_focus or cfg.protein_data is None:
+    if not cfg.protein_focus or state.protein_data is None:
         return None
-    f_ids = list(cfg.protein_data.active_focus_nodes())
+    f_ids = list(state.protein_data.active_focus_nodes())
     f_pts = np.array([graph.nodes[nid]["position"] for nid in f_ids if nid in graph], dtype=float)
     if len(f_pts) == 0:
         return None
@@ -449,6 +452,7 @@ def build_mol_surface_params(
     cfg: RenderConfig,
     graph: nx.Graph,
     *,
+    state: SceneState | None = None,
     surf: bool | str | list[int] | None = None,
     void: bool | str | list[int] | VoidParams | None = None,
     has_cube: bool = False,
@@ -456,18 +460,19 @@ def build_mol_surface_params(
     """Construct validated :class:`SurfParams` and :class:`VoidParams` from config + selectors."""
     from xyzrender.colors import resolve_color
 
+    pdata = state.protein_data if state is not None else None
     s_params: SurfParams | None = None
     v_params: VoidParams | None = None
     has_void_surf = void is not None and void is not False
     if surf is not None and surf is not False:
         from xyzrender.protein import VALID_PROTEIN_SURF_MODES
 
-        include_polymer, indices = _resolve_surface_target(surf, graph, cfg.protein_data, what="surf")
-        is_protein_surf = cfg.protein_data is not None and include_polymer
+        include_polymer, indices = _resolve_surface_target(surf, graph, pdata, what="surf")
+        is_protein_surf = pdata is not None and include_polymer
         surf_mode: str | None = None
         if cfg.surf_color is not None and cfg.surf_color.strip().lower() in VALID_PROTEIN_SURF_MODES:
             surf_mode = cfg.surf_color.strip().lower()
-            if cfg.protein_data is None:
+            if pdata is None:
                 msg = f"surf_color={surf_mode!r} requires a protein structure"
                 raise ValueError(msg)
             if not is_protein_surf:
@@ -502,11 +507,11 @@ def build_mol_surface_params(
             void,
             color=resolve_color(void.color),
             opacity=v_op,
-            include_polymer=void.include_polymer or (cfg.protein_data is not None and void.indices is None),
+            include_polymer=void.include_polymer or (pdata is not None and void.indices is None),
         )
     elif has_void_surf:
         v_op = _pick_opacity(cfg.void_opacity, None if has_cube else cfg.surface_opacity)
-        v_poly, v_idx = _resolve_surface_target(void, graph, cfg.protein_data, what="void")
+        v_poly, v_idx = _resolve_surface_target(void, graph, pdata, what="void")
         v_params = VoidParams(
             indices=v_idx,
             color=cfg.void_color,
@@ -573,22 +578,23 @@ def _surf_atom_arrays_and_scalars(
     cfg: RenderConfig,
     params: SurfParams,
     *,
-    cache: dict | None = None,
+    state: SceneState,
+    cache: SurfaceCache | None = None,
     legend: ScalarLegend | None = None,
 ) -> SurfaceAtoms:
     """Resolve posed :class:`SurfaceAtoms` for any ``SurfParams``."""
     from xyzrender.colors import DEFAULT_CMAP_PALETTE
 
-    is_protein_surf = cfg.protein_data is not None and params.include_polymer
+    is_protein_surf = state.protein_data is not None and params.include_polymer
     if is_protein_surf:
-        return protein_surf_arrays(cfg, mode=params.mode, cache=cache, graph=graph, extra_indices=params.indices)
+        return protein_surf_arrays(cfg, state, mode=params.mode, cache=cache, graph=graph, extra_indices=params.indices)
     nodes, pos, rad = surface_atom_arrays(graph, params.indices)
-    if cache is not None and "surf_scalars" in cache:
-        scalars, scalar_range = cache["surf_scalars"]
+    if cache is not None and cache.surf_scalars is not None:
+        scalars, scalar_range = cache.surf_scalars
     else:
         scalars, scalar_range = _resolve_surf_scalars(graph, nodes, cfg, legend=legend)
         if cache is not None:
-            cache["surf_scalars"] = (scalars, scalar_range)
+            cache.surf_scalars = (scalars, scalar_range)
     return SurfaceAtoms(
         positions=pos,
         radii=rad,
@@ -603,22 +609,23 @@ def compute_surf_surface(
     cfg: RenderConfig,
     params: SurfParams,
     *,
-    cache: dict | None = None,
+    state: SceneState,
+    cache: SurfaceCache | None = None,
     fixed_bounds: tuple[float, float, float, float] | None = None,
     legend: ScalarLegend | None = None,
 ) -> None:
-    """Build a smooth external molecular surface (``--surf``) and append to ``cfg.mol_surfaces``."""
+    """Build a smooth external molecular surface (``--surf``) and append to ``state.mol_surfaces``."""
     from xyzrender.colors import resolve_color
     from xyzrender.config import effective_surface_opacity
     from xyzrender.mol_surface import build_molecular_surface
 
-    is_protein_surf = cfg.protein_data is not None and params.include_polymer
+    is_protein_surf = state.protein_data is not None and params.include_polymer
     eff_bounds = fixed_bounds
-    sa = _surf_atom_arrays_and_scalars(graph, cfg, params, cache=cache, legend=legend)
+    sa = _surf_atom_arrays_and_scalars(graph, cfg, params, state=state, cache=cache, legend=legend)
     if len(sa.positions) == 0:
         return
     if is_protein_surf and eff_bounds is None and cfg.protein_focus:
-        eff_bounds = protein_focus_surf_bounds(graph, cfg)
+        eff_bounds = protein_focus_surf_bounds(graph, cfg, state)
     eff_op = (
         params.opacity
         if params.opacity is not None
@@ -644,7 +651,7 @@ def compute_surf_surface(
         outline_color=resolve_color(params.outline_color) if params.outline_color else "",
         layer=params.layer or ("back" if is_protein_surf else DEFAULT_SURF_LAYER),
     )
-    cfg.mol_surfaces.append(ms)
+    state.mol_surfaces.append(ms)
 
 
 def compute_void_surface(
@@ -652,19 +659,20 @@ def compute_void_surface(
     cfg: RenderConfig,
     params: VoidParams,
     *,
-    cache: dict | None = None,
+    state: SceneState,
+    cache: SurfaceCache | None = None,
     pose: RigidTransform | None = None,
     fixed_bounds: tuple[float, float, float, float] | None = None,
     prime_only: bool = False,
 ) -> None:
-    """Build or project a 3D rolling-ball enclosed void surface (``--void``) onto ``cfg.mol_surfaces``."""
+    """Build or project a 3D rolling-ball enclosed void surface (``--void``) onto ``state.mol_surfaces``."""
     from xyzrender.mol_surface import compute_cavity_volume, project_cavity_surface
 
-    if cache is not None and "cavity_vol" in cache:
-        vol = cache["cavity_vol"]
+    if cache is not None and cache.cavity_vol_computed:
+        vol = cache.cavity_vol
     else:
-        if cfg.protein_data is not None and params.include_polymer:
-            sa = protein_surf_arrays(cfg, mode=None, cache=cache, graph=graph, extra_indices=params.indices)
+        if state.protein_data is not None and params.include_polymer:
+            sa = protein_surf_arrays(cfg, state, mode=None, cache=cache, graph=graph, extra_indices=params.indices)
             pos, rad = sa.positions, sa.radii
         else:
             _, pos, rad = surface_atom_arrays(graph, params.indices)
@@ -681,7 +689,8 @@ def compute_void_surface(
             grid_n=params.grid_n,
         )
         if cache is not None:
-            cache["cavity_vol"] = vol
+            cache.cavity_vol = vol
+            cache.cavity_vol_computed = True
         if vol is None:
             logger.warning("No enclosed internal cavity found for --void")
     if prime_only or vol is None:
@@ -706,7 +715,7 @@ def compute_void_surface(
         outline_color=resolve_color(params.outline_color) if params.outline_color else "",
         cache=cache,
     )
-    cfg.mol_surfaces.append(ms)
+    state.mol_surfaces.append(ms)
 
 
 def bind_surface(
@@ -732,7 +741,7 @@ def bind_surface(
         if isinstance(params, ESPParams):
             raise ValueError("esp= requires a density .cube or .cub file loaded via load()")
         if isinstance(params, NCIParams):
-            raise ValueError("nci= requires a density .cube or .cub file loaded via load()")
+            raise ValueError("nci_surf= requires a density .cube or .cub file loaded via load()")
         mode = "mo" if isinstance(params, MOParams) else "dens"
         raise ValueError(f"{mode}=True requires a .cube or .cub file loaded via load()")
     resolved_pose = pose if pose is not None else mol._surface_pose(cube)
@@ -743,8 +752,9 @@ def recompute_surface(
     surface: BoundSurface,
     graph: nx.Graph,
     cfg: RenderConfig,
-    cache: dict,
+    cache: SurfaceCache,
     *,
+    state: SceneState,
     prime_only: bool = False,
     legend: ScalarLegend | None = None,
 ) -> None:
@@ -755,12 +765,12 @@ def recompute_surface(
     are populated — zero throwaway frame-0 2D ray-casting is performed.
     """
     if isinstance(surface.params, SurfParams):
-        if "surf_atoms" not in cache:
-            sa = _surf_atom_arrays_and_scalars(graph, cfg, surface.params, cache=cache, legend=legend)
-            cache["surf_atoms"] = (sa.positions, sa.radii)
+        if cache.surf_atoms is None:
+            sa = _surf_atom_arrays_and_scalars(graph, cfg, surface.params, state=state, cache=cache, legend=legend)
+            cache.surf_atoms = (sa.positions, sa.radii)
         if not prime_only:
             compute_surf_surface(
-                graph, cfg, surface.params, cache=cache, fixed_bounds=cache.get("fixed_bounds"), legend=legend
+                graph, cfg, surface.params, state=state, cache=cache, fixed_bounds=cache.fixed_bounds, legend=legend
             )
         return
     if isinstance(surface.params, VoidParams):
@@ -768,9 +778,10 @@ def recompute_surface(
             graph,
             cfg,
             surface.params,
+            state=state,
             cache=cache,
             pose=surface.pose,
-            fixed_bounds=cache.get("fixed_bounds"),
+            fixed_bounds=cache.fixed_bounds,
             prime_only=prime_only,
         )
         return
@@ -779,7 +790,7 @@ def recompute_surface(
     if prime_only:
         prime_cube_surface(graph, cfg, surface, cache)
     else:
-        project_cube_surface(graph, cfg, surface, cache=cache)
+        project_cube_surface(graph, cfg, surface, state=state, cache=cache)
 
 
 def _square_bounds(pivot: np.ndarray, r: float) -> tuple[float, float, float, float]:
@@ -789,7 +800,7 @@ def _square_bounds(pivot: np.ndarray, r: float) -> tuple[float, float, float, fl
 def prime_surface_rotation_bounds(
     surfaces: Sequence[BoundSurface],
     pivot: np.ndarray,
-    caches: Sequence[dict],
+    caches: Sequence[SurfaceCache],
     *,
     clip_radius: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
@@ -803,12 +814,12 @@ def prime_surface_rotation_bounds(
         if isinstance(surface.params, (VoidParams, SurfParams)):
             r_geom = 0.0
             if isinstance(surface.params, VoidParams):
-                vol = cache.get("cavity_vol")
+                vol = cache.cavity_vol
                 if vol is not None and len(vol.voxels_3d) > 0:
                     vox_world = surface.pose.points(vol.voxels_3d)
                     r_geom = float(np.linalg.norm(vox_world - pivot, axis=1).max()) + max(1.0, 2.0 * vol.spacing)
             else:
-                surf_atoms = cache.get("surf_atoms")
+                surf_atoms = cache.surf_atoms
                 if surf_atoms is not None and len(surf_atoms[0]) > 0:
                     s_pos, s_rad = surf_atoms
                     eff_r = effective_surf_radii(s_rad, surface.params.probe)
@@ -817,13 +828,13 @@ def prime_surface_rotation_bounds(
                         r_geom = min(r_geom, clip_radius)
             if r_geom > 0.0:
                 radius = max(radius, r_geom)
-                cache["fixed_bounds"] = _square_bounds(pivot, r_geom)
+                cache.fixed_bounds = _square_bounds(pivot, r_geom)
             continue
 
         # Unified active-voxel rotating sphere for all 4 cube surface routes (MO, Dens, ESP, NCI).
         active: np.ndarray | None = None
         is_nci = isinstance(surface.params, NCIParams)
-        pos_list = cache.get("nci_lobe_pos_list" if is_nci else "lobe_pos_list")
+        pos_list = cache.nci_lobe_pos if is_nci else cache.mo_lobe_pos
         if pos_list is not None:
             active = np.vstack(pos_list) if pos_list else None
         elif not is_nci and surface.cube is not None:
@@ -838,7 +849,7 @@ def prime_surface_rotation_bounds(
         source_pivot = surface.pose.inverse().points(pivot)
         r_raw = float(np.linalg.norm(active - source_pivot, axis=1).max())
         radius = max(radius, r_raw * (1.08 if is_nci else 1.05) + (0.5 if is_nci else 0.0))
-        cache["fixed_bounds"] = _square_bounds(pivot, r_raw * 1.08 + (0.5 if is_nci else 0.35))
+        cache.fixed_bounds = _square_bounds(pivot, r_raw * 1.08 + (0.5 if is_nci else 0.35))
     return (pivot[:2] - radius, pivot[:2] + radius) if radius else None
 
 
@@ -856,12 +867,18 @@ def compute_mo_surface(
     cube: CubeData,
     cfg: RenderConfig,
     params: MOParams,
-) -> None:
-    """Build MO contours and store on ``cfg.mo_contours``."""
+    *,
+    state: SceneState | None = None,
+) -> SurfaceContours:
+    """Build MO contours, storing on *state* if provided, and return them."""
     from xyzrender.cube_surfaces import project_cube_surface
+    from xyzrender.types import SceneState
 
+    target = state if state is not None else SceneState()
     _prepare_surface_view(mol, cfg, tilt_degrees=-30.0)
-    project_cube_surface(mol.graph, cfg, bind_surface(mol, cube, params))
+    project_cube_surface(mol.graph, cfg, bind_surface(mol, cube, params), state=target)
+    assert target.mo_contours is not None
+    return target.mo_contours
 
 
 def compute_dens_surface(
@@ -869,12 +886,18 @@ def compute_dens_surface(
     cube: CubeData,
     cfg: RenderConfig,
     params: DensParams,
-) -> None:
-    """Build density contours and store on ``cfg.dens_contours``."""
+    *,
+    state: SceneState | None = None,
+) -> SurfaceContours:
+    """Build density contours, storing on *state* if provided, and return them."""
     from xyzrender.cube_surfaces import project_cube_surface
+    from xyzrender.types import SceneState
 
+    target = state if state is not None else SceneState()
     _prepare_surface_view(mol, cfg)
-    project_cube_surface(mol.graph, cfg, bind_surface(mol, cube, params))
+    project_cube_surface(mol.graph, cfg, bind_surface(mol, cube, params), state=target)
+    assert target.dens_contours is not None
+    return target.dens_contours
 
 
 def compute_esp_surface(
@@ -883,12 +906,18 @@ def compute_esp_surface(
     esp_cube: CubeData,
     cfg: RenderConfig,
     params: ESPParams,
-) -> None:
-    """Build an ESP surface and store on ``cfg.esp_surface``."""
+    *,
+    state: SceneState | None = None,
+) -> ESPSurface:
+    """Build an ESP surface, storing on *state* if provided, and return it."""
     from xyzrender.cube_surfaces import project_cube_surface
+    from xyzrender.types import SceneState
 
+    target = state if state is not None else SceneState()
     _prepare_surface_view(mol, cfg)
-    project_cube_surface(mol.graph, cfg, bind_surface(mol, dens_cube, params, aux_cube=esp_cube))
+    project_cube_surface(mol.graph, cfg, bind_surface(mol, dens_cube, params, aux_cube=esp_cube), state=target)
+    assert target.esp_surface is not None
+    return target.esp_surface
 
 
 def compute_nci_surface(
@@ -898,16 +927,22 @@ def compute_nci_surface(
     cfg: RenderConfig,
     params: NCIParams,
     *,
+    state: SceneState | None = None,
     surface_mode: str = "auto",
     iso_was_explicit: bool = False,
-) -> None:
-    """Build NCI contours and store on ``cfg.nci_contours``."""
+) -> NCIContours:
+    """Build NCI contours, storing on *state* if provided, and return them."""
     from xyzrender.cube_surfaces import project_cube_surface
+    from xyzrender.types import SceneState
 
+    target = state if state is not None else SceneState()
     _prepare_surface_view(mol, cfg)
     project_cube_surface(
         mol.graph,
         cfg,
         bind_surface(mol, dens_cube, params, aux_cube=grad_cube, iso_was_explicit=iso_was_explicit),
+        state=target,
         surface_mode=surface_mode,
     )
+    assert target.nci_contours is not None
+    return target.nci_contours

@@ -1,20 +1,39 @@
 """Tests for renderer.py."""
 
+import copy
+from dataclasses import replace
+from itertools import pairwise
+from xml.etree import ElementTree as ET
+
+import networkx as nx
+import numpy as np
 import pytest
+
+from tests.conftest import make_graph
+from xyzrender import build_config, render
+from xyzrender.annotations import AtomValueLabel, BondLabel
+from xyzrender.api import Molecule
+from xyzrender.appearance import bind_appearance
+from xyzrender.colors import Color, bond_color_from_atom
+from xyzrender.contours import LobeContour2D, SurfaceContours
+from xyzrender.cube_surfaces import ESPSurface
+from xyzrender.renderer import (
+    DrawingScene,
+    _banded_polygon_svg,
+    _draw_arrow_svg,
+    _text_svg,
+    drawing_scene,
+    fit_scene,
+    render_svg,
+    scene_bounds,
+)
+from xyzrender.types import CellData, RenderConfig, SceneState, StyleRegion, VectorArrow
+from xyzrender.utils import pca_transform
 
 
 @pytest.mark.parametrize("bands", [2, 3, 4, 5])
 def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
-    from itertools import pairwise
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender import build_config
-    from xyzrender.renderer import render_svg
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    graph = make_graph([("C", (0.0, 0.0, 0.0))])
     cfg = build_config("default", gradient="bands", gradient_bands=bands, fog=False, show_vdw=True)
     cfg.color_overrides = {"C": "#3267ab"}
     gradients = ET.fromstring(render_svg(graph, cfg)).findall(".//{*}radialGradient")
@@ -38,12 +57,6 @@ def test_cartoon_bands_reach_atom_and_vdw_sphere_materials(bands):
 
 @pytest.mark.parametrize("spans", [(2.581718542424236, 2.521087542424236), (2.521087542424236, 2.581718542424236)])
 def test_autofit_reaches_requested_canvas_size(monkeypatch, spans):
-    import networkx as nx
-    import numpy as np
-
-    from xyzrender.renderer import DrawingScene, fit_scene
-    from xyzrender.types import RenderConfig
-
     monkeypatch.setattr("xyzrender.renderer.scene_bounds", lambda _: (np.zeros(2), np.array(spans)))
     cfg = RenderConfig(canvas_size=800)
     *_, width, height = fit_scene(DrawingScene(nx.Graph(), cfg, None))
@@ -52,76 +65,49 @@ def test_autofit_reaches_requested_canvas_size(monkeypatch, spans):
     assert min(width, height) == 782
 
 
-def test_render_svg_rejects_conflicting_maps():
-    from pathlib import Path
-
-    from xyzrender import load
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    mol = load(Path(__file__).resolve().parent.parent / "examples/structures/ethanol.xyz")
+def test_render_svg_rejects_conflicting_maps(ethanol):
     config = RenderConfig(atom_cmap={0: 0.2}, bond_cmap={(0, 1): 0.5})
     with pytest.raises(ValueError, match="Atom and bond colormaps are mutually exclusive"):
-        render_svg(mol.graph, config)
+        render_svg(ethanol.graph, config)
 
 
 def test_raw_render_owns_cell_vectors_and_pores_while_applying_view():
-    import copy
-
-    import networkx as nx
-    import numpy as np
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import CellData, RenderConfig, VectorArrow
-    from xyzrender.utils import pca_transform
-
-    graph = nx.Graph()
     points = np.array([[10.0, 0.0, 2.0], [11.0, 3.0, 4.0], [12.0, -1.0, 8.0]])
-    for node, point in enumerate(points):
-        graph.add_node(node, symbol="C", position=tuple(point))
+    graph = make_graph([("C", point) for point in points])
     cell = CellData(lattice=np.diag([6.0, 7.0, 8.0]), cell_origin=np.array([0.1, 0.2, 0.3]))
     arrow = VectorArrow(vector=np.array([1.0, 2.0, 3.0]), origin=np.array([10.0, 0.0, 2.0]))
     pore = (11.0, 1.0, 3.0)
     cfg = RenderConfig(
         auto_orient=True,
-        cell_data=cell,
         vectors=[arrow],
         pore_spheres=True,
-        pore_centroids=[pore],
-        pore_radii=[0.35],
         canvas_size=160,
     )
-    before = copy.deepcopy(cfg)
-    expected_graph, expected_cfg = copy.deepcopy(graph), copy.deepcopy(cfg)
+    state = SceneState(cell_data=cell, pore_centroids=[pore], pore_radii=[0.35])
+    before_cfg = copy.deepcopy(cfg)
+    before_state = copy.deepcopy(state)
+    expected_graph, expected_cfg, expected_state = copy.deepcopy(graph), copy.deepcopy(cfg), copy.deepcopy(state)
     pose = pca_transform(points)
     assert not np.allclose(pose.points(points), points)
-    pose.apply(expected_graph, expected_cfg.cell_data)
+    pose.apply(expected_graph, expected_state.cell_data)
     expected_cfg.vectors[0].origin = pose.points(arrow.origin)
     expected_cfg.vectors[0].vector = pose.directions(arrow.vector)
-    expected_cfg.pore_centroids = [tuple(pose.points(np.array(pore)))]
+    expected_state.pore_centroids = [tuple(pose.points(np.array(pore)))]
     expected_cfg.auto_orient = False
-    actual = render_svg(graph, cfg, _unique_ids=False)
-    assert actual == render_svg(expected_graph, expected_cfg, _unique_ids=False)
+    actual = render_svg(graph, cfg, state=state, _unique_ids=False)
+    assert actual == render_svg(expected_graph, expected_cfg, state=expected_state, _unique_ids=False)
     np.testing.assert_array_equal([graph.nodes[node]["position"] for node in graph], points)
-    assert before.cell_data is not None
-    np.testing.assert_array_equal(cell.lattice, before.cell_data.lattice)
-    np.testing.assert_array_equal(cell.cell_origin, before.cell_data.cell_origin)
-    np.testing.assert_array_equal(arrow.origin, before.vectors[0].origin)
-    np.testing.assert_array_equal(arrow.vector, before.vectors[0].vector)
-    assert cfg.pore_centroids == before.pore_centroids
+    assert before_state.cell_data is not None
+    np.testing.assert_array_equal(cell.lattice, before_state.cell_data.lattice)
+    np.testing.assert_array_equal(cell.cell_origin, before_state.cell_data.cell_origin)
+    np.testing.assert_array_equal(arrow.origin, before_cfg.vectors[0].origin)
+    np.testing.assert_array_equal(arrow.vector, before_cfg.vectors[0].vector)
+    assert state.pore_centroids == before_state.pore_centroids
     assert cfg.auto_orient is True
 
 
 def test_projection_requires_integer_row_ids_independent_of_insertion_order():
-    import networkx as nx
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph = nx.Graph()
-    for node, point in enumerate([(0, 0, 0), (2, 0, 0), (0, 2, 0)]):
-        graph.add_node(node, symbol="C", position=point)
-    graph.add_edge(0, 1, bond_order=1.0)
+    graph = make_graph([("C", (0, 0, 0)), ("C", (2, 0, 0)), ("C", (0, 2, 0))], [(0, 1)])
     shuffled = nx.Graph()
     shuffled.add_nodes_from((node, graph.nodes[node]) for node in [2, 0, 1])
     shuffled.add_edges_from(graph.edges(data=True))
@@ -155,20 +141,8 @@ def test_projection_requires_integer_row_ids_independent_of_insertion_order():
     ],
 )
 def test_fitting_and_paint_use_bound_widths(global_style, local_style, edge, primitive):
-    from dataclasses import replace
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig, StyleRegion
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(-2.0, 0.0, 0.0))
-    graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
-    if edge is not None:
-        graph.add_edge(0, 1, bond_order=1.0)
-        graph[0][1].update(edge)
+    edges = [(0, 1, {"bond_order": 1.0, **edge})] if edge is not None else ()
+    graph = make_graph([("C", (-2.0, 0.0, 0.0)), ("C", (2.0, 0.0, 0.0))], edges)
     config = replace(
         RenderConfig(
             auto_orient=False, gradient=False, fog=False, bond_width=0, bond_orders=True, ts_width=30, nci_width=40
@@ -198,16 +172,7 @@ def test_fitting_and_paint_use_bound_widths(global_style, local_style, edge, pri
     [({"vdw_outline_width": 150}, 0.35), ({"vdw_scale": 0.1}, 3.0), ({"atom_stroke_width": 150}, 0.35)],
 )
 def test_primary_and_vdw_overlay_footprints_both_fit(overrides, atom_scale):
-    from dataclasses import replace
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig, StyleRegion
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    graph = make_graph([("C", (0.0, 0.0, 0.0))])
     cfg = RenderConfig(auto_orient=False, fog=False, gradient=False, show_vdw=True, **overrides)
     cfg.style_regions = [StyleRegion([0], replace(cfg, atom_scale=atom_scale, atom_stroke_width=0))]
     root = ET.fromstring(render_svg(graph, cfg))
@@ -222,15 +187,7 @@ def test_primary_and_vdw_overlay_footprints_both_fit(overrides, atom_scale):
 
 
 def test_hidden_bonds_do_not_change_fitting():
-    import networkx as nx
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(-2.0, 0.0, 0.0))
-    graph.add_node(1, symbol="C", position=(2.0, 0.0, 0.0))
-    graph.add_edge(0, 1, bond_order=3.0)
+    graph = make_graph([("C", (-2.0, 0.0, 0.0)), ("C", (2.0, 0.0, 0.0))], [(0, 1, 3.0)])
     cfg = RenderConfig(hide_bonds=True, bond_width=100, bond_gap=3, auto_orient=False)
     hidden = render_svg(graph, cfg, _unique_ids=False)
     graph.remove_edge(0, 1)
@@ -243,19 +200,14 @@ def test_hidden_bonds_do_not_change_fitting():
     [(True, {"atom_gradient_strength": 0}), (True, {"gradient": "bands"}), ("bands", {"gradient_bands": 2})],
 )
 def test_atom_materials_share_fill_without_losing_region_depth_or_stroke(fog, gradient, local_style):
-    from dataclasses import replace
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig, StyleRegion
-
-    graph = nx.Graph()
-    for node, (x, z) in enumerate([(-6.0, 0.0), (-2.0, 0.0), (2.0, 4.0), (6.0, 0.0)]):
-        graph.add_node(node, symbol="C", position=(x, 0.0, z))
-    graph.nodes[0]["structure_atom_stroke_color"] = "#ff0000"
-    graph.nodes[1]["structure_atom_stroke_color"] = "#0000ff"
+    graph = make_graph(
+        [
+            ("C", (-6.0, 0.0, 0.0), {"structure_atom_stroke_color": "#ff0000"}),
+            ("C", (-2.0, 0.0, 0.0), {"structure_atom_stroke_color": "#0000ff"}),
+            ("C", (2.0, 0.0, 4.0)),
+            ("C", (6.0, 0.0, 0.0)),
+        ]
+    )
     cfg = RenderConfig(fog=fog, gradient=gradient, auto_orient=False)
     cfg.style_regions = [
         StyleRegion([1], replace(cfg, atom_scale=0.8)),
@@ -276,22 +228,9 @@ def test_atom_materials_share_fill_without_losing_region_depth_or_stroke(fog, gr
 
 @pytest.mark.parametrize("priority", ["edge", "highlight"])
 def test_bond_map_respects_explicit_colors_even_when_rgb_matches_molecule_color(priority):
-    from xml.etree import ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender import render
-    from xyzrender.api import Molecule
-    from xyzrender.colors import Color, bond_color_from_atom
-    from xyzrender.types import RenderConfig
-
     derived = bond_color_from_atom(Color.from_str("#00ffff"))
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(-1.0, 0.0, 0.0))
-    graph.add_node(1, symbol="C", position=(1.0, 0.0, 0.0))
-    graph.add_edge(0, 1, bond_order=1.0)
-    if priority == "edge":
-        graph[0][1]["bond_color_override"] = derived
+    edges = [(0, 1, {"bond_order": 1.0, **({"bond_color_override": derived} if priority == "edge" else {})})]
+    graph = make_graph([("C", (-1.0, 0.0, 0.0)), ("C", (1.0, 0.0, 0.0))], edges)
     config = RenderConfig(cmap_range=(0, 1), cmap_palette="viridis", fog=False, gradient=False, auto_orient=False)
     svg = str(
         render(
@@ -309,15 +248,9 @@ def test_bond_map_respects_explicit_colors_even_when_rgb_matches_molecule_color(
 
 def test_svg_text_escapes_xml_characters():
     """Annotation and vector labels with <, >, & produce well-formed XML."""
-    import xml.etree.ElementTree as ET
-
-    from xyzrender.renderer import _draw_arrow_svg, _text_svg
-
     text_el = _text_svg(10.0, 20.0, "d < 2.0 & a > 1", 12.0, "#000000", halo=True)
     root = ET.fromstring(f"<svg>{text_el}</svg>")
     assert [el.text for el in root.findall("text")] == ["d < 2.0 & a > 1", "d < 2.0 & a > 1"]
-
-    import numpy as np
 
     arrow_lines: list[str] = []
     _draw_arrow_svg(
@@ -342,11 +275,6 @@ def test_svg_text_escapes_xml_characters():
 
 def test_banded_polygon_svg_handles_degenerate_zero_area():
     """Collinear zero-area polygons do not emit NaN coordinates."""
-    import numpy as np
-
-    from xyzrender.colors import Color
-    from xyzrender.renderer import _banded_polygon_svg
-
     palette = [Color(200, 50, 50), Color(150, 30, 30)]
     for n in (5, 16):
         pts = np.column_stack([np.linspace(0.0, 10.0, n), np.zeros(n)])
@@ -357,16 +285,7 @@ def test_banded_polygon_svg_handles_degenerate_zero_area():
 
 def test_marker_atom_stroke_preserves_bond_outline_under_fog_and_gradient():
     """Isolated zero-radius marker spheres keep bond_outline_color when fog=True and gradient=True."""
-    import xml.etree.ElementTree as ET
-
-    import networkx as nx
-
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, -1.0))
-    graph.add_node(1, symbol="C", position=(2.0, 0.0, 1.0))
+    graph = make_graph([("C", (0.0, 0.0, -1.0)), ("C", (2.0, 0.0, 1.0))])
     cfg = RenderConfig(
         atom_scale=0.0,
         bond_outline_width=2.0,
@@ -385,16 +304,7 @@ def test_marker_atom_stroke_preserves_bond_outline_under_fog_and_gradient():
 
 def test_annotations_skip_hidden_atoms():
     """Annotations anchored on hidden hydrogens do not render floating in empty space."""
-    import networkx as nx
-
-    from xyzrender.annotations import AtomValueLabel, BondLabel
-    from xyzrender.renderer import render_svg
-    from xyzrender.types import RenderConfig
-
-    graph = nx.Graph()
-    graph.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    graph.add_node(1, symbol="H", position=(1.0, 0.0, 0.0))
-    graph.add_edge(0, 1, bond_order=1.0)
+    graph = make_graph([("C", (0.0, 0.0, 0.0)), ("H", (1.0, 0.0, 0.0))], [(0, 1)])
     cfg = RenderConfig(
         hide_h=True,
         auto_orient=False,
@@ -410,3 +320,41 @@ def test_annotations_skip_hidden_atoms():
     assert "VISIBLE_C" in svg
     assert "HIDDEN_H" not in svg
     assert "HIDDEN_CH" not in svg
+
+
+def test_scene_bounds_surface_union_and_empty_contours():
+    """scene_bounds unions multiple cube surfaces and ignores empty SurfaceContours."""
+    g = make_graph([("C", (0.0, 0.0, 0.0)), ("C", (1.5, 0.0, 0.0))], [(0, 1)])
+    loop = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    cfg = RenderConfig(auto_orient=False)
+    state_multi = SceneState(
+        mo_contours=SurfaceContours(
+            lobes=[LobeContour2D(loops=[loop], phase="pos", z_depth=0.0)],
+            resolution=10,
+            x_min=-8.0,
+            x_max=2.0,
+            y_min=-3.0,
+            y_max=3.0,
+        ),
+        esp_surface=ESPSurface(
+            outer_loops=[loop],
+            resolution=10,
+            x_min=-1.0,
+            x_max=9.0,
+            y_min=-4.0,
+            y_max=7.0,
+        ),
+    )
+    leg = bind_appearance(g, cfg)
+    lo_b, hi_b = scene_bounds(drawing_scene(g, cfg, leg, state_multi))
+    assert lo_b[0] <= -8.0
+    assert hi_b[0] >= 9.0
+    assert lo_b[1] <= -4.0
+    assert hi_b[1] >= 7.0
+
+    # Empty SurfaceContours(lobes=[]) must not pull scene_bounds toward origin (0, 0)
+    g_off = make_graph([("C", (10.0, 10.0, 0.0)), ("C", (11.5, 10.0, 0.0))])
+    leg_off = bind_appearance(g_off, cfg)
+    lo0, _ = scene_bounds(drawing_scene(g_off, cfg, leg_off))
+    lo1, _ = scene_bounds(drawing_scene(g_off, cfg, leg_off, SceneState(dens_contours=SurfaceContours(lobes=[]))))
+    np.testing.assert_allclose(lo1, lo0, atol=1e-9)

@@ -7,7 +7,7 @@ import html
 import itertools
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import product
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -41,7 +41,16 @@ from xyzrender.hull import (
 )
 from xyzrender.interlock import compute_interlock_polygons
 from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
-from xyzrender.types import ATOM_APPEARANCE, BOND_APPEARANCE, BondAppearance, BondStyle, RenderConfig, ScalarLegend
+from xyzrender.types import (
+    ATOM_APPEARANCE,
+    BOND_APPEARANCE,
+    BondAppearance,
+    BondStyle,
+    ElementStyle,
+    RenderConfig,
+    ScalarLegend,
+    SceneState,
+)
 from xyzrender.utils import project_point, ring_side
 
 if TYPE_CHECKING:
@@ -63,14 +72,20 @@ REFERENCE_CANVAS = 800
 
 @dataclass(frozen=True)
 class DrawingScene:
-    """Finished drawing geometry, config and legend owned by a paint task."""
+    """Finished drawing geometry, style config, legend, and runtime scene state."""
 
     graph: nx.Graph
     config: RenderConfig
     legend: ScalarLegend | None
+    state: SceneState = field(default_factory=SceneState)
 
 
-def drawing_scene(graph: nx.Graph, config: RenderConfig, legend: ScalarLegend | None) -> DrawingScene:
+def drawing_scene(
+    graph: nx.Graph,
+    config: RenderConfig,
+    legend: ScalarLegend | None,
+    state: SceneState | None = None,
+) -> DrawingScene:
     """Consume finished geometry/style as an owned graph for fitting and paint.
 
     Every node, edge and ID survives, with nodes ordered by integer ID so all
@@ -104,15 +119,15 @@ def drawing_scene(graph: nx.Graph, config: RenderConfig, legend: ScalarLegend | 
     graph.add_edges_from(
         (first, second, {BOND_APPEARANCE: data[BOND_APPEARANCE]}) for first, second, data in source.edges(data=True)
     )
-    return DrawingScene(graph, config, legend)
+    return DrawingScene(graph, config, legend, state if state is not None else SceneState())
 
 
 def apply_frame_pose(scene: DrawingScene, pose: RigidTransform, *, positions: np.ndarray | None = None) -> None:
     """Move owned drawing positions, cell and companions through one known pose."""
     pose.apply_positions(scene.graph, positions=positions)
-    if scene.config.cell_data is not None:
-        pose.apply_cell(scene.config.cell_data)
-    apply_companion_pose(scene.config, pose)
+    if scene.state.cell_data is not None:
+        pose.apply_cell(scene.state.cell_data)
+    apply_companion_pose(scene.config, pose, state=scene.state)
 
 
 def vector_segment(arrow: VectorArrow, global_scale: float) -> tuple[np.ndarray, np.ndarray]:
@@ -238,19 +253,20 @@ def scene_bounds(
     axis = None if rotation_axis is None else np.asarray(rotation_axis) / np.linalg.norm(rotation_axis)
     pivot = None if rotation_center is None else np.asarray(rotation_center)
     groups: list[tuple[np.ndarray, float | np.ndarray]] = []
+    state = scene.state
     focused = False
-    if cfg.protein_data is not None or cfg.overlay_proteins:
+    if state.protein_data is not None or state.overlay_proteins:
         from xyzrender.protein_scene import protein_scene_groups
 
-        prot_groups, focused = protein_scene_groups(cfg, graph)
+        prot_groups, focused = protein_scene_groups(cfg, state, graph)
         groups.extend(prot_groups)
     if not focused and len(positions) > 0:
         groups.insert(0, (positions, atom_pad))
     if not groups:
         groups.append((np.zeros((1, 3), dtype=float), 1.0))
-    if cfg.cell_data is not None and cfg.show_cell:
-        a, b, c = cfg.cell_data.lattice
-        origin = cfg.cell_data.cell_origin
+    if state.cell_data is not None and cfg.show_cell:
+        a, b, c = state.cell_data.lattice
+        origin = state.cell_data.cell_origin
         corners = np.array([origin + i * a + j * b + k * c for i, j, k in product((0, 1), repeat=3)])
         groups.append((corners, 0.0))
     for arrow in cfg.vectors:
@@ -269,7 +285,7 @@ def scene_bounds(
     # Union all populated static/frame cube surfaces before fitting, independently
     # of the molecular full-orbit envelope (skipped when cropped to a protein focus).
     if not focused:
-        for contour in (cfg.mo_contours, cfg.dens_contours, cfg.nci_contours):
+        for contour in (state.mo_contours, state.dens_contours, state.nci_contours):
             if contour is not None and any(lb.loops for lb in contour.lobes):
                 if contour.lobe_x_min is not None:
                     bounds.append(
@@ -280,14 +296,14 @@ def scene_bounds(
                     )
                 else:
                     bounds.append((np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])))
-        if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
-            esp = cfg.esp_surface
+        if state.esp_surface is not None and state.esp_surface.outer_loops:
+            esp = state.esp_surface
             if esp.img_bounds is not None:
                 ex0, ex1, ey0, ey1 = esp.img_bounds
                 bounds.append((np.array([ex0, ey0]), np.array([ex1, ey1])))
             else:
                 bounds.append((np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])))
-        for ms in cfg.mol_surfaces:
+        for ms in state.mol_surfaces:
             if ms.lobe is not None and ms.lobe.loops:
                 x0 = ms.lobe_x_min if ms.lobe_x_min is not None else ms.x_min
                 y0 = ms.lobe_y_min if ms.lobe_y_min is not None else ms.y_min
@@ -338,7 +354,7 @@ def _hull_edge_stroke(fill_hex: str) -> str:
 
 def _sphere_gradient_stops(
     color: Color,
-    cfg: RenderConfig,
+    cfg: RenderConfig | ElementStyle,
     strength: float,
     *,
     vdw: bool = False,
@@ -476,8 +492,15 @@ def _banded_polygon_svg(
     return "".join(svg)
 
 
-def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, _unique_ids: bool = True) -> str:
-    """Own a raw graph/config and admit its requested view before painting."""
+def render_svg(
+    graph,
+    config: RenderConfig | None = None,
+    *,
+    state: SceneState | None = None,
+    _log: bool = True,
+    _unique_ids: bool = True,
+) -> str:
+    """Own a raw graph/config/state and admit its requested view before painting."""
     from xyzrender.align import prepare_view
     from xyzrender.config import build_render_config
     from xyzrender.types import Molecule
@@ -485,11 +508,15 @@ def render_svg(graph, config: RenderConfig | None = None, *, _log: bool = True, 
     cfg = config or RenderConfig()
     validate_cmap_selection(atom=cfg.atom_cmap is not None, bond=cfg.bond_cmap is not None)
     owned = build_render_config(cfg, {})
-    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned.cell_data)
+    owned_state = copy.copy(state) if state is not None else SceneState()
+    owned_state.cell_data = copy.deepcopy(owned_state.cell_data)
+    owned_state.mol_surfaces = list(owned_state.mol_surfaces)
+    owned_state.overlay_proteins = list(owned_state.overlay_proteins)
+    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned_state.cell_data)
     capture_hydrogen_visibility(model.graph, owned)
-    prepare_view(model, owned)
+    prepare_view(model, owned, state=owned_state)
     legend = bind_appearance(model.graph, owned)
-    return _paint_svg(drawing_scene(model.graph, owned, legend), _log=_log, _unique_ids=_unique_ids)
+    return _paint_svg(drawing_scene(model.graph, owned, legend, owned_state), _log=_log, _unique_ids=_unique_ids)
 
 
 @dataclass
@@ -510,6 +537,7 @@ class _PaintContext:
 
     graph: nx.Graph
     cfg: RenderConfig
+    state: SceneState
     pos: np.ndarray
     symbols: list[str]
     idx_numbers: list[int | None]
@@ -567,7 +595,7 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
     hull_color_hex = palette[0]
     per_color: list[str] | None = None
     subsets = normalize_hull_subsets(cfg.hull_atom_indices) if cfg.hull_atom_indices is not None else None
-    vertex_sets = cfg.hull_vertex_sets
+    vertex_sets = ctx.state.hull_vertex_sets
     heavy_mask = np.array([s not in ("*", "H") for s in ctx.symbols]) if n > 0 else None
 
     if vertex_sets or subsets:
@@ -663,11 +691,12 @@ def _convex_hull_svg(ctx: _PaintContext, bonds: list[tuple[int, int, BondAppeara
 def _cell_box_svg(ctx: _PaintContext) -> list[str]:
     """Emit the 12 dashed unit-cell box edges behind atoms and bonds."""
     cfg = ctx.cfg
-    if cfg.cell_data is None or not cfg.show_cell:
+    cell_data = ctx.state.cell_data
+    if cell_data is None or not cfg.show_cell:
         return []
 
-    a_vec, b_vec, c_vec = cfg.cell_data.lattice[0], cfg.cell_data.lattice[1], cfg.cell_data.lattice[2]
-    orig3d = cfg.cell_data.cell_origin
+    a_vec, b_vec, c_vec = cell_data.lattice[0], cell_data.lattice[1], cell_data.lattice[2]
+    orig3d = cell_data.cell_origin
     verts = {
         (i, j, k): project_point(
             orig3d + i * a_vec + j * b_vec + k * c_vec,
@@ -704,15 +733,16 @@ def _build_depth_overlays(
 ) -> list[tuple[float, list[str]]]:
     """Build the z-sorted queue of depth-interleaved overlays (NCI, pore spheres, MO lobes)."""
     cfg = ctx.cfg
+    state = ctx.state
     n = len(ctx.symbols)
     overlays: list[tuple[float, list[str]]] = []
 
-    if cfg.pore_spheres and cfg.pore_node_ids:
+    if cfg.pore_spheres and state.pore_node_ids:
         from xyzrender.contours import resolve_surface_bands
         from xyzrender.hull import pore_size_colors
 
-        fp_colors = pore_size_colors(cfg.pore_node_ids, ctx.graph)
-        raw_pore_colors = fp_colors if len(set(fp_colors)) > 1 else [cfg.pore_sphere_color] * len(cfg.pore_node_ids)
+        fp_colors = pore_size_colors(state.pore_node_ids, ctx.graph)
+        raw_pore_colors = fp_colors if len(set(fp_colors)) > 1 else [cfg.pore_sphere_color] * len(state.pore_node_ids)
         pore_colors = [resolve_color(c) for c in raw_pore_colors]
         pore_flat = cfg.surface_style in ("flat", "creased") or cfg.surface_gradient_strength <= 0
         pore_stepped = (cfg.gradient == "bands" or cfg.surface_bands is not None) and cfg.surface_style not in (
@@ -745,10 +775,10 @@ def _build_depth_overlays(
             if pore_out_w > 0
             else 'stroke="none"'
         )
-        for pidx, p_node_ids in enumerate(cfg.pore_node_ids):
-            if cfg.pore_centroids and cfg.pore_radii and pidx < len(cfg.pore_centroids):
-                centroid = np.array(cfg.pore_centroids[pidx])
-                radius = cfg.pore_radii[pidx]
+        for pidx, p_node_ids in enumerate(state.pore_node_ids):
+            if state.pore_centroids and state.pore_radii and pidx < len(state.pore_centroids):
+                centroid = np.array(state.pore_centroids[pidx])
+                radius = state.pore_radii[pidx]
             else:
                 valid = [i for i in p_node_ids if 0 <= i < n]
                 if len(valid) < 3:
@@ -772,6 +802,7 @@ def _build_depth_overlays(
     overlays.extend(
         cube_surface_overlays(
             cfg,
+            state,
             ctx.scale,
             ctx.cx,
             ctx.cy,
@@ -786,17 +817,18 @@ def _build_depth_overlays(
         )
     )
 
-    for i, ms, lobe in _iter_mol_surfaces(cfg, "interleaved"):
+    for i, ms, lobe in _iter_mol_surfaces(state, "interleaved"):
         ms_lines = _mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}")
         if ms_lines:
             overlays.append((lobe.z_depth, ms_lines))
 
-    if cfg.protein_data is not None or cfg.overlay_proteins:
+    if state.protein_data is not None or state.overlay_proteins:
         from xyzrender.protein import build_protein_overlays
 
         overlays.extend(
             build_protein_overlays(
                 cfg,
+                state,
                 ctx.scale,
                 ctx.cx,
                 ctx.cy,
@@ -813,9 +845,9 @@ def _build_depth_overlays(
     return overlays
 
 
-def _iter_mol_surfaces(cfg: RenderConfig, layer: str) -> Iterator[tuple[int, MolecularSurface, LobeContour2D]]:
+def _iter_mol_surfaces(state: SceneState, layer: str) -> Iterator[tuple[int, MolecularSurface, LobeContour2D]]:
     """Yield ``(index, surface, lobe)`` for non-empty molecular surfaces on *layer*."""
-    for i, ms in enumerate(cfg.mol_surfaces):
+    for i, ms in enumerate(state.mol_surfaces):
         if ms.layer == layer and ms.lobe is not None and ms.lobe.loops:
             yield i, ms, ms.lobe
 
@@ -876,7 +908,7 @@ def _shaded_stroke(
     w: float,
     lpx: float,
     lpy: float,
-    shade_cfg: RenderConfig | None,
+    shade_cfg: ElementStyle | None,
 ) -> str:
     """Return an SVG stroke value — flat colour or perpendicular cylinder-shading gradient."""
     if shade_cfg is None:
@@ -1008,7 +1040,7 @@ def _emit_bond_line(
     *,
     ai: int,
     aj: int,
-    shade: RenderConfig | None,
+    shade: ElementStyle | None,
     op_attr: str,
     dash: str,
     by_element: bool,
@@ -1162,7 +1194,7 @@ def _paint_bond(
     si = blend_fog(stroke_color, ctx.fog_col, fi) if stroke_color and ctx.cfg.fog else stroke_color
     sj = blend_fog(stroke_color, ctx.fog_col, fj) if stroke_color and ctx.cfg.fog else stroke_color
 
-    segments: list[tuple[float, float, float, float, float, RenderConfig | None, str]] = []
+    segments: list[tuple[float, float, float, float, float, ElementStyle | None, str]] = []
     if style == BondStyle.DASHED:
         dm, gm = bcfg.ts_dash
         dash = f' stroke-dasharray="{bw * dm:.1f},{bw * gm:.1f}"'
@@ -1528,6 +1560,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     """
     graph = scene.graph
     cfg = scene.config
+    state = scene.state
     scale, cx, cy, canvas_w, canvas_h = fit_scene(scene)
     node_ids = list(graph)
     n = len(node_ids)
@@ -1565,10 +1598,10 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     cbar_palette: str | None = None
     if cfg.cbar and scene.legend is not None:
         cbar_vmin, cbar_vmax, cbar_palette = scene.legend.vmin, scene.legend.vmax, scene.legend.palette
-    elif cfg.cbar and cfg.esp_surface is not None:
-        cbar_vmin = cfg.esp_surface.esp_vmin
-        cbar_vmax = cfg.esp_surface.esp_vmax
-        cbar_palette = cfg.esp_surface.palette
+    elif cfg.cbar and state.esp_surface is not None:
+        cbar_vmin = state.esp_surface.esp_vmin
+        cbar_vmax = state.esp_surface.esp_vmax
+        cbar_palette = state.esp_surface.palette
 
     cb_extra_w = (
         colorbar_extra_width(cbar_vmin, cbar_vmax, fs_label, cfg.cbar_unit)
@@ -1580,10 +1613,10 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     bonds, has_solid_bond = _drawing_bonds(scene)
     hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
     protein_z_bounds: tuple[float, float] | None = None
-    if cfg.protein_data is not None:
+    if state.protein_data is not None:
         from xyzrender.protein_scene import protein_z_bounds as _protein_z_bounds
 
-        protein_z_bounds = _protein_z_bounds(cfg, graph, pos)
+        protein_z_bounds = _protein_z_bounds(cfg, state, graph, pos)
     if n > 0:
         if protein_z_bounds is not None:
             z_front, zr = protein_z_bounds[0], max(protein_z_bounds[1], 1e-6)
@@ -1604,6 +1637,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     ctx = _PaintContext(
         graph=graph,
         cfg=cfg,
+        state=state,
         pos=pos,
         symbols=symbols,
         idx_numbers=idx_numbers,
@@ -1670,7 +1704,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     atom_defs_index = len(svg)
 
     # --- Back layers: back molecular surfaces, convex hull, unit cell box, z-sorted surface overlays ---
-    for i, ms, _ in _iter_mol_surfaces(cfg, "back"):
+    for i, ms, _ in _iter_mol_surfaces(state, "back"):
         svg.extend(_mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}"))
     svg.extend(_convex_hull_svg(ctx, bonds))
     svg.extend(_cell_box_svg(ctx))
@@ -1816,19 +1850,29 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             _emit_vec(vi, draw_shaft=False)
 
     # --- Top layers: molecular surfaces, VdW, annotations, on-top vectors, colorbar ---
-    for i, ms, _ in _iter_mol_surfaces(cfg, "front"):
+    for i, ms, _ in _iter_mol_surfaces(state, "front"):
         svg.extend(_mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}"))
     _paint_vdw_overlay(ctx, svg, z_order, vdw_set, vdw_radii)
     if cfg.annotations:
         svg.extend(
             _annotations_svg(cfg, pos, hidden, scale, cx, cy, canvas_w, canvas_h, fog_f, fog_col, bw, fs_label, radii)
         )
-    if cfg.protein_data is not None and cfg.protein_pocket_labels and cfg.protein_data.pocket_labels:
+    if state.protein_data is not None and cfg.protein_pocket_labels and state.protein_data.pocket_labels:
         from xyzrender.protein import protein_pocket_labels_svg
 
         svg.extend(
             protein_pocket_labels_svg(
-                cfg, graph, scale, cx, cy, canvas_w, canvas_h, fs_label, project_fn=project_point, text_fn=_text_svg
+                cfg,
+                state,
+                graph,
+                scale,
+                cx,
+                cy,
+                canvas_w,
+                canvas_h,
+                fs_label,
+                project_fn=project_point,
+                text_fn=_text_svg,
             )
         )
     for vi, va in enumerate(cfg.vectors):

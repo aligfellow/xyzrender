@@ -17,12 +17,21 @@ import networkx as nx
 import numpy as np
 import pytest
 
+import xyzrender as xr
+import xyzrender.align as align_mod
+from tests.conftest import make_graph
 from xyzrender.align import (
     _align_metal_fragments,
     align_with_selection,
     best_fit_align,
+    hkl_view_pose,
     kabsch_with_pivot,
+    parse_camera_rotation,
 )
+from xyzrender.overlay import align as overlay_align
+from xyzrender.selectors import resolve_atom_indices
+from xyzrender.types import CellData
+from xyzrender.utils import kabsch_rotation
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -56,20 +65,18 @@ def _build_mxy_complex(metal: str, ligands: list[str]) -> nx.Graph:
 
 def _build_alkoxide() -> nx.Graph:
     """Li-O-C-C-H chain + an isolated Li + isolated O (no Li-O bond)."""
-    g = nx.Graph()
-    atoms = [
-        ("Li", (0.0, 0.0, 0.0)),
-        ("O", (1.8, 0.0, 0.0)),
-        ("C", (3.0, 0.0, 0.0)),
-        ("C", (3.0, 1.5, 0.0)),
-        ("H", (4.0, 1.5, 0.0)),
-        ("Li", (-1.5, 1.0, 0.0)),
-        ("O", (0.0, 5.0, 0.0)),
-    ]
-    for i, (s, p) in enumerate(atoms):
-        g.add_node(i, symbol=s, position=p)
-    g.add_edges_from([(0, 1), (1, 2), (2, 3), (3, 4)])
-    return g
+    return make_graph(
+        [
+            ("Li", (0.0, 0.0, 0.0)),
+            ("O", (1.8, 0.0, 0.0)),
+            ("C", (3.0, 0.0, 0.0)),
+            ("C", (3.0, 1.5, 0.0)),
+            ("H", (4.0, 1.5, 0.0)),
+            ("Li", (-1.5, 1.0, 0.0)),
+            ("O", (0.0, 5.0, 0.0)),
+        ],
+        [(0, 1), (1, 2), (2, 3), (3, 4)],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -280,8 +287,6 @@ def test_align_metal_fragments_errors_without_metals() -> None:
 
 def test_overlay_align_dispatches_string_to_selector_path() -> None:
     """overlay.align() with a string spec routes through resolve_atom_indices + align_with_selection."""
-    from xyzrender.overlay import align as overlay_align
-
     g_ref = _build_mxy_complex("Pt", ["Cl", "Br", "P", "N"])
     rot = _rotation_z(30.0)
     g_mob = _rigid_transform_graph(g_ref, rot, np.array([2.0, 0.0, 0.0]))
@@ -292,62 +297,33 @@ def test_overlay_align_dispatches_string_to_selector_path() -> None:
 
 
 def test_selector_specific_element_tokens_stay_literal() -> None:
-    """Element-symbol tokens (Li, O, …) are literal: ALL atoms of that element.
-
-    Only category tokens (L, het) are graph-context-aware.  Specific
-    elements never get narrowed by graph connectivity.
-    """
-    from xyzrender.selectors import resolve_atom_indices
-
+    """Element-symbol tokens (Li, O, …) are literal: ALL atoms of that element."""
     g = _build_alkoxide()
     atoms = resolve_atom_indices("Li,O", g)
-    syms = sorted(g.nodes[n]["symbol"] for n in atoms)
-    assert syms == ["Li", "Li", "O", "O"]  # both Lis + both Os, no narrowing
+    assert sorted(g.nodes[n]["symbol"] for n in atoms) == ["Li", "Li", "O", "O"]
 
 
 def test_selector_l_narrows_to_coord_shell_when_metals_present() -> None:
-    """L = "ligand" = atoms bonded to a metal when graph has metals."""
-    from xyzrender.selectors import resolve_atom_indices
-
-    g = _build_alkoxide()  # has Li atoms (metals)
+    """L = 'ligand' = atoms bonded to a metal when graph has metals."""
+    g = _build_alkoxide()
     atoms = resolve_atom_indices("L", g)
-    # Only the O bonded to Li (atom 1) qualifies as a ligand.  The isolated O
-    # (atom 6) and C/H atoms not bonded to Li are excluded.
-    assert 1 in atoms  # O bonded to Li → ligand
-    assert 6 not in atoms  # isolated O → not a ligand
-    # Only atoms bonded to Li[0] are in the coord shell
-    syms_bonded_to_li = {g.nodes[n]["symbol"] for n in atoms}
-    assert "Li" not in syms_bonded_to_li  # Li is metal, not ligand
+    assert 1 in atoms
+    assert 6 not in atoms
+    assert "Li" not in {g.nodes[n]["symbol"] for n in atoms}
 
 
 def test_selector_l_falls_back_to_all_nonmetals_when_no_metals() -> None:
     """L on a pure-organic graph = all non-metals (no narrowing possible)."""
-    from xyzrender.selectors import resolve_atom_indices
-
-    g = nx.Graph()
-    for i, (s, p) in enumerate(
-        [
-            ("C", (0, 0, 0)),
-            ("C", (1.5, 0, 0)),
-            ("O", (3, 0, 0)),
-            ("H", (0, 1, 0)),
-        ]
-    ):
-        g.add_node(i, symbol=s, position=p)
-    g.add_edges_from([(0, 1), (1, 2), (0, 3)])
-    atoms = resolve_atom_indices("L", g)
-    syms = sorted(g.nodes[n]["symbol"] for n in atoms)
-    assert syms == ["C", "C", "H", "O"]
+    g = make_graph(
+        [("C", (0.0, 0.0, 0.0)), ("C", (1.5, 0.0, 0.0)), ("O", (3.0, 0.0, 0.0)), ("H", (0.0, 1.0, 0.0))],
+        [(0, 1), (1, 2), (0, 3)],
+    )
+    assert sorted(g.nodes[n]["symbol"] for n in resolve_atom_indices("L", g)) == ["C", "C", "H", "O"]
 
 
 def test_hkl_view_pose_negative_and_length_validation() -> None:
     """Leading '-' flips the viewing direction; non-3-digit strings are rejected."""
-    from xyzrender.align import hkl_view_pose
-    from xyzrender.types import CellData
-
-    g = nx.Graph()
-    g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    g.add_node(1, symbol="C", position=(1.0, 1.0, 0.0))
+    g = make_graph([("C", (0.0, 0.0, 0.0)), ("C", (1.0, 1.0, 0.0))])
     cell = CellData(lattice=np.eye(3) * 5.0)
 
     pos_pose = hkl_view_pose(g, cell, "110")
@@ -363,21 +339,16 @@ def test_hkl_view_pose_negative_and_length_validation() -> None:
 
 def test_align_metal_fragments_deduplicates_metal_sets(monkeypatch) -> None:
     """Multi-metal clusters do not repeat identical _align_anchored calls k! times."""
-    import xyzrender.align as align_mod
-
-    g = nx.Graph()
-    coords = [
-        ("Fe", (0.0, 0.0, 0.0)),
-        ("Fe", (2.5, 0.0, 0.0)),
-        ("Fe", (1.25, 2.2, 0.0)),
-        ("O", (1.25, 0.7, 1.2)),
-        ("O", (1.25, 0.7, -1.2)),
-    ]
-    for i, (sym, pos) in enumerate(coords):
-        g.add_node(i, symbol=sym, position=pos)
-    for m in (0, 1, 2):
-        g.add_edge(m, 3)
-        g.add_edge(m, 4)
+    g = make_graph(
+        [
+            ("Fe", (0.0, 0.0, 0.0)),
+            ("Fe", (2.5, 0.0, 0.0)),
+            ("Fe", (1.25, 2.2, 0.0)),
+            ("O", (1.25, 0.7, 1.2)),
+            ("O", (1.25, 0.7, -1.2)),
+        ],
+        [(m, o) for m in (0, 1, 2) for o in (3, 4)],
+    )
 
     calls = 0
     orig = align_mod._align_anchored
@@ -389,42 +360,25 @@ def test_align_metal_fragments_deduplicates_metal_sets(monkeypatch) -> None:
 
     monkeypatch.setattr(align_mod, "_align_anchored", spy)
     align_mod._align_metal_fragments(g, g.copy())
-    # 3 metals -> only 1 unique 3-metal subset pair (not 3! = 6 permutations)
     assert calls == 1
 
 
 def test_kabsch_with_pivot_minimizes_pivot_centered_objective() -> None:
     """Fixed-pivot Kabsch must optimize rotation about the pivot, not the anchor centroid."""
-    from xyzrender.align import kabsch_with_pivot
-    from xyzrender.utils import kabsch_rotation
-
-    # Pivot at origin; two non-rigid anchors with unequal lengths so anchor centroid != pivot.
-    ref = np.array(
-        [
-            [0.0, 0.0, 0.0],  # pivot
-            [2.0, 0.0, 0.0],  # anchor 1
-            [0.0, 1.0, 0.0],  # anchor 2
-        ]
-    )
-    # Mobile has anchor 1 stretched (3.0) and rotated by 25 deg around z.
+    ref = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     ang = np.deg2rad(25.0)
     rz = np.array([[np.cos(ang), -np.sin(ang), 0.0], [np.sin(ang), np.cos(ang), 0.0], [0.0, 0.0, 1.0]])
-    mob_unrot = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    mob = mob_unrot @ rz.T + np.array([5.0, -3.0, 2.0])
+    mob = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 1.0, 0.0]]) @ rz.T + np.array([5.0, -3.0, 2.0])
 
     aligned = kabsch_with_pivot(ref, mob, [1, 2], [1, 2], [0], [0])
-    # Pivot coincides exactly
     np.testing.assert_allclose(aligned[0], ref[0], atol=1e-12)
 
-    # Objective around fixed pivot: sum ||R (m_i - p_m) - (r_i - p_r)||^2
     err_opt = float(np.sum((aligned[[1, 2]] - ref[[1, 2]]) ** 2))
-    # Old buggy re-centered rotation gives a strictly larger objective
     rot_centered = kabsch_rotation(mob[[1, 2]] - mob[0], ref[[1, 2]] - ref[0], center=True)
     aligned_centered = (mob - mob[0]) @ rot_centered.T + ref[0]
     err_centered = float(np.sum((aligned_centered[[1, 2]] - ref[[1, 2]]) ** 2))
     assert err_opt < err_centered - 1e-3
 
-    # Any small SO(3) perturbation around the optimal rotation increases the objective
     for eps in (-0.02, 0.02):
         for axis in (0, 1, 2):
             c, s = np.cos(eps), np.sin(eps)
@@ -436,3 +390,19 @@ def test_kabsch_with_pivot_minimizes_pivot_centered_objective() -> None:
                 d_r = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
             perturbed = (aligned[[1, 2]] - ref[0]) @ d_r.T + ref[0]
             assert float(np.sum((perturbed - ref[[1, 2]]) ** 2)) >= err_opt - 1e-12
+
+
+def test_parse_camera_rotation_and_render_rot(caffeine):
+    """parse_camera_rotation composes x:-30,y:90 cleanly, validates axes, and applies with orient=False."""
+    rot_m = parse_camera_rotation("x:-30,y:90")
+    assert rot_m.shape == (3, 3)
+    assert np.allclose(rot_m.T @ rot_m, np.eye(3), atol=1e-12)
+    assert np.allclose(parse_camera_rotation(["x:-30", "y:90"]), rot_m, atol=1e-12)
+    with pytest.raises(ValueError, match="Invalid rot"):
+        parse_camera_rotation("bad")
+    with pytest.raises(ValueError, match="Invalid rot axis"):
+        parse_camera_rotation("w:30")
+
+    svg_raw = str(xr.render(caffeine, orient=False, canvas_size=200))
+    svg_rot = str(xr.render(caffeine, orient=False, rot="y:90", canvas_size=200))
+    assert svg_raw != svg_rot

@@ -14,6 +14,8 @@ from xyzrender.utils import transform_points
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from xyzrender.types import SurfaceCache
+
 
 def _as_f32_flat(vol: np.ndarray) -> tuple[np.ndarray, tuple[int, int, int]]:
     """Return contiguous float32 ravelled view and 3D shape of *vol*."""
@@ -679,12 +681,12 @@ def _get_isosurface_active_cells(
     cube: CubeData,
     isovalue: float,
     *,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> _ActiveIsosurfaceCells | None:
     """Return active-cell mask, AABB corners, and surface-shell centers for ``cube >= isovalue``."""
-    key = ("_active_cells", id(cube), id(cube.grid_data), float(isovalue))
-    if cache is not None and key in cache:
-        return cache[key]
+    key = (id(cube), id(cube.grid_data), float(isovalue))
+    if cache is not None and key in cache.active_cells:
+        return cache.active_cells[key]
 
     vflat, vshape = _as_f32_flat(cube.grid_data)
     if vshape[0] < 2 or vshape[1] < 2 or vshape[2] < 2:
@@ -717,7 +719,7 @@ def _get_isosurface_active_cells(
                 cell_radius=r_cell,
             )
     if cache is not None:
-        cache[key] = result
+        cache.active_cells[key] = result
     return result
 
 
@@ -734,7 +736,7 @@ def raycast_cube_isosurface(
     full_max: bool = False,
     res: int = 140,
     fixed_bounds: tuple[float, float, float, float] | None = None,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> CubeRaycast2D | None:
     """March orthographic rays front-to-back through a 3D cube via exact active-cell 3D DDA."""
     active_info = _get_isosurface_active_cells(dens_cube, isovalue, cache=cache)

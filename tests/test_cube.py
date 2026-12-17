@@ -1,234 +1,203 @@
-"""Tests for cube file parsing and MO math: marching squares, segment chaining, 3D lobe finding."""
+"""Tests for cube I/O, binary/EDT transforms, coarse refinement, marching squares, and contour primitives."""
 
 from __future__ import annotations
 
-import numpy as np
+from dataclasses import dataclass
 
-from xyzrender.contours import CropWindow, _marching_squares_levels_chained, cube_corners_ang, pad_and_contour
-from xyzrender.cube import BOHR_TO_ANG, CubeData, parse_cube
+import numpy as np
+import pytest
+from numpy.lib.stride_tricks import sliding_window_view
+
+from tests.conftest import make_cube, make_graph
+from xyzrender.api import render
+from xyzrender.contours import (
+    CropWindow,
+    LobeContour2D,
+    _marching_squares_levels_chained,
+    cube_corners_ang,
+    extract_depth_creases,
+    extract_mesh_geometry,
+    extract_neutral_shade_bands,
+    extract_shaded_bands,
+    gaussian_blur_2d,
+    half_lambert_field,
+    lobe_effective_z,
+    open_path_to_d,
+    pad_and_contour,
+    pad_and_contour_levels,
+    render_lobe_svg,
+    simplify_loop,
+    voxel_positions_ang,
+)
+from xyzrender.cube import BOHR_TO_ANG, edt_3d, is_binary_grid, parse_cube, refine_coarse_cube, smooth_binary_cube
 from xyzrender.cube_surfaces import find_3d_lobes
+from xyzrender.raycast import _get_isosurface_active_cells
+from xyzrender.types import Molecule, SurfaceCache
 
 # ---------------------------------------------------------------------------
-# marching squares & closed contour extraction
+# Marching squares, contour extraction, simplification & shading bands
 # ---------------------------------------------------------------------------
 
 
 def _circle_grid(radius: float = 3.0, size: int = 20) -> np.ndarray:
-    """Create a 2D grid with a filled circle (values > 0 inside)."""
     y, x = np.mgrid[0:size, 0:size]
-    cx, cy = size / 2, size / 2
-    return radius**2 - ((x - cx) ** 2 + (y - cy) ** 2)
+    return radius**2 - ((x - size / 2) ** 2 + (y - size / 2) ** 2)
 
 
-def test_pad_and_contour_circle():
+def test_pad_and_contour_circle_empty_and_tiny():
     grid = _circle_grid()
     crop = CropWindow(0, grid.shape[0], 0, grid.shape[1], grid.shape[0])
     loops = pad_and_contour(grid, 0.0, crop, min_perimeter=2.0, adaptive_tol=None)
     assert len(loops) == 1
     assert len(loops[0]) >= 8
 
-
-def test_pad_and_contour_empty_and_tiny():
-    crop10 = CropWindow(0, 10, 0, 10, 10)
-    assert pad_and_contour(np.zeros((10, 10)), 1.0, crop10) == []
+    assert pad_and_contour(np.zeros((10, 10)), 1.0, CropWindow(0, 10, 0, 10, 10)) == []
     assert _marching_squares_levels_chained(np.ones((5, 5)), np.array([0.5])) == [[]]
     assert _marching_squares_levels_chained(np.array([[1.0]]), np.array([0.5])) == [[]]
 
 
-# ---------------------------------------------------------------------------
-# find_3d_lobes
-# ---------------------------------------------------------------------------
+def test_marching_squares_steps_saddles_and_float32_closure():
+    """Vectorized marching squares closes step, saddle, and noisy float32 loops cleanly."""
+    for arr in (
+        np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+        np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]),
+        np.array([[0.0, 0.0], [0.0, 1.0]]),
+    ):
+        assert len(_marching_squares_levels_chained(np.pad(arr, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
 
-
-def _two_blob_grid() -> np.ndarray:
-    """Small 10x10x10 grid with two separated positive blobs."""
-    g = np.zeros((10, 10, 10))
-    g[1:4, 1:4, 1:4] = 1.0  # blob A at corner
-    g[6:9, 6:9, 6:9] = 1.0  # blob B at opposite corner
-    return g
-
-
-def test_find_lobes_two_positive():
-    lobes = find_3d_lobes(_two_blob_grid(), isovalue=0.5)
-    pos_lobes = [lb for lb in lobes if lb.phase == "pos"]
-    assert len(pos_lobes) == 2
-
-
-def test_find_lobes_pos_and_neg():
-    g = _two_blob_grid()
-    g[6:9, 6:9, 6:9] = -1.0  # make second blob negative
-    lobes = find_3d_lobes(g, isovalue=0.5)
-    phases = {lb.phase for lb in lobes}
-    assert phases == {"pos", "neg"}
-
-
-def test_find_lobes_empty():
-    g = np.zeros((5, 5, 5))
-    assert find_3d_lobes(g, isovalue=0.5) == []
-
-
-# ---------------------------------------------------------------------------
-# cube_corners_ang
-# ---------------------------------------------------------------------------
-
-
-def test_cube_corners():
-    cube = CubeData(
-        atoms=[],
-        origin=np.array([0.0, 0.0, 0.0]),
-        steps=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
-        grid_shape=(3, 3, 3),
-        grid_data=np.zeros((3, 3, 3)),
-        mo_index=None,
+    # Case 5 & Case 10 saddles (center=0.5: 0.6 -> 2 loops, 0.4 -> 1 loop)
+    g5 = np.array(
+        [[0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32
     )
-    corners = cube_corners_ang(cube)
-    assert corners.shape == (8, 3)
-    # Origin corner should be (0,0,0) in Angstrom
-    assert np.allclose(corners[0], [0.0, 0.0, 0.0])
-    # Far corner: (2,2,2) Bohr -> Angstrom
-    assert np.allclose(corners[-1], np.array([2.0, 2.0, 2.0]) * BOHR_TO_ANG)
-
-
-# ---------------------------------------------------------------------------
-# parse_cube (synthetic file)
-# ---------------------------------------------------------------------------
-
-
-def test_parse_cube_synthetic(tmp_path):
-    """Parse a minimal synthetic cube file with 1 atom and a 2x2x2 grid."""
-    cube_file = tmp_path / "test.cube"
-    cube_file.write_text(
-        "title\n"
-        "comment\n"
-        " -1   0.0  0.0  0.0\n"
-        "  2   1.0  0.0  0.0\n"
-        "  2   0.0  1.0  0.0\n"
-        "  2   0.0  0.0  1.0\n"
-        "  6   6.0   0.0  0.0  0.0\n"
-        "    1   42\n"
-        " 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8\n"
+    g10 = np.array(
+        [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32
     )
-    cube = parse_cube(cube_file)
-    assert len(cube.atoms) == 1
-    assert cube.atoms[0][0] == "C"  # Z=6 -> carbon
-    assert cube.grid_shape == (2, 2, 2)
-    assert cube.grid_data.shape == (2, 2, 2)
-    assert cube.mo_index == 42
-    assert np.isclose(cube.grid_data[0, 0, 0], 0.1)
-    assert np.isclose(cube.grid_data[1, 1, 1], 0.8)
+    for arr in (g5, g10):
+        assert len(_marching_squares_levels_chained(arr, np.array([0.6]))[0]) == 2
+        assert len(_marching_squares_levels_chained(arr, np.array([0.4]))[0]) == 1
+
+    # Shared horizontal/vertical edges in float32 must never split loops
+    rng = np.random.default_rng(42)
+    yy, xx = np.mgrid[0:60, 0:60]
+    base = np.exp(-((xx - 30.0) ** 2 + (yy - 30.0) ** 2) / 140.0).astype(np.float32)
+    for thr in np.linspace(0.05, 0.85, 25):
+        field = np.pad(base + rng.normal(0.0, 1e-4, base.shape).astype(np.float32), 1, constant_values=-1.0)
+        loops = _marching_squares_levels_chained(field, np.array([float(thr)]))[0]
+        assert len(loops) >= 1
+        for lp in loops:
+            assert len(lp) >= 3
+            assert float(np.linalg.norm(lp[0] - lp[-1])) < 1.5
 
 
-def test_parse_cube_data_count_mismatch_raises_value_error(tmp_path):
-    import pytest
-
-    from xyzrender.cube import parse_cube
-
-    bad_cube = tmp_path / "truncated.cube"
-    bad_cube.write_text(
-        "comment 1\n"
-        "comment 2\n"
-        "1 0.0 0.0 0.0\n"
-        "2 0.5 0.0 0.0\n"
-        "2 0.0 0.5 0.0\n"
-        "2 0.0 0.0 0.5\n"
-        "1 1.0 0.0 0.0 0.0\n"
-        "0.1 0.2 0.3\n"
-    )
-    with pytest.raises(ValueError, match="Cube data count mismatch"):
-        parse_cube(str(bad_cube))
-
-
-def test_empty_smi_and_missing_abinit_keywords_raise_value_error(tmp_path):
-    import pytest
-
-    from xyzrender.inputs import parse_abinit_input
-    from xyzrender.readers import load_molecule
-
-    empty_smi = tmp_path / "empty.smi"
-    empty_smi.write_text("\n")
-    with pytest.raises(ValueError, match="Empty SMILES file"):
-        load_molecule(str(empty_smi))
-
-    bad_abinit = tmp_path / "bad.abi"
-    bad_abinit.write_text("# missing natom/ntypat\nacell 5 5 5\n")
-    with pytest.raises(ValueError, match="missing required"):
-        parse_abinit_input(str(bad_abinit))
-
-
-def test_marching_squares_even_cases():
-    """Vectorized marching squares must close loops on horizontal, vertical, and corner steps."""
-    # Horizontal step: top row 0, bottom row 1
-    horiz = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
-    assert len(_marching_squares_levels_chained(np.pad(horiz, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
-
-    # Vertical step: left col 0, right col 1
-    vert = np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]])
-    assert len(_marching_squares_levels_chained(np.pad(vert, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
-
-    # Single bottom-right corner above threshold
-    corner = np.array([[0.0, 0.0], [0.0, 1.0]])
-    assert len(_marching_squares_levels_chained(np.pad(corner, 1, constant_values=-1.0), np.array([0.5]))[0]) == 1
-
-
-def test_crop_window_exact_world_mapping():
-    """CropWindow maps cropped marching-squares coordinates back to exact world coordinates."""
-    proj_res = 21  # indices 0..20 across [0.0, 20.0] -> 1.0 Å per cell
-    bounds = (0.0, 20.0, 0.0, 20.0)
-    r0, r1, c0, c1 = 5, 15, 4, 14  # 10x10 crop: x in [4, 13], y in [5, 14]
-    crop = CropWindow(r0=r0, r1=r1, c0=c0, c1=c1, res=proj_res)
-
-    # Interior Gaussian centered at (9.5, 8.5) -> contour centroid must sit at world (8.5, 9.5)
+def test_crop_window_and_pad_and_contour_levels_edge_cases():
+    """CropWindow maps cropped contours back to world coordinates; unsorted/NaN/empty levels stay safe."""
+    proj_res = 21
+    crop = CropWindow(r0=5, r1=15, c0=4, c1=14, res=proj_res)
     yy, xx = np.mgrid[0:proj_res, 0:proj_res]
     grid = np.exp(-((xx - 8.5) ** 2 + (yy - 9.5) ** 2) / 4.0)
     loops = pad_and_contour(crop.slice_of(grid), 0.5, crop, min_perimeter=2.0, spacing=1.0, adaptive_tol=None)
     assert len(loops) == 1
-    world_x = bounds[0] + (loops[0][:, 1] / (crop.res - 1)) * (bounds[1] - bounds[0])
-    world_y = bounds[2] + (loops[0][:, 0] / (crop.res - 1)) * (bounds[3] - bounds[2])
+    world_x = (loops[0][:, 1] / (crop.res - 1)) * 20.0
+    world_y = (loops[0][:, 0] / (crop.res - 1)) * 20.0
     np.testing.assert_allclose([world_x.mean(), world_y.mean()], [8.5, 9.5], atol=0.1)
 
+    field = np.zeros((12, 12), dtype=np.float32)
+    field[3:9, 3:9] = 1.0
+    field[5:7, 5:7] = 2.0
+    crop12 = CropWindow(0, 12, 0, 12, 12)
+    unsorted = pad_and_contour_levels(field, [1.5, 0.5, float("nan")], crop12, min_perimeter=2.0)
+    assert len(unsorted) == 3
+    assert unsorted[0]
+    assert unsorted[1]
+    assert unsorted[2] == []
+    assert pad_and_contour_levels(np.empty((0, 0), dtype=np.float32), [0.5], crop12) == [[]]
 
-def test_contours_mesh_contour_dot_and_open_path_svg():
-    """extract_mesh_geometry, open_path_to_d, and render_lobe_svg cover mesh/contour/dot modes."""
-    from dataclasses import dataclass
 
-    from xyzrender.contours import (
-        LobeContour2D,
-        extract_mesh_geometry,
-        open_path_to_d,
-        render_lobe_svg,
+def test_simplify_loop_bisects_collinear_edges_and_preserves_hairpin():
+    """simplify_loop bisects long edges cleanly and retains far hairpin apices."""
+    side = np.linspace(0.0, 40.0, 41)
+    sq = np.vstack(
+        [
+            np.column_stack([np.zeros(40), side[:-1]]),
+            np.column_stack([side[:-1], np.full(40, 40.0)]),
+            np.column_stack([np.full(40, 40.0), side[:0:-1]]),
+            np.column_stack([side[:0:-1], np.zeros(40)]),
+        ]
     )
+    assert len(simplify_loop(sq, tol=0.55, max_segment=12.0)) <= 24
 
-    @dataclass
-    class _Grid:
-        resolution: int = 41
-        x_min: float = -4.0
-        x_max: float = 4.0
-        y_min: float = -4.0
-        y_max: float = 4.0
+    hairpin = np.array([[0.0, 0.0], [10.0, 0.0], [0.01, 0.05], [0.0, 0.0]])
+    assert float(simplify_loop(hairpin, tol=0.5)[:, 0].max()) > 9.0
 
+
+def test_shaded_neutral_bands_depth_creases_and_lobe_effective_z():
+    """Shading bands, neutral flat-patch bands, occlusion depth creases, and lobe_effective_z invariants."""
+    crop = CropWindow(0, 40, 0, 40, 40)
+
+    # 1. Flat front patch emits zero spurious neutral shade loops
+    mask_sq = np.zeros((40, 40), dtype=bool)
+    mask_sq[15:25, 15:25] = True
+    nrms = np.zeros((40, 40, 3), dtype=np.float32)
+    nrms[:, :, 2] = 1.0
+    shade = half_lambert_field(nrms, mask_sq, extrap_sigma=1.4, blur_sigma=1.0)
+    sh_b, _ = extract_neutral_shade_bands(shade, mask_sq, crop, surface_style="banded", surface_gradient_strength=1.25)
+    assert sh_b == []
+
+    # 2. surface_bands=2 places threshold at midpoint (never collapsing 0.90-peak dome to 0 bands)
+    yy, xx = np.mgrid[0:40, 0:40]
+    r2 = (xx - 20.0) ** 2 + (yy - 20.0) ** 2
+    lf = np.clip(0.90 - 0.55 * (r2 / 144.0), 0.25, 0.90).astype(np.float32)
+    assert len(extract_shaded_bands(lf, r2 <= 12.0**2, crop, n_bands=2, fixed_range=(0.24, 0.94))) == 1
+
+    # 3. Depth step produces interior crease chains; smooth ramp produces none
+    mask_big = np.zeros((40, 40), dtype=bool)
+    mask_big[4:36, 4:36] = True
+    z_step = np.broadcast_to(np.where(np.arange(40)[None, :] < 20, 4.0, 0.0).astype(np.float32), (40, 40)).copy()
+    creases = extract_depth_creases(z_step, mask_big, crop, dz_jump=1.5)
+    assert len(creases) >= 1
+    assert all(ch.ndim == 2 and ch.shape[1] == 2 and len(ch) >= 2 for ch in creases)
+    z_smooth = np.broadcast_to(np.linspace(0.0, 2.0, 40, dtype=np.float32)[None, :], (40, 40)).copy()
+    assert extract_depth_creases(z_smooth, mask_big, crop, dz_jump=1.5) == []
+
+    # 4. MO lobe_effective_z preserves relative order of front lobes sharing an atom
+    lobe_far = LobeContour2D(loops=[], phase="pos", z_depth=1.0, voxel_pos=np.array([[0.0, 0.0, 1.0]]))
+    lobe_near = LobeContour2D(loops=[], phase="pos", z_depth=3.0, voxel_pos=np.array([[0.0, 0.0, 3.0]]))
+    z_far = lobe_effective_z(lobe_far, np.array([[0.0, 0.0, 0.0]]), np.array([1.0]))
+    z_near = lobe_effective_z(lobe_near, np.array([[0.0, 0.0, 0.0]]), np.array([1.0]))
+    assert z_near > z_far > 0.0
+
+
+@dataclass
+class _Grid2D:
+    resolution: int = 41
+    x_min: float = -4.0
+    x_max: float = 4.0
+    y_min: float = -4.0
+    y_max: float = 4.0
+
+
+def test_extract_mesh_geometry_open_path_and_lobe_svg_styles():
+    """extract_mesh_geometry, open_path_to_d, and render_lobe_svg cover schematic/contour/mesh/dot modes."""
     yy, xx = np.mgrid[0:41, 0:41]
     field = np.exp(-((xx - 20.0) ** 2 + (yy - 20.0) ** 2) / 50.0)
-    crop = CropWindow(0, 41, 0, 41, 41)
-    loops = pad_and_contour(field, 0.3, crop, min_perimeter=4.0, adaptive_tol=None)
+    loops = pad_and_contour(field, 0.3, CropWindow(0, 41, 0, 41, 41), min_perimeter=4.0, adaptive_tol=None)
     iso_loops, grid_lines = extract_mesh_geometry(field, 0.3, np.zeros(2), n_iso_levels=4, n_lines=6)
-    assert len(iso_loops) > 0
-    assert len(grid_lines) > 0
+    assert iso_loops
+    assert grid_lines
 
     # Border-touching field still yields closed contour rings (no open border chords)
     corner_field = np.exp(-((xx - 2.0) ** 2 + (yy - 2.0) ** 2) / 40.0)
     corner_loops, _ = extract_mesh_geometry(corner_field, 0.2, np.zeros(2), n_iso_levels=3, n_lines=0)
-    assert len(corner_loops) > 0
-    for lp in corner_loops:
-        assert float(np.linalg.norm(lp[0] - lp[-1])) < 2.5
+    assert corner_loops
+    assert all(float(np.linalg.norm(lp[0] - lp[-1])) < 2.5 for lp in corner_loops)
 
-    grid = _Grid()
+    grid = _Grid2D()
     open_d = open_path_to_d(grid_lines[0], grid, 20.0, 0.0, 0.0, 200, 200)
     assert open_d is not None
     assert open_d.startswith("M")
     assert not open_d.endswith(("Z", "z"))
 
     lobe = LobeContour2D(loops=loops, phase="pos", z_depth=0.0, mesh_iso_loops=iso_loops, mesh_grid_lines=grid_lines)
-
     solid = "\n".join(render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="schematic"))
     assert solid.count("<path ") == 1
     assert 'fill="#3366cc"' in solid
@@ -240,154 +209,154 @@ def test_contours_mesh_contour_dot_and_open_path_svg():
     )
     assert 'stroke="#000000" stroke-width="1.20"' in solid_out
 
-    contour = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="contour")
-    contour_paths = [ln for ln in contour if "<path " in ln]
+    contour_paths = [
+        ln
+        for ln in render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="contour")
+        if "<path " in ln
+    ]
     assert len(contour_paths) == 1 + len(iso_loops)
     assert all('fill="none"' in ln and 'z"' in ln and "stroke-dasharray=" not in ln for ln in contour_paths)
 
-    mesh = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="mesh")
-    mesh_paths = [ln for ln in mesh if "<path " in ln]
+    mesh_paths = [
+        ln
+        for ln in render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="mesh")
+        if "<path " in ln
+    ]
     assert len(mesh_paths) == 1 + len(grid_lines)
     assert 'z"' in mesh_paths[0]
     assert all('fill="none"' in ln and 'z"' not in ln for ln in mesh_paths[1:])
 
-    dot = render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="dot")
-    dot_paths = [ln for ln in dot if "<path " in ln]
+    dot_paths = [
+        ln
+        for ln in render_lobe_svg(lobe, grid, "#3366cc", 0.7, 20.0, 0.0, 0.0, 200, 200, surface_style="dot")
+        if "<path " in ln
+    ]
     assert len(dot_paths) == 1 + len(iso_loops)
     assert all('fill="none"' in ln and "stroke-dasharray=" in ln and 'stroke-linecap="round"' in ln for ln in dot_paths)
 
 
-def test_voxel_positions_ang_matches_full_grid():
-    """voxel_positions_ang matches exact origin + ijk @ steps on oblique cube grids."""
-    from xyzrender.contours import voxel_positions_ang
-    from xyzrender.cube import BOHR_TO_ANG
+def test_gaussian_blur_2d_matches_edge_padded_reference():
+    """Fast zero-np.pad gaussian_blur_2d matches edge-padded reference exactly."""
+    arr = np.random.default_rng(7).random((19, 23), dtype=np.float32)
+    got = gaussian_blur_2d(arr, 1.1)
+    size = int(4 * 1.1 + 0.5) * 2 + 1
+    kx = np.arange(size, dtype=np.float64) - size // 2
+    k = np.exp(-0.5 * (kx / 1.1) ** 2)
+    k = (k / k.sum()).astype(np.float32)
+    pad = size // 2
+    ref = sliding_window_view(np.pad(arr, ((0, 0), (pad, pad)), mode="edge"), size, axis=1) @ k
+    ref = sliding_window_view(np.pad(ref, ((pad, pad), (0, 0)), mode="edge"), size, axis=0) @ k
+    np.testing.assert_allclose(got, ref, atol=1e-6)
 
-    cube = CubeData(
-        atoms=[("C", (0.0, 0.0, 0.0))],
-        origin=np.array([-1.5, -2.0, -1.0]),
+
+# ---------------------------------------------------------------------------
+# Cube I/O, coordinates, 3D lobes, EDT, binary smoothing, refinement & cache
+# ---------------------------------------------------------------------------
+
+
+def test_find_3d_lobes_positive_bipolar_and_empty():
+    g = np.zeros((10, 10, 10))
+    g[1:4, 1:4, 1:4] = 1.0
+    g[6:9, 6:9, 6:9] = 1.0
+    assert len([lb for lb in find_3d_lobes(g, isovalue=0.5) if lb.phase == "pos"]) == 2
+    g[6:9, 6:9, 6:9] = -1.0
+    assert {lb.phase for lb in find_3d_lobes(g, isovalue=0.5)} == {"pos", "neg"}
+    assert find_3d_lobes(np.zeros((5, 5, 5)), isovalue=0.5) == []
+
+
+def test_cube_corners_and_voxel_positions_ang():
+    """cube_corners_ang and voxel_positions_ang match origin + ijk @ steps on orthogonal and oblique grids."""
+    cube = make_cube(np.zeros((3, 3, 3)), step=1.0, atoms=())
+    corners = cube_corners_ang(cube)
+    assert corners.shape == (8, 3)
+    assert np.allclose(corners[0], [0.0, 0.0, 0.0])
+    assert np.allclose(corners[-1], np.array([2.0, 2.0, 2.0]) * BOHR_TO_ANG)
+
+    oblique = make_cube(
+        np.zeros((7, 9, 11), dtype=np.float32),
+        origin=(-1.5, -2.0, -1.0),
         steps=np.array([[0.3, 0.05, 0.0], [0.0, 0.25, 0.02], [0.01, 0.0, 0.4]]),
-        grid_shape=(7, 9, 11),
-        grid_data=np.zeros((7, 9, 11), dtype=np.float32),
-        mo_index=None,
-    )
-    n1, n2, n3 = cube.grid_shape
-    ii, jj, kk = np.meshgrid(np.arange(n1), np.arange(n2), np.arange(n3), indexing="ij")
-    ijk = np.column_stack((ii.ravel(), jj.ravel(), kk.ravel()))
-    full = (cube.origin + ijk @ cube.steps) * BOHR_TO_ANG
-    idx = np.array([0, 17, 123, 512, full.shape[0] - 1], dtype=np.intp)
-    np.testing.assert_allclose(voxel_positions_ang(cube, idx), full[idx], atol=1e-5)
-    assert voxel_positions_ang(cube, np.empty(0, dtype=np.intp)).shape == (0, 3)
-
-
-def test_stitch_gif_mixed_opaque_and_late_transparent_frame(tmp_path):
-    """_stitch_gif preserves all frames and colour/alpha fidelity on opaque and transparent inputs."""
-    from io import BytesIO
-
-    from PIL import Image
-
-    from xyzrender.gif import _stitch_gif
-
-    def _png(pos: int, alpha: int = 255) -> bytes:
-        im = Image.new("RGBA", (32, 32), (255, 255, 255, alpha))
-        im.paste((200, 40, 40, 255), (pos * 2, pos * 2, pos * 2 + 4, pos * 2 + 4))
-        buf = BytesIO()
-        im.save(buf, format="PNG")
-        return buf.getvalue()
-
-    opaque_frames = [_png(i, alpha=255) for i in range(10)]
-    out_opaque = tmp_path / "opaque.gif"
-    _stitch_gif(opaque_frames, str(out_opaque), fps=10)
-    with Image.open(out_opaque) as gim:
-        assert getattr(gim, "n_frames", 1) == 10
-        gim.seek(3)
-        assert getattr(gim, "disposal_method", None) == 2
-
-    frames = list(opaque_frames)
-    frames[3] = _png(3, alpha=0)
-    out = tmp_path / "mixed.gif"
-    _stitch_gif(frames, str(out), fps=10)
-    with Image.open(out) as gim:
-        assert getattr(gim, "n_frames", 1) == 10
-        gim.seek(3)
-        assert getattr(gim, "disposal_method", None) == 2
-
-
-def test_render_rot_frame_reused_worker_does_not_mutate_scene(tmp_path):
-    """Calling _render_rot_frame repeatedly in the same worker must not accumulate rotations."""
-    import pickle
-
-    from xyzrender.api import load
-    from xyzrender.appearance import bind_appearance
-    from xyzrender.config import build_render_config
-    from xyzrender.gif import _render_rot_frame
-    from xyzrender.renderer import drawing_scene
-
-    mol = load("examples/structures/caffeine_dens.cube")
-    cfg = build_render_config({}, {})
-    legend = bind_appearance(mol.graph, cfg)
-    scene = drawing_scene(mol.graph, cfg, legend)
-    orig_pos = np.array([d["position"] for _, d in scene.graph.nodes(data=True)], dtype=float)
-    pivot = orig_pos.mean(axis=0)
-    axis = np.array([0.0, 1.0, 0.0])
-
-    # Call the same worker with the same shared scene for 0°, 90°, then 0° again
-    for idx, angle in ((0, 0.0), (1, 90.0), (2, 0.0)):
-        _render_rot_frame(
-            (idx, angle),
-            scene=scene,
-            rotation_axis=axis,
-            rotation_center=pivot,
-            surfaces=(),
-            surface_caches=(),
-            spool_dir=str(tmp_path),
-        )
-
-    # Shared scene must remain unmutated, and frame 2 (0°) must match frame 0 (0°) exactly
-    after_pos = np.array([d["position"] for _, d in scene.graph.nodes(data=True)], dtype=float)
-    np.testing.assert_allclose(after_pos, orig_pos, atol=1e-12)
-    with (tmp_path / "0.pickle").open("rb") as f0, (tmp_path / "2.pickle").open("rb") as f2:
-        s0, s2 = pickle.load(f0), pickle.load(f2)
-    p0 = np.array([d["position"] for _, d in s0.graph.nodes(data=True)], dtype=float)
-    p2 = np.array([d["position"] for _, d in s2.graph.nodes(data=True)], dtype=float)
-    np.testing.assert_allclose(p2, p0, atol=1e-12)
-
-
-def test_refine_coarse_cube_accuracy_per_axis_and_gc():
-    """refine_coarse_cube refines only coarse axes with exact cubic/boundary accuracy and operation-scoped caching."""
-    from xyzrender.cube import refine_coarse_cube
-
-    # Fine cube (all steps <= 0.40 Bohr): zero-copy identity fast path
-    fine = CubeData(
         atoms=[("C", (0.0, 0.0, 0.0))],
-        origin=np.zeros(3),
-        steps=np.diag([0.30, 0.35, 0.40]),
-        grid_shape=(6, 6, 6),
-        grid_data=np.ones((6, 6, 6), dtype=np.float32),
-        mo_index=None,
     )
+    ii, jj, kk = np.meshgrid(np.arange(7), np.arange(9), np.arange(11), indexing="ij")
+    full = (oblique.origin + np.column_stack((ii.ravel(), jj.ravel(), kk.ravel())) @ oblique.steps) * BOHR_TO_ANG
+    idx = np.array([0, 17, 123, 512, full.shape[0] - 1], dtype=np.intp)
+    np.testing.assert_allclose(voxel_positions_ang(oblique, idx), full[idx], atol=1e-5)
+    assert voxel_positions_ang(oblique, np.empty(0, dtype=np.intp)).shape == (0, 3)
+
+
+def test_parse_cube_synthetic_angstrom_and_mismatch(tmp_path):
+    """parse_cube parses MO indices, Angstrom negative voxel counts, and rejects truncated data."""
+    cube_file = tmp_path / "test.cube"
+    cube_file.write_text(
+        "title\ncomment\n -1   0.0  0.0  0.0\n  2   1.0  0.0  0.0\n  2   0.0  1.0  0.0\n  2   0.0  0.0  1.0\n"
+        "  6   6.0   0.0  0.0  0.0\n    1   42\n 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8\n"
+    )
+    cube = parse_cube(cube_file)
+    assert cube.atoms == [("C", (0.0, 0.0, 0.0))]
+    assert cube.grid_shape == (2, 2, 2)
+    assert cube.mo_index == 42
+    assert np.isclose(cube.grid_data[0, 0, 0], 0.1)
+    assert np.isclose(cube.grid_data[1, 1, 1], 0.8)
+
+    for signs in ((-2, 2, 2), (-2, -2, 2), (-2, -2, -2)):
+        p = tmp_path / f"ang_{signs}.cube"
+        p.write_text(
+            f"Angstrom\ntest\n    1 0.0 0.0 0.0\n"
+            f"   {signs[0]:2d} 0.5 0.0 0.0\n   {signs[1]:2d} 0.0 0.5 0.0\n   {signs[2]:2d} 0.0 0.0 0.5\n"
+            f"    1 1.0 0.0 0.0 0.0\n" + " ".join(["0.1"] * 8) + "\n"
+        )
+        c = parse_cube(p)
+        assert c.grid_shape == (2, 2, 2)
+        for ax, s in enumerate(signs):
+            np.testing.assert_allclose(c.steps[ax, ax], 0.5 / BOHR_TO_ANG if s < 0 else 0.5, rtol=1e-6)
+
+    bad = tmp_path / "truncated.cube"
+    bad.write_text("c1\nc2\n1 0 0 0\n2 0.5 0 0\n2 0 0.5 0\n2 0 0 0.5\n1 1 0 0 0\n0.1 0.2 0.3\n")
+    with pytest.raises(ValueError, match="Cube data count mismatch"):
+        parse_cube(str(bad))
+
+
+def test_binary_grid_smoothing_and_anisotropic_edt_3d():
+    """is_binary_grid rejects cusps/narrow float64 ramps; smooth_binary_cube & edt_3d handle anisotropic grids."""
+    cusp = np.linspace(0.0, 0.5, 1000, dtype=np.float32).reshape(10, 10, 10)
+    cusp[5, 5, 5] = 1e5
+    assert is_binary_grid(cusp) is False
+
+    narrow = np.linspace(1.0, 1.0 + 1e-8, 1000, dtype=np.float64).reshape(10, 10, 10)
+    assert is_binary_grid(narrow) is False
+
+    bin_arr = np.zeros((10, 10, 10), dtype=np.float32)
+    bin_arr[3:7, 3:7, 3:7] = 1.0
+    assert is_binary_grid(bin_arr) is True
+    bin_cube = make_cube(bin_arr, steps=np.diag([0.5, 1.0, 2.0]), atoms=())
+    assert smooth_binary_cube(bin_cube, 0.0) is bin_cube
+    assert smooth_binary_cube(bin_cube, 1.0) is bin_cube
+    assert smooth_binary_cube(bin_cube, 0.5) is not bin_cube
+
+    occ = np.zeros((70, 9, 7), dtype=bool)
+    occ[12, 4, 3] = True
+    sx, sy, sz = 0.4, 0.9, 1.7
+    dist = edt_3d(occ, (sx, sy, sz))
+    ii, jj, kk = np.indices(occ.shape)
+    exact = np.sqrt(((ii - 12) * sx) ** 2 + ((jj - 4) * sy) ** 2 + ((kk - 3) * sz) ** 2)
+    assert float(np.max(np.abs(dist - exact))) < 1e-4
+
+
+def test_refine_coarse_cube_accuracy_cap_and_cache():
+    """refine_coarse_cube refines only coarse axes with exact cubic accuracy and operation-scoped caching."""
+    fine = make_cube(np.ones((6, 6, 6), dtype=np.float32), steps=np.diag([0.30, 0.35, 0.40]))
     assert refine_coarse_cube(fine) is fine
 
-    # Mixed spacing: axes 0 (0.60) and 2 (0.50) are coarse; axis 1 (0.30) stays untouched
-    xs = np.arange(8, dtype=np.float32)
-    ys = np.arange(5, dtype=np.float32)
-    zs = np.arange(6, dtype=np.float32)
+    xs, ys, zs = np.arange(8, dtype=np.float32), np.arange(5, dtype=np.float32), np.arange(6, dtype=np.float32)
     xx, yy, zz = np.meshgrid(xs, ys, zs, indexing="ij")
-    # Quadratic in z, cubic in x, linear in y -> exact everywhere at interior & quadratic at boundaries
     data = (0.05 * xx**3 - 0.3 * xx**2 + 1.2 * xx + 0.4 * yy + 0.25 * zz**2 - 0.5 * zz + 2.0).astype(np.float32)
-    coarse = CubeData(
-        atoms=[("C", (0.0, 0.0, 0.0))],
-        origin=np.array([-1.0, -1.0, -1.0]),
-        steps=np.diag([0.60, 0.30, 0.50]),
-        grid_shape=data.shape,
-        grid_data=data,
-        mo_index=None,
-    )
+    coarse = make_cube(data, origin=(-1.0, -1.0, -1.0), steps=np.diag([0.60, 0.30, 0.50]))
     refined = refine_coarse_cube(coarse)
     assert refined.grid_shape == (15, 5, 11)
     np.testing.assert_allclose(np.diag(refined.steps), [0.30, 0.30, 0.25])
-    # Exact preservation of original nodes
     np.testing.assert_allclose(refined.grid_data[0::2, :, 0::2], data, atol=1e-6)
-    # Exact cubic interpolation in x interior & quadratic across all z (including boundaries)
+
     xr = np.arange(15, dtype=np.float32) * 0.5
     zr = np.arange(11, dtype=np.float32) * 0.5
     xxr, yyr, zzr = np.meshgrid(xr, ys, zr, indexing="ij")
@@ -396,12 +365,9 @@ def test_refine_coarse_cube_accuracy_per_axis_and_gc():
     )
     np.testing.assert_allclose(refined.grid_data[2:-2, :, :], expected[2:-2, :, :], atol=1e-5)
 
-    # Voxel ceiling selects smallest coarse axis first (axis 2: 6 -> 11 fits 8*5*11=440 <= 500, axis 0 would be 825)
-    capped = refine_coarse_cube(coarse, max_voxels=500)
-    assert capped.grid_shape == (8, 5, 11)
+    assert refine_coarse_cube(coarse, max_voxels=500).grid_shape == (8, 5, 11)
 
-    # Operation-scoped cache hit (GIF worker reuse) vs fresh computation without cache (in-place mutation safety)
-    op_cache: dict = {}
+    op_cache = SurfaceCache()
     cached_ref = refine_coarse_cube(coarse, cache=op_cache)
     assert refine_coarse_cube(coarse, cache=op_cache) is cached_ref
     coarse.grid_data[:] += 10.0
@@ -410,315 +376,28 @@ def test_refine_coarse_cube_accuracy_per_axis_and_gc():
     assert not np.allclose(mutated.grid_data, refined.grid_data)
 
 
-def test_coarse_nci_recompute_handles_refined_grid():
-    """project_cube_surface on a coarse (>0.40 Bohr) NCI pair keeps field and dens grids compatible across frames."""
-    import networkx as nx
-
-    from xyzrender.cube_surfaces import build_nci_contours, project_cube_surface
-    from xyzrender.surfaces import BoundSurface
-    from xyzrender.types import NCIParams, RenderConfig
-    from xyzrender.utils import RigidTransform
-
-    n = 11
-    coords = np.linspace(-2.5, 2.5, n, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(coords, coords, coords, indexing="ij")
-    r2 = xx**2 + yy**2 + zz**2
-    # High-field synthetic interaction patch (IGMH-like Gaussian peak > 0.05) + signed density
-    grad_data = (0.12 * np.exp(-r2 / 1.8)).astype(np.float32)
-    dens_data = (-0.03 * np.exp(-r2 / 2.5)).astype(np.float32)
-    origin = np.array([-2.5, -2.5, -2.5])
-    steps = np.diag([0.50, 0.50, 0.50])
-    atoms = [("H", (0.0, 0.0, 0.0)), ("H", (1.2, 0.0, 0.0))]
-    dens_cube = CubeData(
-        atoms=atoms, origin=origin, steps=steps, grid_shape=(n, n, n), grid_data=dens_data, mo_index=None
-    )
-    grad_cube = CubeData(
-        atoms=atoms, origin=origin, steps=steps, grid_shape=(n, n, n), grid_data=grad_data, mo_index=None
-    )
-
-    params = NCIParams(isovalue=0.04, color_mode="mapped")
-    static = build_nci_contours(grad_cube, dens_cube, params, iso_was_explicit=True)
-    assert static.lobes
-
-    g = nx.Graph()
-    g.add_node(0, symbol="H", position=(0.0, 0.0, 0.0))
-    g.add_node(1, symbol="H", position=(1.2, 0.0, 0.0))
-    cfg = RenderConfig(auto_orient=False)
-    surf = BoundSurface(
-        params=params,
-        pose=RigidTransform(rotation=np.eye(3), source_center=np.zeros(3), target_center=np.zeros(3)),
-        cube=dens_cube,
-        aux_cube=grad_cube,
-        iso_was_explicit=True,
-    )
-    cache: dict = {}
-    project_cube_surface(g, cfg, surf, cache=cache)
-    assert cfg.nci_contours is not None
-    assert cfg.nci_contours.lobes
-    # Second frame reuses cached refined cubes cleanly
-    project_cube_surface(g, cfg, surf, cache=cache)
-    assert cfg.nci_contours is not None
-    assert cfg.nci_contours.lobes
-
-
-def test_parse_cube_angstrom_negative_counts_and_nci_worker_gc(tmp_path):
-    """Negative voxel counts convert Angstrom steps to Bohr, and NCI worker data caches per operation."""
-    from xyzrender.cube_surfaces import _get_nci_worker_data, find_nci_regions
-
-    # 1. Angstrom step vectors (negative N_i on 1, 2, or 3 axes)
-    for signs in ((-2, 2, 2), (-2, -2, 2), (-2, -2, -2)):
-        lines = [
-            "Angstrom cube",
-            "test",
-            "    1    0.0    0.0    0.0",
-            f"   {signs[0]:2d}    0.5    0.0    0.0",
-            f"   {signs[1]:2d}    0.0    0.5    0.0",
-            f"   {signs[2]:2d}    0.0    0.0    0.5",
-            "    1    1.0    0.0    0.0    0.0",
-            " ".join(["0.1"] * 8),
-        ]
-        p = tmp_path / f"ang_{signs}.cube"
-        p.write_text("\n".join(lines) + "\n")
-        c = parse_cube(p)
-        assert c.grid_shape == (2, 2, 2)
-        for ax, s in enumerate(signs):
-            expected = 0.5 / BOHR_TO_ANG if s < 0 else 0.5
-            np.testing.assert_allclose(c.steps[ax, ax], expected, rtol=1e-6)
-
-    # 2. _get_nci_worker_data reuses within an operation cache and never retains global state
-    n = 10
-    coords = np.linspace(-1.2, 1.2, n, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(coords, coords, coords, indexing="ij")
-    data = (0.12 * np.exp(-(xx**2 + yy**2 + zz**2) / 0.8)).astype(np.float32)
-    fine = CubeData(
-        atoms=[("H", (0.0, 0.0, 0.0))],
-        origin=np.full(3, -1.2),
-        steps=np.eye(3) * 0.25,
-        grid_shape=(n, n, n),
-        grid_data=data,
-        mo_index=None,
-    )
-    regions = find_nci_regions(fine.grid_data, fine.steps, isovalue=0.04, mode="high_field")
-    assert regions
-    op_cache: dict = {}
-    d1 = _get_nci_worker_data(
-        fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
-    )
-    d2 = _get_nci_worker_data(
-        fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
-    )
-    assert d1 is d2
-    d3 = _get_nci_worker_data(fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions)
-    assert d3 is not d1
-
-
-def test_inplace_cube_mutation_renders_fresh_continuous_and_binary():
-    """Mutating cube.grid_data[:] in place between renders must never return stale cached geometry."""
-    import networkx as nx
-
-    from xyzrender.api import render
-    from xyzrender.types import Molecule
-
-    def _sphere_field(cx: float, *, binary: bool) -> np.ndarray:
-        ax = np.linspace(-3.0, 3.0, 13, dtype=np.float32)
-        xx, yy, zz = np.meshgrid(ax, ax, ax, indexing="ij")
-        r2 = (xx - cx) ** 2 + yy**2 + zz**2
-        if binary:
-            return (r2 <= 1.2**2).astype(np.float32)
-        return np.exp(-r2 / 1.0).astype(np.float32)
-
-    for binary in (False, True):
-        g = nx.Graph()
-        g.add_node(0, symbol="C", atomic_number=6, position=(0.0, 0.0, 0.0))
-        cube = CubeData(
-            atoms=[("C", (0.0, 0.0, 0.0))],
-            origin=np.full(3, -3.0),
-            steps=np.eye(3) * 0.5,  # > 0.40 Bohr triggers coarse refinement too
-            grid_shape=(13, 13, 13),
-            grid_data=_sphere_field(-1.2, binary=binary),
-            mo_index=None,
-        )
-        mol = Molecule(graph=g, cube_data=cube)
-        svg1 = str(render(mol, cube=True, iso=0.5, orient=False))
-        cube.grid_data[:] = _sphere_field(1.2, binary=binary)
-        svg2 = str(render(mol, cube=True, iso=0.5, orient=False))
-        assert svg1 != svg2
-
-
-def test_centralized_tight_bounds_fast_blur_and_active_cache():
-    """All cube routes get tight rotation bounds, fast blur matches edge-pad, and active cells cache per operation."""
-    from xyzrender.api import load
-    from xyzrender.contours import cube_corners_ang, cube_frame_bounds, gaussian_blur_2d
-    from xyzrender.raycast import _get_isosurface_active_cells
-    from xyzrender.surfaces import bind_surface, prime_surface_rotation_bounds, recompute_surface
-    from xyzrender.types import DensParams, MOParams, RenderConfig
-
-    mol_mo = load("examples/structures/caffeine_homo.cube")
-    mol_d = load("examples/structures/caffeine_dens.cube")
-    assert mol_mo.cube_data is not None
-    assert mol_d.cube_data is not None
-
-    # 1. Tight rotation fixed_bounds seeded for MO & Dens (much tighter than full cube corner sphere)
-    cfg = RenderConfig(auto_orient=False)
-    for mol, params in ((mol_mo, MOParams()), (mol_d, DensParams())):
-        assert mol.cube_data is not None
-        pivot = np.array([d["position"] for _, d in mol.graph.nodes(data=True)], dtype=float).mean(axis=0)
-        surf = bind_surface(mol, mol.cube_data, params)
-        cache: dict = {}
-        recompute_surface(surf, mol.graph, cfg, cache, prime_only=True)
-        prime_surface_rotation_bounds((surf,), pivot, (cache,))
-        assert "fixed_bounds" in cache
-        _, ac, _, fb = cube_frame_bounds(mol.cube_data, mol.graph, cache, surf.pose)
-        assert fb == cache["fixed_bounds"]
-        full_cube_span = 2.0 * float(np.linalg.norm(cube_corners_ang(mol.cube_data) - ac, axis=1).max())
-        assert (fb[1] - fb[0]) < 0.7 * full_cube_span
-
-    # 2. Fast zero-np.pad gaussian_blur_2d matches edge-padded reference exactly
-    rng = np.random.default_rng(7)
-    arr = rng.random((19, 23), dtype=np.float32)
-    got = gaussian_blur_2d(arr, 1.1)
-    size = int(4 * 1.1 + 0.5) * 2 + 1
-    kx = np.arange(size, dtype=np.float64) - size // 2
-    k = np.exp(-0.5 * (kx / 1.1) ** 2)
-    k = (k / k.sum()).astype(np.float32)
-    pad = size // 2
-    from numpy.lib.stride_tricks import sliding_window_view
-
-    ref = sliding_window_view(np.pad(arr, ((0, 0), (pad, pad)), mode="edge"), size, axis=1) @ k
-    ref = sliding_window_view(np.pad(ref, ((pad, pad), (0, 0)), mode="edge"), size, axis=0) @ k
-    np.testing.assert_allclose(got, ref, atol=1e-6)
-
-    # 3. _get_isosurface_active_cells caches inside an explicit operation dict and skips global caching
-    tmp = CubeData(
-        atoms=[("H", (0.0, 0.0, 0.0))],
-        origin=np.zeros(3),
-        steps=np.eye(3) * 0.3,
-        grid_shape=(5, 5, 5),
-        grid_data=np.ones((5, 5, 5), dtype=np.float32),
-        mo_index=None,
-    )
-    op_cache: dict = {}
+def test_isosurface_active_cells_and_inplace_cube_mutation():
+    """Active cells cache per operation and in-place cube.grid_data[:] mutations always render fresh."""
+    tmp = make_cube(np.ones((5, 5, 5), dtype=np.float32), step=0.3)
+    op_cache = SurfaceCache()
     res1 = _get_isosurface_active_cells(tmp, 0.5, cache=op_cache)
     assert res1 is not None
     assert _get_isosurface_active_cells(tmp, 0.5, cache=op_cache) is res1
     tmp.grid_data[:] = 0.0
     assert _get_isosurface_active_cells(tmp, 0.5) is None
 
+    def _sphere_field(cx: float, *, binary: bool) -> np.ndarray:
+        ax = np.linspace(-3.0, 3.0, 13, dtype=np.float32)
+        xx, yy, zz = np.meshgrid(ax, ax, ax, indexing="ij")
+        r2 = (xx - cx) ** 2 + yy**2 + zz**2
+        return (r2 <= 1.2**2).astype(np.float32) if binary else np.exp(-r2 / 1.0).astype(np.float32)
 
-def test_mo_single_refine_stereo_and_supercell_selectors():
-    """Verify MO single refinement, aromatic stereo metadata, empty bounds, and supercell selectors."""
-    import networkx as nx
-    import pytest
-
-    from xyzrender.appearance import _stereocenter_hydrogens
-    from xyzrender.contours import LobeContour2D, SurfaceContours
-    from xyzrender.cube_surfaces import ESPSurface, build_mo_contours, prime_mo_cache, project_cube_surface
-    from xyzrender.renderer import drawing_scene, scene_bounds
-    from xyzrender.surfaces import BoundSurface, resolve_surface_nodes
-    from xyzrender.types import STYLE_SOURCE, MOParams, RenderConfig
-    from xyzrender.utils import RigidTransform
-
-    # 1. MO cube with step=0.90 Bohr (> 2 * 0.40): must refine once, never crash or drop lobes in project_cube_surface
-    n = 10
-    step = 0.90
-    coords = (np.arange(n, dtype=np.float32) - 4.5) * step
-    xx, yy, zz = np.meshgrid(coords, coords, coords, indexing="ij")
-    data = (
-        0.3 * np.exp(-((xx - 1.8) ** 2 + yy**2 + zz**2) / 1.5) - 0.3 * np.exp(-((xx + 1.8) ** 2 + yy**2 + zz**2) / 1.5)
-    ).astype(np.float32)
-    origin = np.full(3, -4.5 * step)
-    cube = CubeData(
-        atoms=[("H", (-0.95, 0.0, 0.0)), ("H", (0.95, 0.0, 0.0))],
-        origin=origin,
-        steps=np.diag([step, step, step]),
-        grid_shape=(n, n, n),
-        grid_data=data,
-        mo_index=1,
-    )
-    g = nx.Graph()
-    g.add_node(0, symbol="H", position=(-0.95, 0.0, 0.0))
-    g.add_node(1, symbol="H", position=(0.95, 0.0, 0.0))
-    params = MOParams(isovalue=0.05)
-    static = build_mo_contours(cube, params)
-    assert len(static.lobes) == 2
-
-    surf_mo = BoundSurface(
-        params=params,
-        pose=RigidTransform(rotation=np.eye(3), source_center=np.zeros(3), target_center=np.zeros(3)),
-        cube=cube,
-    )
-    cfg1 = RenderConfig(auto_orient=False)
-    project_cube_surface(g, cfg1, surf_mo, cache={})
-    assert cfg1.mo_contours is not None
-    assert len(cfg1.mo_contours.lobes) == 2
-
-    cfg2 = RenderConfig(auto_orient=False)
-    cache2: dict = {}
-    prime_mo_cache(cube, params.isovalue, cache2)
-    project_cube_surface(g, cfg2, surf_mo, cache=cache2)
-    assert cfg2.mo_contours is not None
-    assert len(cfg2.mo_contours.lobes) == 2
-
-    # 1b. scene_bounds unions multiple cube surfaces and uses MO grid-bounds fallback when lobe_x_min is None
-    loop = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
-    cfg_multi = RenderConfig(
-        auto_orient=False,
-        mo_contours=SurfaceContours(
-            lobes=[LobeContour2D(loops=[loop], phase="pos", z_depth=0.0)],
-            resolution=10,
-            x_min=-8.0,
-            x_max=2.0,
-            y_min=-3.0,
-            y_max=3.0,
-        ),
-        esp_surface=ESPSurface(
-            outer_loops=[loop],
-            resolution=10,
-            x_min=-1.0,
-            x_max=9.0,
-            y_min=-4.0,
-            y_max=7.0,
-        ),
-    )
-    from xyzrender.appearance import bind_appearance
-
-    leg_multi = bind_appearance(g, cfg_multi)
-    lo_b, hi_b = scene_bounds(drawing_scene(g, cfg_multi, leg_multi))
-    assert lo_b[0] <= -8.0
-    assert hi_b[0] >= 9.0
-    assert lo_b[1] <= -4.0
-    assert hi_b[1] >= 7.0
-
-    # 2. _stereocenter_hydrogens preserves aromatic_rings when NCI/TS edges exist
-    ga = nx.Graph(aromatic_rings=[[0, 1, 2]])
-    ga.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
-    ga.add_node(1, symbol="C", position=(1.4, 0.0, 0.0))
-    ga.add_node(2, symbol="C", position=(0.7, 1.2, 0.0))
-    ga.add_node(3, symbol="H", position=(-0.8, -0.7, 0.0))
-    ga.add_node(4, symbol="Fe", position=(0.0, 0.0, 2.0))
-    ga.add_node(5, symbol="O", position=(2.5, 0.0, 0.0))
-    ga.add_node(6, symbol="N", position=(0.7, 2.4, 0.0))
-    ga.add_edges_from([(0, 1), (1, 2), (2, 0), (0, 3), (0, 4), (1, 5), (2, 6)])
-    base_h = _stereocenter_hydrogens(ga)
-    ga.add_edge(5, 6, NCI=True)
-    assert _stereocenter_hydrogens(ga) == base_h
-
-    # 3. Empty SurfaceContours(lobes=[]) must not pull scene_bounds toward origin (0, 0)
-    g_off = nx.Graph()
-    g_off.add_node(0, symbol="C", position=(10.0, 10.0, 0.0))
-    g_off.add_node(1, symbol="C", position=(11.5, 10.0, 0.0))
-    cfg_off = RenderConfig(auto_orient=False)
-    leg_off = bind_appearance(g_off, cfg_off)
-    lo0, _ = scene_bounds(drawing_scene(g_off, cfg_off, leg_off))
-    cfg_off.dens_contours = SurfaceContours(lobes=[])
-    lo1, _ = scene_bounds(drawing_scene(g_off, cfg_off, leg_off))
-    np.testing.assert_allclose(lo1, lo0, atol=1e-9)
-
-    # 4. Out-of-range string selector on supercell graph validates identically to int list
-    g_sc = nx.Graph()
-    g_sc.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
-    g_sc.add_node(1, symbol="O", position=(1.2, 0.0, 0.0), **{STYLE_SOURCE: 1})
-    g_sc.add_node(2, symbol="C", position=(5.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
-    assert resolve_surface_nodes("1", g_sc) == (0, 2)
-    with pytest.raises(ValueError, match="out of range"):
-        resolve_surface_nodes("1,999", g_sc)
+    for binary in (False, True):
+        cube = make_cube(
+            _sphere_field(-1.2, binary=binary), origin=(-3.0, -3.0, -3.0), step=0.5, atoms=[("C", (0.0, 0.0, 0.0))]
+        )
+        mol = Molecule(graph=make_graph([("C", (0.0, 0.0, 0.0), {"atomic_number": 6})]), cube_data=cube)
+        svg1 = str(render(mol, cube=True, iso=0.5, orient=False))
+        cube.grid_data[:] = _sphere_field(1.2, binary=binary)
+        svg2 = str(render(mol, cube=True, iso=0.5, orient=False))
+        assert svg1 != svg2

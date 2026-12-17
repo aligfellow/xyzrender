@@ -22,12 +22,13 @@ if TYPE_CHECKING:
 
     from xyzrender.annotations import Annotation
     from xyzrender.colors import Color
-    from xyzrender.contours import SurfaceContours
+    from xyzrender.contours import Lobe3D, SurfaceContours
     from xyzrender.cube import CubeData
     from xyzrender.cube_surfaces import ESPSurface, NCIContours
-    from xyzrender.mol_surface import MolecularSurface
+    from xyzrender.mol_surface import CavityVolume3D, MolecularSurface
     from xyzrender.parsers import MolData
     from xyzrender.protein_io import ProteinData
+    from xyzrender.raycast import MOLobeBatch, _ActiveIsosurfaceCells
 
 
 class BondStyle(Enum):
@@ -503,13 +504,40 @@ class Molecule:
         Path(path).write_text("".join(lines))
 
 
+@dataclass
+class SceneState:
+    """Computed, scene-specific geometry, surfaces, and macromolecular poses.
+
+    Separated from reusable :class:`RenderConfig` style preferences so configs
+    stay lightweight, JSON-aligned, and never carry per-render computed state.
+    """
+
+    # Computed surfaces
+    mo_contours: SurfaceContours | None = None
+    dens_contours: SurfaceContours | None = None
+    esp_surface: ESPSurface | None = None
+    nci_contours: NCIContours | None = None
+    mol_surfaces: list[MolecularSurface] = field(default_factory=list)
+    # Crystal & hull/pore runtime geometry
+    cell_data: CellData | None = None
+    pore_node_ids: list[list[int]] | None = None
+    pore_centroids: list[tuple[float, float, float]] | None = None
+    pore_radii: list[float] | None = None
+    hull_vertex_sets: list[list[tuple[float, float, float]]] | None = None
+    # Protein macromolecular structures & poses
+    protein_data: ProteinData | None = None
+    protein_pose: RigidTransform | None = None
+    overlay_proteins: list[tuple[ProteinData, RigidTransform | None, OverlayConfig]] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class PreparedScene:
-    """Owned molecular geometry and config ready for projection or frame motion."""
+    """Owned molecular geometry, style config, legend, and runtime scene state."""
 
     model: Molecule
     config: RenderConfig
     legend: ScalarLegend | None
+    state: SceneState = field(default_factory=SceneState)
 
 
 @dataclass(frozen=True)
@@ -535,11 +563,64 @@ class _SharedAppearance:
         return self
 
 
+@dataclass(frozen=True)
+class ElementStyle(_SharedAppearance):
+    """Lightweight immutable atom/bond drawing style shared across appearance records.
+
+    Decouples graph node and edge appearance from the full :class:`RenderConfig` so
+    copying or pickling a :class:`DrawingScene` never carries scene-level assets
+    through graph attributes.
+    """
+
+    gradient: bool | Literal["smooth", "bands"]
+    gradient_bands: int
+    atom_gradient_strength: float
+    bond_gradient: bool
+    bond_gradient_strength: float
+    hue_shift_factor: float
+    light_shift_factor: float
+    saturation_shift_factor: float
+    atom_wash: float
+    atoms_above_bonds: bool
+    skeletal_style: bool
+    skeletal_label_color: str | None
+    bond_gap: float
+    bond_color: str
+    ts_dash: tuple[float, float]
+    ts_width: float
+    nci_dash: tuple[float, float]
+    nci_width: float
+
+    @classmethod
+    def from_config(cls, cfg: RenderConfig) -> ElementStyle:
+        """Extract immutable element drawing fields from *cfg*."""
+        return cls(
+            gradient=cfg.gradient,
+            gradient_bands=cfg.gradient_bands,
+            atom_gradient_strength=cfg.atom_gradient_strength,
+            bond_gradient=cfg.bond_gradient,
+            bond_gradient_strength=cfg.bond_gradient_strength,
+            hue_shift_factor=cfg.hue_shift_factor,
+            light_shift_factor=cfg.light_shift_factor,
+            saturation_shift_factor=cfg.saturation_shift_factor,
+            atom_wash=cfg.atom_wash,
+            atoms_above_bonds=cfg.atoms_above_bonds,
+            skeletal_style=cfg.skeletal_style,
+            skeletal_label_color=cfg.skeletal_label_color,
+            bond_gap=cfg.bond_gap,
+            bond_color=cfg.bond_color,
+            ts_dash=cfg.ts_dash,
+            ts_width=cfg.ts_width,
+            nci_dash=cfg.nci_dash,
+            nci_width=cfg.nci_width,
+        )
+
+
 @dataclass(frozen=True, eq=False)
 class AtomAppearance(_SharedAppearance):
     """Concrete atom presentation; lengths remain unprojected."""
 
-    style: RenderConfig
+    style: ElementStyle
     color: Color
     endpoint_hex: str
     atom_scale: float
@@ -565,7 +646,7 @@ class BondAppearance(_SharedAppearance):
 
     order: float
     style: BondStyle
-    config: RenderConfig
+    config: ElementStyle
     color: str | None
     width: float
     outline_width: float
@@ -735,6 +816,54 @@ class NCIParams:
 
 
 @dataclass
+class SurfaceCache:
+    """Run-owned typed cache for rotation-invariant surface geometry and raycast helpers.
+
+    One fresh instance is allocated per bound surface per render or GIF call so
+    derived grids, lobe indices, and bounding envelopes are reused across frames
+    without retaining cross-render state or untyped string-keyed dictionaries.
+    """
+
+    fixed_bounds: tuple[float, float, float, float] | None = None
+    bounding_radius: float | None = None
+    prepared_cubes: dict[tuple[str, float | None], CubeData] = field(default_factory=dict)
+    refined_cubes: dict[tuple[int, int, tuple[int, ...]] | tuple[int, int, float, int], CubeData] = field(
+        default_factory=dict
+    )
+    binary_cubes: dict[tuple[int, int, float], CubeData] = field(default_factory=dict)
+    active_cells: dict[tuple[int, int, float], _ActiveIsosurfaceCells | None] = field(default_factory=dict)
+    upper_dens: float | None = None
+    esp_range: tuple[float, float] | None = None
+    mo_lobes_3d: list[Lobe3D] | None = None
+    mo_lobe_pos: list[np.ndarray] | None = None
+    mo_lobe_batches: dict[tuple[int, int, float], MOLobeBatch] = field(default_factory=dict)
+    nci_mode: str | None = None
+    nci_iso: float | None = None
+    nci_regions: list[Lobe3D] | None = None
+    nci_lobe_pos: list[np.ndarray] | None = None
+    nci_color_range: tuple[float, float] | None = None
+    nci_worker_data: dict[
+        tuple[int, int, int, int, str, float, float | None], tuple[CubeData, CubeData, MOLobeBatch | None]
+    ] = field(default_factory=dict)
+    surf_atoms: tuple[np.ndarray, np.ndarray] | None = None
+    surf_scalars: tuple[np.ndarray | None, tuple[float, float] | None] | None = None
+    protein_surf_specs: dict[
+        str | None,
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+            str,
+            tuple[float, float] | None,
+            np.ndarray | None,
+            tuple[str, ...] | None,
+        ],
+    ] = field(default_factory=dict)
+    cavity_vol: CavityVolume3D | None = None
+    cavity_vol_computed: bool = False
+
+
+@dataclass
 class HighlightGroup:
     """A group of atoms (and optionally protein residues) to highlight with a specific color."""
 
@@ -858,11 +987,6 @@ class RenderConfig:
     color_overrides: dict[str, str] | None = None  # element symbol → hex color
     mol_color: str | None = None  # flat color for all atoms + bonds (overrides CPK; highlight paints on top)
     # Surface rendering (shared styling; per-layer opacities optional when surfaces coexist)
-    mo_contours: SurfaceContours | None = None
-    dens_contours: SurfaceContours | None = None
-    esp_surface: ESPSurface | None = None
-    nci_contours: NCIContours | None = None
-    mol_surfaces: list[MolecularSurface] = field(default_factory=list)
     surface_opacity: float | None = None  # None = per-wrapper default (0.7 cubes/void/small-mol surf, nci_opacity NCI)
     surface_style: str = "banded"  # "banded" | "smooth" | "flat" | "creased" | "schematic" | "mesh" | "contour" | "dot"
     surface_bands: int | None = None  # optional override for shaded bands / stylised contour ring count
@@ -931,7 +1055,6 @@ class RenderConfig:
     skeletal_style: bool = False
     skeletal_label_color: str | None = None  # override all element labels (None = per-element CPK)
     # Crystal / periodic structure
-    cell_data: CellData | None = None
     show_cell: bool = True
     cell_color: str = "#333333"
     cell_line_width: float = 2.0
@@ -972,22 +1095,11 @@ class RenderConfig:
     pore_spheres: bool = False  # draw inscribed sphere at each pore centroid
     pore_sphere_opacity: float = 0.5
     pore_sphere_color: str = "darkgoldenrod"  # warm antique gold default
-    # Pore geometry: node-ID lists per pore (for hull drawing).
-    pore_node_ids: list[list[int]] | None = None
-    # Pore sphere placement: true centroid + radius from coarse-grained detection.
-    # Transformed by PCA rotation in the renderer for correct placement.
-    pore_centroids: list[tuple[float, float, float]] | None = None
-    pore_radii: list[float] | None = None
-    # Explicit unwrapped 3D vertex sets for hulls that cross periodic boundaries (e.g. hull="pores").
-    hull_vertex_sets: list[list[tuple[float, float, float]]] | None = None
     # Style regions: render subsets of atoms with a different preset/config
     style_regions: list[StyleRegion] = field(default_factory=list)
     # Preset-defined regions: {"M": "flat"} or {"M": {"atom_scale": 4.0}} resolved at render time
     region_specs: dict[str, str | dict] | None = None
     # Protein macromolecular rendering (native ribbons + depth-interleaved ligands/pocket)
-    protein_data: ProteinData | None = None
-    protein_pose: RigidTransform | None = None
-    overlay_proteins: list[tuple[ProteinData, RigidTransform | None, OverlayConfig]] = field(default_factory=list)
     protein_style: str = "cartoon"  # cartoon | cylinders | tube
     protein_color: str = "auto"  # auto | ss | chain | rainbow | plddt | <palette> | <color(s)>
     protein_colors: list[str] | None = None  # optional palette for ss (H, E, C) or chain cycling

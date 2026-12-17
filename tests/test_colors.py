@@ -6,13 +6,16 @@ import pytest
 from xyzrender.colors import (
     _FOG_MIN_DELTA_E,
     _MAX_FOG,
+    CATEGORICAL_PALETTE,
     Color,
     blend_fog,
     delta_e,
+    discrete_palette,
     fog_alpha,
     fog_target,
     get_band_colors,
     palette_color,
+    surface_shading_ramp,
 )
 from xyzrender.types import RenderConfig
 
@@ -94,3 +97,60 @@ def test_colorbar_unit_is_xml_text():
     elements = colorbar_svg(0, 1, "coolwarm", 800, 800, 20, "black", unit="E & F < G")
     root = ET.fromstring("<svg>" + "".join(elements) + "</svg>")
     assert any(element.text == "E & F < G" for element in root.iter("text"))
+
+
+def test_discrete_palette():
+    """discrete_palette handles default, named colormaps, single colours, and lists."""
+    assert discrete_palette(None, 3) == list(CATEGORICAL_PALETTE[:3])
+    vir = discrete_palette("viridis", 5)
+    assert len(vir) == 5
+    assert all(c.startswith("#") and len(c) == 7 for c in vir)
+    assert discrete_palette("steelblue", 2) == ["#4682b4", "#4682b4"]
+
+
+def test_surface_shading_ramp_invariants():
+    """surface_shading_ramp scales with strength, stays monotonic, and honours shift factors."""
+    ramp = surface_shading_ramp("#3b6ea5", 9)
+    assert len(ramp) == 9
+    assert ramp[0] != ramp[-1]
+    for hex_base in ("#4682b4", "#d97742"):
+        assert Color.from_hex(surface_shading_ramp(hex_base, 3)[-1]).to_hls()[1] <= 0.78
+
+    assert len(set(surface_shading_ramp("#4f8fd6", 9, RenderConfig(surface_gradient_strength=0.0)))) == 1
+    assert (
+        len(
+            set(
+                surface_shading_ramp(
+                    "#4f8fd6", 9, RenderConfig(atom_gradient_strength=0.0, surface_gradient_strength=1.5)
+                )
+            )
+        )
+        > 1
+    )
+
+    def _l_span(colors: list[str]) -> float:
+        return Color.from_hex(colors[-1]).to_hls()[1] - Color.from_hex(colors[0]).to_hls()[1]
+
+    spans = [
+        _l_span(surface_shading_ramp("#4f8fd6", 9, RenderConfig(surface_gradient_strength=s))) for s in (0.4, 1.25, 2.2)
+    ]
+    assert spans[0] < spans[1] < spans[2]
+
+    for col in ("ivory", "aliceblue", "#f5f5f5", "#1a1a2e", "#000000"):
+        for s in (1.25, 2.0):
+            ls = [Color.from_hex(h).to_hls()[1] for h in surface_shading_ramp(col, 9, strength=s)]
+            assert all(ls[i] <= ls[i + 1] + 1e-6 for i in range(len(ls) - 1))
+    assert 180.0 <= Color.from_hex(surface_shading_ramp("#4f8fd6", 9, strength=2.2)[0]).to_hls()[0] <= 265.0
+
+    for col in ("lightblue", "lightsteelblue", "maroon", "darkgreen", "#222222"):
+        assert len(set(surface_shading_ramp(col, 6))) == 6
+
+    ls_flat = [
+        Color.from_hex(h).to_hls()[1]
+        for h in surface_shading_ramp("steelblue", 5, RenderConfig(light_shift_factor=0.0))
+    ]
+    assert max(ls_flat) - min(ls_flat) < 0.03
+
+    base_s = Color.from_str("steelblue").to_hls()[2]
+    r0 = surface_shading_ramp("steelblue", 6, RenderConfig(saturation_shift_factor=0.0, hue_shift_factor=0.0))
+    assert all(abs(Color.from_hex(h).to_hls()[2] - base_s) < 0.03 for h in r0)

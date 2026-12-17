@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import copy
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import networkx as nx
 import numpy as np
@@ -55,6 +55,7 @@ from xyzrender.types import (
     OverlayConfig,
     PreparedScene,
     RenderConfig,
+    SceneState,
     SourceFrame,
     SourceInput,
 )
@@ -73,6 +74,11 @@ class CellOptions:
     supercell: tuple[int, int, int] = (1, 1, 1)
     ghosts: bool | None = None
     unwrap: bool = False
+
+    @classmethod
+    def from_namespace(cls, ns: Mapping[str, Any]) -> CellOptions:
+        """Extract cell options from a render/render_gif argument namespace."""
+        return cls(**{f.name: ns[f.name] for f in fields(cls)})
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,240 @@ class HullOptions:
     ring_max_size: int = 100
     ring_min_size: int = 3
     face_planarity: float = 0.25
+
+    @classmethod
+    def from_namespace(cls, ns: Mapping[str, Any]) -> HullOptions:
+        """Extract hull/pore options from a render/render_gif argument namespace."""
+        return cls(
+            hull=ns["hull"],
+            color=ns["hull_color"],
+            opacity=ns["hull_opacity"],
+            edge=ns["hull_edge"],
+            edge_width_ratio=ns["hull_edge_width_ratio"],
+            color_type=ns["hull_color_type"],
+            pore=ns["pore"],
+            pore_color=ns["pore_color"],
+            pore_opacity=ns["pore_opacity"],
+            ring_max_size=ns["ring_max_size"],
+            ring_min_size=ns["ring_min_size"],
+            face_planarity=ns["face_planarity"],
+        )
+
+
+@dataclass(frozen=True)
+class ProteinOptions:
+    """Active-site focus, pocket, ligand, and label options for macromolecular scenes."""
+
+    focus: bool | str | None = None
+    pocket: bool | float = False
+    sidechains: str | None = None
+    ligand_color: str | None = None
+    pocket_waters: bool = False
+    show_ligands: bool = True
+    pocket_labels: bool | None = None
+
+    @classmethod
+    def from_namespace(cls, ns: Mapping[str, Any]) -> ProteinOptions:
+        """Extract protein graph/focus options from a render/render_gif argument namespace."""
+        return cls(**{f.name: ns[f.name] for f in fields(cls)})
+
+
+@dataclass(frozen=True)
+class SurfaceOptions:
+    """Volumetric cube, molecular surface (``surf``), and cavity (``void``) requests."""
+
+    cube: bool | str | os.PathLike | CubeData | None = None
+    cube_map: str | os.PathLike | CubeData | None = None
+    cube_color: str | Sequence[str] | None = None
+    mo: bool = False
+    dens: bool = False
+    esp: str | os.PathLike | CubeData | None = None
+    nci_surf: (
+        str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None
+    ) = None
+    iso: float | None = None
+    nci_mode: str | None = None
+    nci_cutoff: float | None = None
+    surf: bool | str | list[int] | None = None
+    void: bool | str | list[int] | VoidParams | None = None
+
+    @classmethod
+    def from_namespace(cls, ns: Mapping[str, Any]) -> SurfaceOptions:
+        """Extract surface request options from a render/render_gif argument namespace."""
+        return cls(**{f.name: ns[f.name] for f in fields(cls)})
+
+    @property
+    def has_surf(self) -> bool:
+        """Return True when an external molecular surface (``surf``) is requested."""
+        return self.surf is not None and self.surf is not False
+
+    @property
+    def has_void(self) -> bool:
+        """Return True when an enclosed cavity surface (``void``) is requested."""
+        return self.void is not None and self.void is not False
+
+    @property
+    def has_esp(self) -> bool:
+        """Return True when an ESP potential cube is supplied."""
+        return self.esp is not None
+
+    @property
+    def has_nci(self) -> bool:
+        """Return True when an NCI reduced-density-gradient / δg surface cube is supplied."""
+        return self.nci_surf is not None
+
+    def has_cube_surface(self) -> bool:
+        """Return True when a generic ``cube``/``cube_map`` surface (not ESP/NCI density) is active."""
+        from xyzrender.surfaces import cube_supplies_density
+
+        supplies_dens = cube_supplies_density(self.cube, self.cube_map, self.esp, self.nci_surf)
+        return ((self.cube is not None and self.cube is not False) or self.cube_map is not None) and not supplies_dens
+
+    def active_cube_modes(self) -> tuple[str, ...]:
+        """Return active volumetric cube mode names in canonical display order."""
+        return tuple(
+            name
+            for name, active in (
+                ("cube", self.has_cube_surface()),
+                ("mo", self.mo),
+                ("dens", self.dens),
+                ("esp", self.has_esp),
+                ("nci_surf", self.has_nci),
+            )
+            if active
+        )
+
+    def overrides(self) -> SurfaceOverrides:
+        """Return per-call volumetric overrides for :func:`resolve_cube_surface`."""
+        return SurfaceOverrides(
+            iso=self.iso,
+            cube_color=self.cube_color,
+            nci_mode=self.nci_mode,
+            nci_cutoff=self.nci_cutoff,
+        )
+
+
+@dataclass(frozen=True)
+class StyleOptions:
+    """Shared style and source-domain overrides forwarded by :func:`render` and :func:`render_gif`."""
+
+    # --- Preset / RenderConfig style overrides (forwarded to build_config) ---
+    canvas_size: int | None = None
+    atom_scale: float | None = None
+    radius_scale: list[tuple[str | list[int], float]] | None = None
+    bond_width: float | None = None
+    atom_stroke_width: float | None = None
+    bond_color: str | None = None
+    bond_outline_color: str | None = None
+    bond_outline_width: float | None = None
+    ts_color: str | None = None
+    ts_element: bool | None = None
+    ts_dash: tuple[float, float] | str | None = None
+    ts_width: float | None = None
+    nci_color: str | None = None
+    nci_element: bool | None = None
+    nci_dash: tuple[float, float] | str | None = None
+    nci_width: float | None = None
+    background: str | None = None
+    transparent: bool | None = None
+    gradient: bool | Literal["smooth", "bands"] | None = None
+    gradient_bands: int | None = None
+    hue_shift_factor: float | None = None
+    light_shift_factor: float | None = None
+    saturation_shift_factor: float | None = None
+    fog: bool | None = None
+    fog_strength: float | None = None
+    fog_color: str | None = None
+    label_font_size: float | None = None
+    vdw_opacity: float | None = None
+    vdw_scale: float | None = None
+    atom_gradient_strength: float | None = None
+    bond_gradient_strength: float | None = None
+    vdw_gradient_strength: float | None = None
+    hide_bonds: bool | None = None
+    unbond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None
+    bond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None
+    haptic: bool | None = None
+    hy: bool | list[int] | None = None
+    no_hy: bool = False
+    bo: bool | None = None
+    orient: bool | None = None
+    cell_color: str | None = None
+    cell_width: float | None = None
+    ghost_opacity: float | None = None
+    cmap_range: tuple[float, float] | None = None
+    cmap_palette: str | None = None
+    cmap_symm: bool | None = None
+    cbar: bool | None = None
+    mol_color: str | None = None
+    bond_color_by_element: bool | None = None
+    bond_gradient: bool | None = None
+    dof: bool | None = None
+    dof_strength: float | None = None
+    glow_strength: float | None = None
+    vector_scale: float | None = None
+    vector_color: str | None = None
+    surface_style: str | None = None
+    surface_bands: int | None = None
+    surface_gradient_strength: float | None = None
+    surface_outline_width: float | None = None
+    surface_outline_color: str | None = None
+    surf_color: str | None = None
+    surf_probe: float | None = None
+    surf_layer: str | None = None
+    surf_opacity: float | None = None
+    void_color: str | None = None
+    void_probe: float | None = None
+    void_opacity: float | None = None
+    protein_style: str | None = None
+    protein_color: str | None = None
+    protein_opacity: float | None = None
+    protein_outline_width: float | None = None
+    protein_outline_color: str | None = None
+    sidechain_blend: bool | None = None
+    auto_align: bool | None = None
+    opacity: float | None = None
+    # --- Source-domain bindings resolved against primary graph in _prepare_source_style ---
+    vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None
+    ts_bonds: list[tuple[int, int]] | None = None
+    nci_bonds: list[tuple[int, int]] | None = None
+    vdw: bool | str | list[int] | None = None
+    idx: bool | str | None = None
+    atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None
+    cmap: str | os.PathLike | dict[int, float] | None = None
+    bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None
+    highlight: str | list[int] | list[list[int] | str] | list[tuple] | None = None
+    regions: list[tuple[str | list[int], str | RenderConfig]] | None = None
+    glow: str | list[int] | None = None
+    overlay_config: OverlayConfig | None = None
+
+    @classmethod
+    def from_namespace(cls, ns: Mapping[str, Any]) -> StyleOptions:
+        """Extract style options from a render/render_gif argument namespace."""
+        return cls(**{f.name: ns[f.name] for f in fields(cls)})
+
+    def build_config_kwargs(self) -> dict[str, Any]:
+        """Return the subset of style overrides accepted directly by :func:`build_config`."""
+        return {name: getattr(self, name) for name in _STYLE_BUILD_FIELDS}
+
+
+_STYLE_SOURCE_FIELDS: frozenset[str] = frozenset(
+    {
+        "vector",
+        "ts_bonds",
+        "nci_bonds",
+        "vdw",
+        "idx",
+        "atom_opacity",
+        "cmap",
+        "bond_cmap",
+        "highlight",
+        "regions",
+        "glow",
+        "overlay_config",
+    }
+)
+_STYLE_BUILD_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(StyleOptions) if f.name not in _STYLE_SOURCE_FIELDS)
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +433,7 @@ def _apply_hull_pore_workflow(
     cfg: "RenderConfig",
     graph: "nx.Graph",
     *,
+    state: "SceneState | None" = None,
     hull: bool | str | list[int] | list[list[int]] | None,
     hull_color: str | list[str] | None,
     hull_opacity: float | None,
@@ -212,11 +453,14 @@ def _apply_hull_pore_workflow(
     """Detect hull faces/pores and apply hull + pore settings."""
     from xyzrender.hull import apply_hull_to_config, normalize_hull_subsets, resolve_hull_faces, resolve_hull_pores
 
+    if state is None:
+        state = SceneState()
+
     # 1. Flag Initialization (hull may also be list[list[int]] for subsets)
     is_face = isinstance(hull, str) and hull in {"face", "faces"}
     is_pore = isinstance(hull, str) and hull in {"pore", "pores"}
     is_supercell = supercell != (1, 1, 1)
-    has_pores = pore or is_pore or bool(cfg.pore_node_ids)
+    has_pores = pore or is_pore or bool(state.pore_node_ids)
     unit_cell_hull_indices = None
 
     # 2. Resolve Faces / Pores
@@ -232,7 +476,7 @@ def _apply_hull_pore_workflow(
     if is_pore or pore:
         pore_indices = resolve_hull_pores(
             graph,
-            cfg,
+            state,
             max_size=ring_max_size,
             min_size=ring_min_size,
             cell_data=cell_data,
@@ -269,24 +513,25 @@ def _apply_hull_pore_workflow(
             hull_edge,
             hull_edge_width_ratio,
             _apply_graph,
+            state=state,
             face_planarity=face_planarity,
             precomputed_indices=subsets,
             hull_color_type=hull_color_type,
         )
 
     # 5. Apply Pore Configuration (Flattened)
-    if cfg.pore_node_ids and is_supercell:
-        cfg.pore_node_ids = _tile_supercell_indices(cfg.pore_node_ids, supercell, graph.number_of_nodes())
+    if state.pore_node_ids and is_supercell:
+        state.pore_node_ids = _tile_supercell_indices(state.pore_node_ids, supercell, graph.number_of_nodes())
 
-        if cfg.pore_centroids and cell_data is not None:
-            cfg.pore_centroids, cfg.pore_radii = _tile_pore_centroids_radii(
-                cfg.pore_centroids, cfg.pore_radii, supercell, np.array(cell_data.lattice)
+        if state.pore_centroids and cell_data is not None:
+            state.pore_centroids, state.pore_radii = _tile_pore_centroids_radii(
+                state.pore_centroids, state.pore_radii, supercell, np.array(cell_data.lattice)
             )
 
-    if cfg.hull_vertex_sets and is_supercell and cell_data is not None:
-        cfg.hull_vertex_sets = _tile_vertex_sets(cfg.hull_vertex_sets, supercell, np.array(cell_data.lattice))
+    if state.hull_vertex_sets and is_supercell and cell_data is not None:
+        state.hull_vertex_sets = _tile_vertex_sets(state.hull_vertex_sets, supercell, np.array(cell_data.lattice))
 
-    if cfg.pore_node_ids:
+    if state.pore_node_ids:
         cfg.pore_spheres = True
 
     if has_pores and pore_color is not None:
@@ -351,14 +596,15 @@ def _finish_scene(
     if cell.supercell != (1, 1, 1) and mol.cell_data is None:
         raise ValueError("supercell requires an input with a unit cell (lattice).")
     rmol = mol
+    state = SceneState()
     if rmol.protein is not None:
         from xyzrender.protein_scene import apply_protein_workflow
 
-        rmol = apply_protein_workflow(rmol, cfg, has_overlay=overlay.overlay is not None)
+        rmol = apply_protein_workflow(rmol, cfg, state, has_overlay=overlay.overlay is not None)
     elif detect_nci:
         _redetect_nci(rmol, detect_nci)
     if ref is not None:
-        _apply_reference(rmol, cfg, Path(ref), ref_mol=ref_mol)
+        _apply_reference(rmol, cfg, Path(ref), ref_mol=ref_mol, state=state)
     from xyzrender.annotations import bind_annotations
 
     bind_annotations(cfg, rmol.graph, labels=labels, label_file=label_file, stereo=stereo, stereo_style=stereo_style)
@@ -379,6 +625,7 @@ def _finish_scene(
         unit_graph = _apply_cell_config(
             rmol,
             cfg,
+            state,
             axis=cell.axis,
             axes=(not cell.no_cell) if cell.axes is None else cell.axes,
             supercell=cell.supercell,
@@ -389,11 +636,12 @@ def _finish_scene(
         logger.info("Lattice found in graph; use load(..., cell=True) to draw the unit cell box")
     capture_hydrogen_visibility(rmol.graph, cfg)
     if overlay.overlay is not None:
-        view_pose = prepare_view(rmol, cfg, OVERLAY_VIEW)
+        view_pose = prepare_view(rmol, cfg, OVERLAY_VIEW, state=state)
         rmol = _apply_overlay(
             mol,
             rmol,
             cfg,
+            state,
             overlay.overlay,
             view_pose=view_pose,
             overlay_color=overlay.color,
@@ -406,6 +654,7 @@ def _finish_scene(
     _apply_hull_pore_workflow(
         cfg,
         unit_graph,
+        state=state,
         hull=hull.hull,
         hull_color=hull.color,
         hull_opacity=hull.opacity,
@@ -426,25 +675,26 @@ def _finish_scene(
         raise ValueError("convex hull and surface rendering (mo/dens/esp/nci) are mutually exclusive")
     legend = bind_appearance(rmol.graph, cfg)
     if hide_metals:
-        rmol = _hide_metals(rmol, cfg)
+        rmol = _hide_metals(rmol, cfg, state=state)
     if overlay.overlay is None:
         policy = ROTATION_VIEW if animated else SURFACE_VIEW if surface_active else STATIC_VIEW
         prepare_view(
             rmol,
             cfg,
             policy,
+            state=state,
             tilt_degrees=-30.0 if (mo and rmol.cube_data is not None and rot is None) else None,
         )
     if rot is not None:
         from xyzrender.align import apply_camera_rotation
 
         pivot = None
-        if cfg.protein_data is not None:
+        if state.protein_data is not None:
             from xyzrender.protein_scene import protein_rot_pivot
 
-            pivot = protein_rot_pivot(rmol, cfg)
-        apply_camera_rotation(rmol, cfg, rot, pivot=pivot)
-    return PreparedScene(rmol, cfg, legend)
+            pivot = protein_rot_pivot(rmol, cfg, state)
+        apply_camera_rotation(rmol, cfg, rot, pivot=pivot, state=state)
+    return PreparedScene(rmol, cfg, legend, state)
 
 
 # ---------------------------------------------------------------------------
@@ -753,7 +1003,7 @@ def _resolve_filter_indices(spec: AtomSelector | list[AtomSelector] | None, grap
     return resolved
 
 
-def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
+def _hide_metals(mol: Molecule, cfg: "RenderConfig", *, state: "SceneState | None" = None) -> Molecule:
     """Remove metal atoms after hull/pore detection, remapping hull indices.
 
     Unlike ``exclude="M"`` (applied before hull resolution), this keeps metals
@@ -791,19 +1041,19 @@ def _hide_metals(mol: Molecule, cfg: "RenderConfig") -> Molecule:
     if cfg.hull_atom_indices is not None:
         remapped = _remap_subsets(cfg.hull_atom_indices)
         cfg.hull_atom_indices = remapped
-        if remapped is None and not cfg.hull_vertex_sets:
+        if remapped is None and not (state is not None and state.hull_vertex_sets):
             cfg.show_convex_hull = False
 
-    if cfg.pore_node_ids is not None:
+    if state is not None and state.pore_node_ids is not None:
         remapped_pores: list[list[int]] = []
-        for subset in cfg.pore_node_ids:
+        for subset in state.pore_node_ids:
             news = [old_to_new[i] for i in subset if i in old_to_new]
             if news:
                 remapped_pores.append(news)
-        cfg.pore_node_ids = remapped_pores or None
+        state.pore_node_ids = remapped_pores or None
 
-    if cfg.protein_data is not None and result.protein is not None:
-        cfg.protein_data = result.protein
+    if state is not None and state.protein_data is not None and result.protein is not None:
+        state.protein_data = result.protein
 
     return result
 
@@ -1246,122 +1496,106 @@ def _apply_style_regions(
 def _prepare_source_style(
     config: str | Mapping[str, Any] | RenderConfig,
     mol: Molecule,
+    style: StyleOptions | None = None,
     *,
-    vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
-    ts_bonds: list[tuple[int, int]] | None = None,
-    nci_bonds: list[tuple[int, int]] | None = None,
-    vdw: bool | str | list[int] | None = None,
-    idx: bool | str | None = None,
-    cmap: str | os.PathLike | dict[int, float] | None = None,
-    bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
-    atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
-    orient: bool | None = None,
-    hy: bool | list[int] | None = None,
-    no_hy: bool = False,
-    bo: bool | None = None,
-    normal_mode: bool = False,
-    overlay_config: OverlayConfig | None = None,
-    highlight: str | list[int] | list[list[int] | str] | list[tuple] | None = None,
-    regions: list[tuple[str | list[int], str | RenderConfig]] | None = None,
-    glow: str | list[int] | None = None,
     surface_modes: tuple[str, ...] = (),
     no_cell: bool = False,
-    **preset_style,
+    normal_mode: bool = False,
+    protein_focus: str | None = None,
+    protein_pocket_labels: bool | None = None,
+    suppress_surface_opacity: bool = False,
+    **style_overrides: Any,
 ) -> RenderConfig:
     """Own config and bind source-domain style before display decoration.
 
     All config forms use build_config for ownership and explicit style
     overrides. This stage binds source-dependent requests and mode policies;
     parsed contour grids and other read-only render assets remain shared.
-
-    Selectors read covalent source topology independently of NCI decoration.
-    Keep every node row so existing original-to-render numbering stays valid;
-    real-atom selector grammar excludes centroid nodes. Numeric admission,
-    mode motion, camera execution and late radius_scale resolution retain
-    their existing contracts; normal-mode hydrogen visibility is explicit.
-
-    User arrow origins are fixed snapshots of the primary source, before
-    display copies and further views. Literal points and directions use the
-    admitted model axes; every subsequent pose moves all arrows together.
     """
     from xyzrender.annotations import load_vectors, remap_vector_hosts
     from xyzrender.config import build_config
 
+    opts = (
+        StyleOptions(**style_overrides)
+        if style is None
+        else (replace(style, **style_overrides) if style_overrides else style)
+    )
     graph = mol.graph
     if any(data.get("NCI") for _, _, data in graph.edges(data=True)):
         graph = nx.subgraph_view(graph, filter_edge=lambda a, b: not mol.graph.edges[a, b].get("NCI", False))
-    if orient is None and (mol.oriented or mol.cell_data is not None):
-        orient = False
+    orient = False if (opts.orient is None and (mol.oriented or mol.cell_data is not None)) else opts.orient
     if not isinstance(config, RenderConfig):
         # Context defaults sit below explicit preset values. Typed configs
         # already describe the caller's choices and receive no soft defaults.
-        defaults: dict = {"auto_hide_h": False} if normal_mode or mol.ensemble is not None else {}
-        config = {**defaults, **load_config(config, merge_defaults=False)}
-    if idx is True:
-        idx = "sn"
+        defaults: dict[str, Any] = {"auto_hide_h": False} if normal_mode or mol.ensemble is not None else {}
+        raw: Mapping[str, Any] = load_config(config, merge_defaults=False) if isinstance(config, str) else config
+        config = {**defaults, **raw}
+    idx = "sn" if opts.idx is True else opts.idx
+    build_kwargs = opts.build_config_kwargs()
+    build_kwargs["orient"] = orient
+    if suppress_surface_opacity:
+        build_kwargs["opacity"] = None
     cfg = build_config(
         config,
-        orient=orient,
-        hy=hy,
-        no_hy=no_hy,
-        bo=bo,
         show_indices=bool(idx) if idx is not None else None,
         idx_format=idx if isinstance(idx, str) else None,
-        **preset_style,
+        protein_focus=protein_focus,
+        protein_pocket_labels=protein_pocket_labels,
+        **build_kwargs,
     )
-    if vector is not None:
-        cfg.vectors.extend(load_vectors(vector, graph, default_color=cfg.vector_color))
+    if opts.vector is not None:
+        cfg.vectors.extend(load_vectors(opts.vector, graph, default_color=cfg.vector_color))
     if cfg.vectors:
         cfg.vectors = remap_vector_hosts(cfg.vectors, {node: node for node in graph})
     cfg.show_cell = cfg.show_cell and not no_cell
-    if overlay_config is not None:
-        cfg.overlay = copy.copy(overlay_config)
-    if preset_style.get("transparent") and preset_style.get("background") is not None:
+    if opts.overlay_config is not None:
+        cfg.overlay = copy.copy(opts.overlay_config)
+    if opts.transparent and opts.background is not None:
         logger.warning("transparent and background are mutually exclusive; transparent takes precedence")
     if isinstance(idx, str) and idx not in {"sn", "s", "n"}:
         raise ValueError(f"idx: unknown format {idx!r} (valid: 'sn', 's', 'n')")
     validate_cmap_selection(
-        atom=cmap is not None or cfg.atom_cmap is not None,
-        bond=bond_cmap is not None or cfg.bond_cmap is not None,
+        atom=opts.cmap is not None or cfg.atom_cmap is not None,
+        bond=opts.bond_cmap is not None or cfg.bond_cmap is not None,
     )
     mapping = original_index_map(graph, real_atoms=True)
-    if ts_bonds is not None:
+    if opts.ts_bonds is not None:
         cfg.ts_bonds = [
             (check_atom(a, graph, mapping, what="ts-bond"), check_atom(b, graph, mapping, what="ts-bond"))
-            for a, b in ts_bonds
+            for a, b in opts.ts_bonds
         ]
-    if nci_bonds is not None:
+    if opts.nci_bonds is not None:
         cfg.nci_bonds = [
             (check_atom(a, graph, mapping, what="nci-bond"), check_atom(b, graph, mapping, what="nci-bond"))
-            for a, b in nci_bonds
+            for a, b in opts.nci_bonds
         ]
-    if isinstance(hy, list) and not no_hy:
-        cfg.show_h_indices = sorted(set(resolve_source_indices(hy, graph, what="hy", mapping=mapping)))
-    if isinstance(vdw, bool):
-        cfg.show_vdw = vdw
+    if isinstance(opts.hy, list) and not opts.no_hy:
+        cfg.show_h_indices = sorted(set(resolve_source_indices(opts.hy, graph, what="hy", mapping=mapping)))
+    if isinstance(opts.vdw, bool):
+        cfg.show_vdw = opts.vdw
         cfg.vdw_indices = None
-    elif vdw is not None:
-        selected = sorted(set(resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)))
+    elif opts.vdw is not None:
+        selected = sorted(set(resolve_source_indices(opts.vdw, graph, what="vdw", mapping=mapping)))
         cfg.show_vdw = bool(selected)
         cfg.vdw_indices = selected if selected else None
-    if cmap is not None:
-        cfg.atom_cmap = _resolve_cmap(cmap, graph, mapping=mapping)
-    if bond_cmap is not None:
-        cfg.bond_cmap = _resolve_bond_cmap(bond_cmap, graph, mapping=mapping)
-    if atom_opacity is not None:
-        cfg.atom_opacity = _resolve_atom_opacity(atom_opacity, graph, mapping=mapping)
+    if opts.cmap is not None:
+        cfg.atom_cmap = _resolve_cmap(opts.cmap, graph, mapping=mapping)
+    if opts.bond_cmap is not None:
+        cfg.bond_cmap = _resolve_bond_cmap(opts.bond_cmap, graph, mapping=mapping)
+    if opts.atom_opacity is not None:
+        cfg.atom_opacity = _resolve_atom_opacity(opts.atom_opacity, graph, mapping=mapping)
 
-    _apply_highlight(cfg, highlight=highlight, graph=graph, mapping=mapping, protein=mol.protein)
-    _apply_style_regions(cfg, graph, regions=regions, mapping=mapping)
+    _apply_highlight(cfg, highlight=opts.highlight, graph=graph, mapping=mapping, protein=mol.protein)
+    _apply_style_regions(cfg, graph, regions=opts.regions, mapping=mapping)
     if mol.ensemble is not None or mol.cell_data is not None:
-        if mol.cell_data is not None and bo:
+        if mol.cell_data is not None and opts.bo:
             logger.warning("Bond orders are not supported for periodic structures (--bo ignored)")
         cfg.bond_orders = False
         cfg.style_regions = [
             replace(region, config=replace(region.config, bond_orders=False)) for region in cfg.style_regions
         ]
-    if glow is not None:
-        cfg.glow_indices = sorted(set(resolve_source_indices(glow, graph, what="glow", mapping=mapping)))
+    if opts.glow is not None:
+        cfg.glow_indices = sorted(set(resolve_source_indices(opts.glow, graph, what="glow", mapping=mapping)))
     if len(surface_modes) > 1:
         raise ValueError(f"Surface flags are mutually exclusive: {', '.join(surface_modes)}")
     has_vdw = bool(cfg.show_vdw) and (cfg.vdw_indices is None or bool(cfg.vdw_indices))
@@ -1469,6 +1703,7 @@ def _apply_reference(
     ref_path: Path,
     *,
     ref_mol: Molecule | None = None,
+    state: SceneState | None = None,
 ) -> None:
     """Align *rmol* to an admitted *ref_mol*, or save the current/automatic view once.
 
@@ -1482,11 +1717,11 @@ def _apply_reference(
     if rmol.protein is not None:
         from xyzrender.protein_scene import align_protein_reference
 
-        if align_protein_reference(rmol, cfg, ref_path, ref_mol):
+        if align_protein_reference(rmol, cfg, state if state is not None else SceneState(), ref_path, ref_mol):
             return
 
     if not ref_path.is_file():
-        prepare_view(rmol, cfg, REFERENCE_VIEW)
+        prepare_view(rmol, cfg, REFERENCE_VIEW, state=state)
         rmol.to_xyz(ref_path, title="xyzrender orientation reference")
         return
 
@@ -1539,7 +1774,7 @@ def _apply_reference(
         g2_idx = [all_nodes.index(n) for n in g2_ids]
         pose = RigidTransform.fit(all_pos[g2_idx], ref_pos[g1_idx])
 
-    apply_view(rmol, cfg, pose, positions=all_pos)
+    apply_view(rmol, cfg, pose, positions=all_pos, state=state)
 
 
 _MULTI_OVERLAY_COLORS: tuple[str, ...] = (
@@ -1595,6 +1830,7 @@ def _apply_overlay(
     mol: Molecule,
     rmol: Molecule,
     cfg: "RenderConfig",
+    state: "SceneState",
     overlay: "Molecule | Sequence[Molecule]",
     *,
     view_pose: RigidTransform | None,
@@ -1651,6 +1887,7 @@ def _apply_overlay(
             merged = apply_protein_overlay(
                 rmol,
                 cfg,
+                state,
                 overlay_mol,
                 ov_slot,
                 ov_idx,
@@ -1719,8 +1956,8 @@ def _apply_overlay(
             )
             if len(aligned2) > 0:
                 if rmol.protein is not None and not overlay_mol.oriented:
-                    if cfg.protein_pose is not None:
-                        aligned2 = cfg.protein_pose.points(aligned2)
+                    if state.protein_pose is not None:
+                        aligned2 = state.protein_pose.points(aligned2)
                 elif view_pose is not None:
                     aligned2 = view_pose.points(aligned2)
 
@@ -1766,10 +2003,10 @@ def _apply_overlay(
 
             validate_gradient(ov_slot.config)
             cfg.style_regions = [*cfg.style_regions, StyleRegion(indices=mol2_nodes, config=ov_slot.config)]
-        if cfg.protein_data is not None:
+        if state.protein_data is not None:
             from xyzrender.protein_scene import append_overlay_focus_nodes
 
-            append_overlay_focus_nodes(cfg, merged, mol2_nodes)
+            append_overlay_focus_nodes(cfg, state, merged, mol2_nodes)
         if len(overlay_list) == 1:
             cfg.overlay = ov_slot
 
@@ -1778,10 +2015,10 @@ def _apply_overlay(
         cube_data=None,
         cell_data=None,
         oriented=True,
-        protein=(cfg.protein_data or rmol.protein) if rmol.protein is not None else None,
+        protein=(state.protein_data or rmol.protein) if rmol.protein is not None else None,
     )
     if rmol.protein is not None:
-        out.protein_pose = cfg.protein_pose
+        out.protein_pose = state.protein_pose
     return out
 
 
@@ -1791,7 +2028,7 @@ def _validate_and_compute_surfaces(
     mo: bool,
     dens: bool,
     esp: "str | os.PathLike | CubeData | None",
-    nci: "str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None",
+    nci_surf: "str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None",
     overrides: SurfaceOverrides,
     cube: "bool | str | os.PathLike | CubeData | None" = None,
     cube_map: "str | os.PathLike | CubeData | None" = None,
@@ -1808,7 +2045,7 @@ def _validate_and_compute_surfaces(
     from xyzrender.cube_surfaces import project_cube_surface
     from xyzrender.surfaces import resolve_cube_surface
 
-    rmol, cfg = scene.model, scene.config
+    rmol, cfg, state = scene.model, scene.config, scene.state
     bound_cube = resolve_cube_surface(
         rmol,
         cfg,
@@ -1818,10 +2055,10 @@ def _validate_and_compute_surfaces(
         mo=mo,
         dens=dens,
         esp=esp,
-        nci=nci,
+        nci_surf=nci_surf,
     )
     if bound_cube is not None:
-        project_cube_surface(rmol.graph, cfg, bound_cube)
+        project_cube_surface(rmol.graph, cfg, bound_cube, state=state)
 
     has_surf = surf is not None and surf is not False
     has_void = void is not None and void is not False
@@ -1829,17 +2066,18 @@ def _validate_and_compute_surfaces(
         from xyzrender.surfaces import build_mol_surface_params, compute_surf_surface, compute_void_surface
 
         s_params, v_params = build_mol_surface_params(
-            cfg, rmol.graph, surf=surf, void=void, has_cube=bound_cube is not None
+            cfg, rmol.graph, state=state, surf=surf, void=void, has_cube=bound_cube is not None
         )
         if s_params is not None:
-            compute_surf_surface(rmol.graph, cfg, s_params, legend=scene.legend)
+            compute_surf_surface(rmol.graph, cfg, s_params, state=state, legend=scene.legend)
         if v_params is not None:
-            compute_void_surface(rmol.graph, cfg, v_params)
+            compute_void_surface(rmol.graph, cfg, v_params, state=state)
 
 
 def _apply_cell_config(
     mol: Molecule,
     cfg: RenderConfig,
+    state: SceneState,
     *,
     axis: str | None,
     axes: bool,
@@ -1850,7 +2088,7 @@ def _apply_cell_config(
     """Configure cell display and return the unexpanded graph for source analysis."""
     mol._source()
     cell_data = cast("CellData", mol.cell_data)
-    cfg.cell_data = cell_data
+    state.cell_data = cell_data
 
     if axes:
         from xyzrender.types import VectorArrow
@@ -1881,7 +2119,7 @@ def _apply_cell_config(
         from xyzrender.align import hkl_view_pose
 
         pose = hkl_view_pose(mol.graph, cell_data, axis)
-        apply_view(mol, cfg, pose)
+        apply_view(mol, cfg, pose, state=state)
 
     unit_graph = mol.graph
     # Supercell replication (must occur before adding ghost atoms)

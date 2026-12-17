@@ -24,22 +24,9 @@ def _parse_pairs(s: str, *, one_indexed: bool = False) -> list[tuple[int, int]]:
 
     The default converts to the preset/overlay-local zero-based convention.
     """
-    if not s.strip():
-        return []
-    pairs = []
-    for part in s.split(","):
-        segment = part.strip()
-        if not segment:
-            continue
-        tokens = segment.split("-")
-        if len(tokens) != 2:
-            raise ValueError(f"Invalid pair {segment!r}: expected exactly one '-' per segment (e.g. 1-6,3-4)")
-        try:
-            a, b = int(tokens[0].strip()), int(tokens[1].strip())
-        except ValueError as e:
-            raise ValueError(f"Invalid pair {segment!r}: atom indices must be integers (e.g. 1-6,3-4)") from e
-        pairs.append((a, b) if one_indexed else (a - 1, b - 1))
-    return pairs
+    from xyzrender.selectors import parse_bond_pairs
+
+    return parse_bond_pairs(s, one_indexed=one_indexed)
 
 
 def _parse_gif_bounce(s: str) -> tuple[float, str | None]:
@@ -318,7 +305,7 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         metavar="ATOMS",
         help=(
             'Render only selected atoms: --only "1-24" or --only "C,N,O". Repeatable. '
-            "Cube/surface fields (--mo, --dens, --esp, --nci) are not cropped to the filter."
+            "Cube/surface fields (--mo, --dens, --esp, --nci-surf) are not cropped to the filter."
         ),
     )
     disp_g.add_argument(
@@ -328,7 +315,7 @@ def _build_parser(version: str) -> argparse.ArgumentParser:
         metavar="ATOMS",
         help=(
             'Exclude selected atoms from the render: --exclude "25-40" or --exclude "Na,Cl". Repeatable. '
-            "Cube/surface fields (--mo, --dens, --esp, --nci) are not cropped to the filter."
+            "Cube/surface fields (--mo, --dens, --esp, --nci-surf) are not cropped to the filter."
         ),
     )
     disp_g.add_argument(
@@ -1655,7 +1642,7 @@ def main() -> None:
         "mo": args.mo,
         "dens": args.dens,
         "esp": args.esp,
-        "nci": args.nci_surf,
+        "nci_surf": args.nci_surf,
         "nci_mode": args.nci_mode,
         "iso": args.iso,
         "surface_style": args.surface_style,

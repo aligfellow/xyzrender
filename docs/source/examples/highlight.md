@@ -10,7 +10,7 @@ Color a set of atoms and their connecting bonds. Without an explicit color, the 
 
 | Default (orchid) | Custom colour | Rotation |
 |------------------|---------------|----------|
-| ![hl](../../../examples/images//caffeine_hl.svg) | ![hl custom](../../../examples/images//caffeine_hl_custom.svg) | ![hl rot](../../../examples/images//caffeine_hl.gif) |
+| ![hl](../../../examples/images/caffeine_hl.svg) | ![hl custom](../../../examples/images/caffeine_hl_custom.svg) | ![hl rot](../../../examples/images/caffeine_hl.gif) |
 
 ```bash
 xyzrender caffeine.xyz --hl "1-3,7"                    # orchid (default)
@@ -54,7 +54,7 @@ xyzrender caffeine.xyz --hl "1-5" --hl "6-10" --hl "11-14" --hy
 
 | Multi-group (explicit colors) | Mol color + highlight + indices |
 |-------------------------------|-------------------------------|
-| ![multi hl](../../../examples/images/caffeine_multi_hl.svg) | ![mol color hl idx](../../../examples/images//caffeine_mol_color_hl_idx.svg) |
+| ![multi hl](../../../examples/images/caffeine_multi_hl.svg) | ![mol color hl idx](../../../examples/images/caffeine_mol_color_hl_idx.svg) |
 
 ### Python
 

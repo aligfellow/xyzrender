@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
-    from xyzrender.types import CellData, Molecule, RenderConfig
+    from xyzrender.types import CellData, Molecule, RenderConfig, SceneState
 
 
 # Cap anchor-permutation enumeration to bound memory + runtime.
@@ -613,30 +613,30 @@ def prepare_view(
     cfg: RenderConfig,
     policy: ViewPolicy = STATIC_VIEW,
     *,
+    state: SceneState | None = None,
     tilt_degrees: float | None = None,
 ) -> RigidTransform | None:
     """Consume an automatic-view request and return its applied known pose.
 
-    The caller owns the model and mutable config. On return geometry, cell,
-    vector origins/directions, pore centroids and source registration agree.
-    Projection and frame workers consume this view without auto-orientation.
-    The caller has resolved whether a known view should be retained. A true
-    automatic-view request is consumed here without a mode-specific veto.
+    The caller owns the model, config, and runtime scene state. On return
+    geometry, cell, vector origins/directions, pore centroids and source
+    registration agree. Projection and frame workers consume this view without
+    auto-orientation.
     """
     requested = cfg.auto_orient
     cfg.auto_orient = False
-    if cfg.protein_data is not None:
+    if state is not None and state.protein_data is not None:
         if not requested:
             return None
-        pose = cfg.protein_data.pca_pose(
+        pose = state.protein_data.pca_pose(
             mol.graph,
-            cfg.protein_pose,
+            state.protein_pose,
             use_focus=bool(cfg.protein_focus),
             tilt_degrees=tilt_degrees,
         )
         if pose is None:
             return None
-        apply_view(mol, cfg, pose)
+        apply_view(mol, cfg, pose, state=state)
         return pose
     if not requested or len(mol.graph) < policy.min_nodes:
         return None
@@ -654,7 +654,7 @@ def prepare_view(
         tilt = axis_angle_matrix(np.array([1.0, 0.0, 0.0]), tilt_degrees)
         pose = RigidTransform(tilt @ pose.rotation, pose.source_center, pose.target_center)
 
-    apply_view(mol, cfg, pose, positions=positions)
+    apply_view(mol, cfg, pose, positions=positions, state=state)
     return pose
 
 
@@ -711,6 +711,7 @@ def apply_camera_rotation(
     rot: str | Sequence[str],
     *,
     pivot: np.ndarray | None = None,
+    state: SceneState | None = None,
 ) -> RigidTransform:
     """Apply a post-orientation camera-space rotation to *mol* and companion geometry."""
     rot_mat = parse_camera_rotation(rot)
@@ -720,7 +721,7 @@ def apply_camera_rotation(
         pts = [d["position"] for _, d in mol.graph.nodes(data=True) if d.get("symbol") != "*"]
         center = np.mean(pts, axis=0) if pts else np.zeros(3, dtype=float)
     pose = RigidTransform(rot_mat, center, center)
-    apply_view(mol, cfg, pose)
+    apply_view(mol, cfg, pose, state=state)
     return pose
 
 
@@ -730,51 +731,64 @@ def apply_view(
     pose: RigidTransform,
     *,
     positions: np.ndarray | None = None,
+    state: SceneState | None = None,
 ) -> None:
     """Apply a resolved camera, reference or Miller view to all owned geometry."""
     mol._apply_pose(pose, positions=positions)
-    if cfg.cell_data is not None and cfg.cell_data is not mol.cell_data:
-        pose.apply_cell(cfg.cell_data)
-    apply_companion_pose(cfg, pose)
+    if state is not None and state.cell_data is not None and state.cell_data is not mol.cell_data:
+        pose.apply_cell(state.cell_data)
+    apply_companion_pose(cfg, pose, state=state)
     cfg.auto_orient = False
     mol.oriented = True
 
 
-def apply_companion_pose(cfg: RenderConfig, pose: RigidTransform) -> None:
+def apply_companion_pose(
+    cfg: RenderConfig,
+    pose: RigidTransform,
+    *,
+    state: SceneState | None = None,
+) -> None:
     """Move attached points/directions without mutating baseline records.
 
-    The caller owns the config. New vector records and pore-coordinate lists
-    let frame configs share an untransformed baseline safely between tasks.
+    The caller owns *cfg* and *state*. New vector records and pore-coordinate
+    lists let frame tasks share an untransformed baseline safely.
     """
     cfg.vectors = [
         replace(vector, origin=pose.points(vector.origin), vector=pose.directions(vector.vector))
         for vector in cfg.vectors
     ]
-    if cfg.pore_centroids:
-        cfg.pore_centroids = [tuple(point) for point in pose.points(np.array(cfg.pore_centroids))]
-    if cfg.hull_vertex_sets:
-        cfg.hull_vertex_sets = [
-            [tuple(point) for point in pose.points(np.array(verts, dtype=float))] for verts in cfg.hull_vertex_sets
+    if state is None:
+        return
+    if state.pore_centroids:
+        state.pore_centroids = [tuple(point) for point in pose.points(np.array(state.pore_centroids))]
+    if state.hull_vertex_sets:
+        state.hull_vertex_sets = [
+            [tuple(point) for point in pose.points(np.array(verts, dtype=float))] for verts in state.hull_vertex_sets
         ]
-    if cfg.protein_data is not None:
-        cfg.protein_pose = pose if cfg.protein_pose is None else cfg.protein_pose.then(pose)
-    if cfg.overlay_proteins:
-        cfg.overlay_proteins = [
+    if state.protein_data is not None:
+        state.protein_pose = pose if state.protein_pose is None else state.protein_pose.then(pose)
+    if state.overlay_proteins:
+        state.overlay_proteins = [
             (prot, pose if ov_pose is None else ov_pose.then(pose), ov_cfg)
-            for prot, ov_pose, ov_cfg in cfg.overlay_proteins
+            for prot, ov_pose, ov_cfg in state.overlay_proteins
         ]
 
 
-def canonical_frame_config(cfg: RenderConfig, reference_pose: RigidTransform) -> RenderConfig:
+def canonical_frame_scene(
+    cfg: RenderConfig,
+    state: SceneState,
+    reference_pose: RigidTransform,
+) -> tuple[RenderConfig, SceneState]:
     """Own fixed reference geometry in canonical axes before frame viewing.
 
     Source cells already use canonical axes. A configured fallback cell and
     fixed points/directions arrive in the admitted reference model's view.
     """
-    result = copy.copy(cfg)
-    result.cell_data = copy.deepcopy(cfg.cell_data)
+    out_cfg = copy.copy(cfg)
+    out_state = copy.copy(state)
+    out_state.cell_data = copy.deepcopy(state.cell_data)
     inverse = reference_pose.inverse()
-    apply_companion_pose(result, inverse)
-    if result.cell_data is not None:
-        inverse.apply_cell(result.cell_data)
-    return result
+    apply_companion_pose(out_cfg, inverse, state=out_state)
+    if out_state.cell_data is not None:
+        inverse.apply_cell(out_state.cell_data)
+    return out_cfg, out_state

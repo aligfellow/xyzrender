@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.raycast import CubeRaycast2D
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SurfaceCache
     from xyzrender.utils import RigidTransform
 
 # Shared key-light direction (top-left-front, matching atom sphere gradients)
@@ -220,7 +220,7 @@ def cube_corners_ang(cube: CubeData) -> np.ndarray:
 def cube_frame_bounds(
     cube: CubeData,
     graph: nx.Graph,
-    cache: dict,
+    cache: SurfaceCache,
     pose: RigidTransform | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, tuple[float, float, float, float]]:
     """Resolve cube-to-frame pose and rotation-invariant XY bounds for GIF recomputation."""
@@ -232,10 +232,10 @@ def cube_frame_bounds(
         rot = pose.rotation
         atom_centroid = pose.source_center
         target_centroid = pose.target_center
-    if "fixed_bounds" in cache:
-        return rot, atom_centroid, target_centroid, cache["fixed_bounds"]
-    if "_bounding_radius" not in cache:
-        pos_list = cache.get("lobe_pos_list") or cache.get("nci_lobe_pos_list")
+    if cache.fixed_bounds is not None:
+        return rot, atom_centroid, target_centroid, cache.fixed_bounds
+    if cache.bounding_radius is None:
+        pos_list = cache.mo_lobe_pos or cache.nci_lobe_pos
         if pos_list:
             pts = np.vstack(pos_list)
             r_max = float(np.linalg.norm(pts - atom_centroid, axis=1).max()) * 1.08 + 0.35
@@ -243,8 +243,8 @@ def cube_frame_bounds(
             corners = cube_corners_ang(cube)
             r_max = float(np.linalg.norm(corners - atom_centroid, axis=1).max())
             r_max = r_max + r_max * 0.01 + 1e-9
-        cache["_bounding_radius"] = r_max
-    r = cache["_bounding_radius"]
+        cache.bounding_radius = r_max
+    r = cache.bounding_radius
     fixed_bounds = (
         float(target_centroid[0] - r),
         float(target_centroid[0] + r),

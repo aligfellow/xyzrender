@@ -14,6 +14,8 @@ from xyzgraph import DATA
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from xyzrender.types import SurfaceCache
+
 logger = logging.getLogger(__name__)
 
 BOHR_TO_ANG = 0.52918
@@ -183,29 +185,30 @@ def refine_coarse_cube(
     max_step_bohr: float = _COARSE_STEP_BOHR,
     max_voxels: int = _MAX_REFINED_VOXELS,
     axes: Sequence[int] | None = None,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> CubeData:
     """Refine coarse cube axes (> *max_step_bohr*) once via 2x separable Catmull-Rom.
 
     Fine cubes (all voxel steps <= *max_step_bohr*) return *cube* directly with
     zero allocations. Coarse axes are refined smallest-first in-place to minimise
-    peak RAM. When a per-operation *cache* dict is passed (e.g. a GIF worker's
-    surface cache), the refined grid is reused across frames of that run without
-    retaining cross-render global state.
+    peak RAM. When a per-operation :class:`SurfaceCache` is passed (e.g. a GIF
+    worker's surface cache), the refined grid is reused across frames of that
+    run without retaining cross-render global state.
     When *axes* is explicitly provided, those exact axes are refined (used by
     paired cubes such as NCI grad/dens to guarantee matching shapes).
     """
+    key: tuple[int, int, tuple[int, ...]] | tuple[int, int, float, int]
     if axes is not None:
         selected = [int(ax) for ax in axes if cube.grid_shape[int(ax)] >= 2]
         if not selected:
             return cube
-        key = ("_refined_cube", id(cube), id(cube.grid_data), tuple(selected))
+        key = (id(cube), id(cube.grid_data), tuple(selected))
     else:
         step_lens = np.linalg.norm(cube.steps, axis=1)
         coarse_axes = [ax for ax in range(3) if cube.grid_shape[ax] >= 2 and float(step_lens[ax]) > max_step_bohr]
         if not coarse_axes:
             return cube
-        key = ("_refined_cube", id(cube), id(cube.grid_data), float(max_step_bohr), int(max_voxels))
+        key = (id(cube), id(cube.grid_data), float(max_step_bohr), int(max_voxels))
         # Refine smallest coarse axes first while respecting the voxel memory cap.
         shape = list(cube.grid_shape)
         selected = []
@@ -218,8 +221,8 @@ def refine_coarse_cube(
         if not selected:
             return cube
 
-    if cache is not None and key in cache:
-        return cache[key]
+    if cache is not None and key in cache.refined_cubes:
+        return cache.refined_cubes[key]
 
     arr = np.asarray(cube.grid_data, dtype=np.float32)
     new_steps = cube.steps.copy()
@@ -235,7 +238,7 @@ def refine_coarse_cube(
         mo_index=cube.mo_index,
     )
     if cache is not None:
-        cache[key] = refined
+        cache.refined_cubes[key] = refined
     return refined
 
 
@@ -348,7 +351,7 @@ def is_binary_grid(arr: np.ndarray) -> bool:
     return binary_level_bounds(arr) is not None
 
 
-def smooth_binary_cube(cube: CubeData, isovalue: float, *, cache: dict | None = None) -> CubeData:
+def smooth_binary_cube(cube: CubeData, isovalue: float, *, cache: SurfaceCache | None = None) -> CubeData:
     """Convert a discrete binary mask cube (e.g. 0/1 pore mask) to a smooth SDF centered at *isovalue*.
 
     Continuous fields (QM density, MO, ESP, signed SDF) fail the O(N) two-level check in
@@ -356,9 +359,9 @@ def smooth_binary_cube(cube: CubeData, isovalue: float, *, cache: dict | None = 
     3D EDT on the tight padded bounding box eliminates staircased voxel-face normals at
     any grid spacing.
     """
-    key = ("_binary_cube", id(cube), id(cube.grid_data), float(isovalue))
-    if cache is not None and key in cache:
-        return cache[key]
+    key = (id(cube), id(cube.grid_data), float(isovalue))
+    if cache is not None and key in cache.binary_cubes:
+        return cache.binary_cubes[key]
 
     bounds = binary_level_bounds(cube.grid_data)
     if bounds is None:
@@ -398,7 +401,7 @@ def smooth_binary_cube(cube: CubeData, isovalue: float, *, cache: dict | None = 
         mo_index=cube.mo_index,
     )
     if cache is not None:
-        cache[key] = smoothed
+        cache.binary_cubes[key] = smoothed
     return smoothed
 
 
@@ -406,16 +409,16 @@ def prepare_cube(
     cube: CubeData,
     isovalue: float | None = None,
     *,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
     cache_key: str | None = None,
 ) -> CubeData:
     """Prepare a volumetric cube for smooth 3D ray-casting (binary EDT smooth + Catmull-Rom 2x)."""
-    key = ("_prepared_cube", cache_key, None if isovalue is None else float(isovalue)) if cache_key else None
-    if cache is not None and key is not None and key in cache:
-        return cache[key]
+    key = (cache_key, None if isovalue is None else float(isovalue)) if cache_key else None
+    if cache is not None and key is not None and key in cache.prepared_cubes:
+        return cache.prepared_cubes[key]
     if isovalue is not None:
         cube = smooth_binary_cube(cube, isovalue, cache=cache if key is None else None)
     out = refine_coarse_cube(cube, cache=cache if key is None else None)
     if cache is not None and key is not None:
-        cache[key] = out
+        cache.prepared_cubes[key] = out
     return out

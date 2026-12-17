@@ -545,7 +545,7 @@ def _add_crystal_images_generic(graph: nx.Graph, crystal_data: CellData) -> int:
         offset = dx * a + dy * b + dz * c
         img_pos_arr = cell_pos_arr + offset  # (n, 3)
 
-        # Cell-list spatial hashing: O(n) instead of O(n²)
+        # Cell-list spatial hashing: O(n * k) for bounded local neighbor density k
         pairs = _find_bonded_pairs(img_pos_arr, cell_pos_arr, eidx, eidx, elem_thresh, max_cutoff)
 
         # Group bonded cell atoms by source image atom

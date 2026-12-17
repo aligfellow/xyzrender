@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
-    from xyzrender.types import RenderConfig
+    from xyzrender.types import RenderConfig, SceneState
     from xyzrender.utils import RigidTransform
 
 _PROT_SEQ = itertools.count(1)
@@ -1346,6 +1346,7 @@ def protein_ribbon_overlays(
 
 def build_protein_overlays(
     cfg: RenderConfig,
+    state: SceneState,
     scale: float,
     cx: float,
     cy: float,
@@ -1358,11 +1359,11 @@ def build_protein_overlays(
 ) -> list[tuple[float, list[str]]]:
     """Build depth-sortable SVG overlay items for the primary protein and any overlaid proteins."""
     items: list[tuple[float, list[str]]] = []
-    if cfg.protein_data is not None:
+    if state.protein_data is not None:
         items.extend(
             protein_ribbon_overlays(
-                cfg.protein_data,
-                cfg.protein_pose,
+                state.protein_data,
+                state.protein_pose,
                 cfg,
                 scale,
                 cx,
@@ -1374,7 +1375,7 @@ def build_protein_overlays(
                 z_bounds=z_bounds,
             )
         )
-    for ov_idx, (ov_prot, ov_pose, ov_spec) in enumerate(cfg.overlay_proteins):
+    for ov_idx, (ov_prot, ov_pose, ov_spec) in enumerate(state.overlay_proteins):
         ov_src = ov_spec.config
         ov_style = ov_src.protein_style if ov_src is not None else cfg.protein_style
         ov_outline_w = ov_src.protein_outline_width if ov_src is not None else cfg.protein_outline_width
@@ -1437,26 +1438,27 @@ def build_protein_overlays(
 
 def protein_pocket_labels_svg(
     cfg: RenderConfig,
+    state: SceneState,
     graph: nx.Graph,
     scale: float,
     cx: float,
     cy: float,
-    canvas_w: float,
-    canvas_h: float,
+    canvas_w: int,
+    canvas_h: int,
     fs_label: float,
     *,
     project_fn: Callable[[np.ndarray, float, float, float, float, float], tuple[float, float]],
     text_fn: Callable[..., str],
 ) -> list[str]:
     """Emit radially nudged, overlap-resolved, haloed SVG residue callouts for pocket side chains."""
-    if cfg.protein_data is None or not cfg.protein_pocket_labels or not cfg.protein_data.pocket_labels:
+    if state.protein_data is None or not cfg.protein_pocket_labels or not state.protein_data.pocket_labels:
         return []
     lbl_pts = transform_protein_points(
-        np.array([lbl.position for lbl in cfg.protein_data.pocket_labels], dtype=float), cfg.protein_pose
+        np.array([lbl.position for lbl in state.protein_data.pocket_labels], dtype=float), state.protein_pose
     )
     canvas_scale = min(canvas_w, canvas_h) / 800.0
     lbl_fs = max(11.0 * canvas_scale, min(14.0 * canvas_scale, fs_label * 1.10))
-    ref_ids = list(cfg.protein_data.active_focus_nodes())
+    ref_ids = list(state.protein_data.active_focus_nodes())
     if ref_ids:
         ref_2d = np.array(
             [
@@ -1473,7 +1475,7 @@ def protein_pocket_labels_svg(
     placed: list[list[float]] = []
     texts: list[str] = []
     edge_pad = 8.0 * canvas_scale
-    for pt, text in zip(lbl_pts, (lbl.text for lbl in cfg.protein_data.pocket_labels), strict=True):
+    for pt, text in zip(lbl_pts, (lbl.text for lbl in state.protein_data.pocket_labels), strict=True):
         lx, ly = project_fn(pt, scale, cx, cy, canvas_w, canvas_h)
         if not (edge_pad <= lx <= canvas_w - edge_pad and edge_pad <= ly <= canvas_h - edge_pad):
             continue

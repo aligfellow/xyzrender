@@ -3,20 +3,49 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import re
-import tempfile
-from pathlib import Path
+from dataclasses import replace
+from typing import Any
+from xml.etree import ElementTree as ET
 
+import numpy as np
 import pytest
+import resvg_py
+from PIL import Image
 
-from xyzrender import load, render
+from tests.conftest import STRUCTURES, make_graph
+from xyzrender import build_config, load, render
 from xyzrender.colors import Color, get_color, resolve_color
+from xyzrender.config import _coerce_dash, build_region_config
+from xyzrender.renderer import render_svg
+from xyzrender.scene import _apply_style_regions
 from xyzrender.selectors import original_index_map
-from xyzrender.types import OverlayConfig, RenderConfig, StyleRegion
+from xyzrender.types import Molecule, OverlayConfig, RenderConfig, StyleRegion, VectorArrow
 from xyzrender.utils import parse_atom_indices
 
-STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
+
+def _flat_tube_cfg(**overrides: Any) -> RenderConfig:
+    """Flat, unshaded, un-oriented tube RenderConfig with optional field overrides."""
+    params: dict[str, Any] = {
+        "atom_scale": 0.0,
+        "atom_stroke_width": 0.0,
+        "bond_width": 18.0,
+        "bond_gradient": False,
+        "fog": False,
+        "gradient": False,
+        "auto_orient": False,
+    }
+    params.update(overrides)
+    return RenderConfig(**params)
+
+
+def _rasterize_rgb(svg: str, width: int = 400) -> np.ndarray:
+    """Rasterize an SVG string onto a white background and return an RGB uint8 array."""
+    return np.array(
+        Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg, width=width, background="white"))).convert("RGB")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -25,14 +54,17 @@ STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
 class TestParseAtomIndices:
-    def test_simple_range(self):
-        assert parse_atom_indices("1-5") == [0, 1, 2, 3, 4]
-
-    def test_mixed(self):
-        assert parse_atom_indices("1-3,7,10-12") == [0, 1, 2, 6, 9, 10, 11]
-
-    def test_list_1indexed(self):
-        assert parse_atom_indices([1, 2, 3]) == [0, 1, 2]
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            ("1-5", [0, 1, 2, 3, 4]),
+            ("1-3,7,10-12", [0, 1, 2, 6, 9, 10, 11]),
+            ([1, 2, 3], [0, 1, 2]),
+        ],
+        ids=["simple-range", "mixed", "list-1indexed"],
+    )
+    def test_parse_atom_indices(self, spec, expected):
+        assert parse_atom_indices(spec) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -79,23 +111,13 @@ class TestElementColouredBonds:
 
     def test_nci_bond_color_override(self):
         """nci_color should control dotted NCI bond color."""
-        import networkx as nx
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
         # Use centroid dummy nodes ("*") so this test is independent of
         # element-radius tables from optional xyzgraph versions.
-        g.add_node(0, symbol="*", position=[0.0, 0.0, 0.0])
-        g.add_node(1, symbol="*", position=[1.2, 0.0, 0.0])
-        g.add_edge(0, 1, bond_order=1.0, NCI=True)
-
-        cfg = RenderConfig(
-            fog=False,
-            gradient=False,
-            auto_orient=False,
-            nci_color="#ff00ff",
+        g = make_graph(
+            [("*", (0.0, 0.0, 0.0)), ("*", (1.2, 0.0, 0.0))],
+            [(0, 1, {"bond_order": 1.0, "NCI": True})],
         )
+        cfg = RenderConfig(fog=False, gradient=False, auto_orient=False, nci_color="#ff00ff")
         svg = render_svg(g, cfg, _unique_ids=False)
         dotted = [line for line in svg.split("\n") if "stroke-dasharray" in line and "<line" in line]
         assert len(dotted) > 0
@@ -109,8 +131,6 @@ class TestElementColouredBonds:
 
 class TestDashAndWidthTuning:
     def test_coerce_dash_accepts_string_and_tuple(self):
-        from xyzrender.config import _coerce_dash
-
         assert _coerce_dash(None) is None
         assert _coerce_dash("0.8,2.2") == (0.8, 2.2)
         assert _coerce_dash((0.8, 2.2)) == (0.8, 2.2)
@@ -121,8 +141,6 @@ class TestDashAndWidthTuning:
             _coerce_dash("1.0")
 
     def test_build_config_coerces_dash_strings(self):
-        from xyzrender import build_config
-
         cfg = build_config("default", ts_dash="0.8,2.2", nci_dash="0.1,3.0")
         assert cfg.ts_dash == (0.8, 2.2)
         assert cfg.nci_dash == (0.1, 3.0)
@@ -131,8 +149,6 @@ class TestDashAndWidthTuning:
         """Custom ts_dash and ts_width should produce a TS line whose dash and
         width match the configured multipliers against the same bond_width
         reference."""
-        import re
-
         mol = load(STRUCTURES / "sn2.out", ts_detect=True)
         dash_mults = (2.0, 1.5)
         width_mult = 0.5
@@ -155,15 +171,13 @@ class TestDashAndWidthTuning:
             return m.group(1)
 
         # Dash ratio is independent of width / outline padding — robust check.
-        line = dashed[0]
-        dd, gg = (float(x) for x in _grab(r'stroke-dasharray="([0-9.,]+)"', line).split(","))
+        dd, gg = (float(x) for x in _grab(r'stroke-dasharray="([0-9.,]+)"', dashed[0]).split(","))
         assert dd / gg == pytest.approx(dash_mults[0] / dash_mults[1], rel=0.01)
 
         # Inner (fill) stroke width should equal dash_value * (ts_width / ts_dash[0]).
         # Pick the smaller of the two stroke widths (fill, not outline).
         widths = sorted(float(_grab(r'stroke-width="([0-9.]+)"', ln)) for ln in dashed[:2])
-        fill_w = widths[0]
-        bw_from_width = fill_w / width_mult
+        bw_from_width = widths[0] / width_mult
         bw_from_dash = dd / dash_mults[0]
         assert abs(bw_from_width - bw_from_dash) / bw_from_dash < 0.05
 
@@ -176,13 +190,6 @@ class TestDashAndWidthTuning:
 class TestCylinderShading:
     def test_gradient_uses_three_stops(self):
         """Each region keeps its lo/hi/lo shading regardless of paint order."""
-        from dataclasses import replace
-        from xml.etree import ElementTree as ET
-
-        import networkx as nx
-
-        from xyzrender.types import Molecule
-
         cfg = RenderConfig(
             atom_scale=0.3,
             bond_width=14,
@@ -196,10 +203,10 @@ class TestCylinderShading:
         ]
         results = []
         for depths in [(-1.0, 1.0), (1.0, -1.0)]:
-            graph = nx.Graph()
-            for node, x in enumerate((-3.0, -1.0, 1.0, 3.0)):
-                graph.add_node(node, symbol="C", position=(x, 0.0, depths[node // 2]))
-            graph.add_edges_from([(0, 1, {"bond_order": 1.0}), (2, 3, {"bond_order": 1.0})])
+            graph = make_graph(
+                [("C", (x, 0.0, depths[node // 2])) for node, x in enumerate((-3.0, -1.0, 1.0, 3.0))],
+                [(0, 1), (2, 3)],
+            )
             svg = ET.fromstring(str(render(Molecule(graph), config=cfg, regions=regions, orient=False)))
             middle = float(svg.attrib["viewBox"].split()[2]) / 2
             gradients = svg.findall(".//{*}linearGradient")
@@ -235,29 +242,33 @@ class TestStyleRegions:
             render(caffeine, config="default", regions=[("1-5", "tube")], fog=False, gradient=False, orient=False)
         )
         radii = [float(m) for m in re.findall(r'<circle[^>]*r="([^"]+)"', svg)]
-        has_zero = any(r < 0.1 for r in radii)
-        has_nonzero = any(r > 1.0 for r in radii)
-        assert has_zero, "Tube region atoms should have near-zero radius"
-        assert has_nonzero, "Base atoms should have visible radius"
+        assert any(r < 0.1 for r in radii), "Tube region atoms should have near-zero radius"
+        assert any(r > 1.0 for r in radii), "Base atoms should have visible radius"
 
-    def test_region_atoms_get_region_colours(self, ethanol):
+    def test_region_atoms_get_region_colours(self, ethanol, tmp_path):
         """Atoms in a region with custom color_overrides should use those colours."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump({"colors": {"O": "#00ff00"}}, f)
-            path = f.name
+        path = tmp_path / "region_colors.json"
+        path.write_text(json.dumps({"colors": {"O": "#00ff00"}}))
         svg = str(
-            render(ethanol, config="default", regions=[("1-9", path)], fog=False, gradient=False, orient=False, hy=True)
+            render(
+                ethanol,
+                config="default",
+                regions=[("1-9", str(path))],
+                fog=False,
+                gradient=False,
+                orient=False,
+                hy=True,
+            )
         )
         assert "#00ff00" in svg
 
-    def test_bond_orders_per_region(self, caffeine):
+    def test_bond_orders_per_region(self, caffeine, tmp_path):
         """Region with bond_orders=False should flatten bond orders (fewer lines)."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump({"bond_orders": False, "bond_color_by_element": False}, f)
-            path = f.name
+        path = tmp_path / "flat_bo.json"
+        path.write_text(json.dumps({"bond_orders": False, "bond_color_by_element": False}))
         svg_base = str(render(caffeine, config="default", fog=False, gradient=False, orient=False))
         svg_flat_bo = str(
-            render(caffeine, config="default", regions=[("1-24", path)], fog=False, gradient=False, orient=False)
+            render(caffeine, config="default", regions=[("1-24", str(path))], fog=False, gradient=False, orient=False)
         )
         assert svg_flat_bo.count("<line") < svg_base.count("<line"), "Flattened bond orders should produce fewer lines"
 
@@ -288,32 +299,17 @@ class TestStyleRegions:
 
     def test_outline_drawn_per_bond_segment(self):
         """Outline strokes should follow visible bond segments for multi-bond orders."""
-        import networkx as nx
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
-        g.add_node(0, symbol="*", position=[0.0, 0.0, 0.0])
-        g.add_node(1, symbol="*", position=[1.6, 0.0, 0.0])  # double bond
-        g.add_node(2, symbol="*", position=[0.0, 1.7, 0.0])  # triple bond
-        g.add_node(3, symbol="*", position=[-1.6, 0.2, 0.0])
-        g.add_node(4, symbol="*", position=[-0.8, 1.6, 0.0])  # aromatic bond
-        g.add_edge(0, 1, bond_order=2.0)
-        g.add_edge(0, 2, bond_order=3.0)
-        g.add_edge(3, 4, bond_order=1.5)
-
-        cfg = RenderConfig(
-            atom_scale=0.0,
-            atom_stroke_width=0.0,
-            bond_width=18.0,
-            bond_outline_color="#000000",
-            bond_outline_width=2.0,
-            bond_orders=True,
-            bond_gradient=False,
-            fog=False,
-            gradient=False,
-            auto_orient=False,
+        g = make_graph(
+            [
+                ("*", (0.0, 0.0, 0.0)),
+                ("*", (1.6, 0.0, 0.0)),  # double bond
+                ("*", (0.0, 1.7, 0.0)),  # triple bond
+                ("*", (-1.6, 0.2, 0.0)),
+                ("*", (-0.8, 1.6, 0.0)),  # aromatic bond
+            ],
+            [(0, 1, 2.0), (0, 2, 3.0), (3, 4, 1.5)],
         )
+        cfg = _flat_tube_cfg(bond_outline_width=2.0)
         svg = render_svg(g, cfg, _unique_ids=False)
         outlines = [line for line in svg.split("\n") if "<line" in line and 'stroke="#000000"' in line]
 
@@ -324,28 +320,8 @@ class TestStyleRegions:
 
     def test_aromatic_dashed_element_split_uses_single_dashed_line(self):
         """Element-split aromatic dashed segment should stay one dashed line (no midpoint dash reset)."""
-        import networkx as nx
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
-        g.add_node(0, symbol="N", position=[0.0, 0.0, 0.0])
-        g.add_node(1, symbol="C", position=[1.6, 0.0, 0.0])
-        g.add_edge(0, 1, bond_order=1.5)
-
-        cfg = RenderConfig(
-            atom_scale=0.0,
-            atom_stroke_width=0.0,
-            bond_width=18.0,
-            bond_outline_width=0.0,
-            bond_orders=True,
-            bond_color_by_element=True,
-            bond_gradient=False,
-            fog=False,
-            gradient=False,
-            auto_orient=False,
-            color_overrides={"N": "#1111ff", "C": "#dddddd"},
-        )
+        g = make_graph([("N", (0.0, 0.0, 0.0)), ("C", (1.6, 0.0, 0.0))], [(0, 1, 1.5)])
+        cfg = _flat_tube_cfg(bond_color_by_element=True, color_overrides={"N": "#1111ff", "C": "#dddddd"})
         svg = render_svg(g, cfg, _unique_ids=False)
         dashed = [line for line in svg.split("\n") if "<line" in line and "stroke-dasharray" in line]
         assert len(dashed) == 1
@@ -355,30 +331,8 @@ class TestStyleRegions:
 
     def test_bond_outline_fog_blended(self):
         """With fog enabled, bond outline should fog-blend from one endpoint to the other."""
-        import networkx as nx
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
-        g.add_node(0, symbol="*", position=[0.0, 0.0, 1.0])
-        g.add_node(1, symbol="*", position=[1.6, 0.0, -3.0])
-        g.add_edge(0, 1, bond_order=1.0)
-
-        cfg = RenderConfig(
-            atom_scale=0.0,
-            atom_stroke_width=0.0,
-            bond_width=18.0,
-            bond_color="#ff0000",
-            bond_outline_color="#000000",
-            bond_outline_width=2.0,
-            bond_orders=True,
-            bond_color_by_element=False,
-            bond_gradient=False,
-            fog=True,
-            fog_strength=1.2,
-            gradient=False,
-            auto_orient=False,
-        )
+        g = make_graph([("*", (0.0, 0.0, 1.0)), ("*", (1.6, 0.0, -3.0))], [(0, 1)])
+        cfg = _flat_tube_cfg(bond_color="#ff0000", bond_outline_width=2.0, fog=True, fog_strength=1.2)
         svg = render_svg(g, cfg, _unique_ids=False)
         outline_lines = [line for line in svg.split("\n") if "<line" in line and 'stroke="url(#' in line]
         assert len(outline_lines) == 1
@@ -394,42 +348,16 @@ class TestStyleRegions:
     def test_tube_crossing_preserves_front_outline_over_back_bond(self, x_off, bw, sw):
         """Regression for #153: front tube paints its outline+fill cleanly over a crossing back tube,
         including narrow off-center crossings, with zero black stripes on the foreground centerline."""
-        import io
-
-        import networkx as nx
-        import numpy as np
-        import resvg_py
-        from PIL import Image
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
         # Horizontal background bond at z=-2.0 crossed by vertical foreground bond at z=+2.0
-        g.add_node(0, symbol="C", position=[-2.0, 0.0, -2.0])
-        g.add_node(1, symbol="C", position=[2.0, 0.0, -2.0])
-        g.add_node(2, symbol="C", position=[x_off, -2.0, 2.0])
-        g.add_node(3, symbol="C", position=[x_off, 2.0, 2.0])
-        g.add_edge(0, 1, bond_order=1.0)
-        g.add_edge(2, 3, bond_order=1.0)
-
-        cfg = RenderConfig(
-            atom_scale=0.0,
-            atom_stroke_width=0.0,
-            bond_width=bw,
-            bond_color="#00ff00",
-            bond_outline_color="#000000",
-            bond_outline_width=sw,
-            bond_gradient=False,
-            fog=False,
-            gradient=False,
-            auto_orient=False,
+        g = make_graph(
+            [("C", (-2.0, 0.0, -2.0)), ("C", (2.0, 0.0, -2.0)), ("C", (x_off, -2.0, 2.0)), ("C", (x_off, 2.0, 2.0))],
+            [(0, 1), (2, 3)],
         )
+        cfg = _flat_tube_cfg(bond_width=bw, bond_color="#00ff00", bond_outline_color="#000000", bond_outline_width=sw)
         svg = render_svg(g, cfg, _unique_ids=False)
         # Non-adjacent crossing needs no joint clipPaths; foreground outline sits after background fill.
         assert "<clipPath" not in svg
-        img = np.array(
-            Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg, width=800, background="white"))).convert("RGB")
-        )
+        img = _rasterize_rgb(svg, width=800)
         cy = img.shape[0] // 2
         green_cols = np.where((img[cy - 60, :, 1] > 200) & (img[cy - 60, :, 0] < 50))[0]
         assert len(green_cols) > 0
@@ -447,43 +375,21 @@ class TestStyleRegions:
     def test_tube_bonded_joint_erases_interior_outline_overlap(self, atom_scale):
         """Covalently bonded tubes (at atom_scale=0 or tiny atom_scale smaller than bond radius)
         clip interior adjacent-outline overlap via <clipPath> so shared vertices have zero black pixels."""
-        import io
-
-        import networkx as nx
-        import numpy as np
-        import resvg_py
-        from PIL import Image
-
-        from xyzrender.renderer import render_svg
-
-        cfg = RenderConfig(
-            atom_scale=atom_scale,
-            atom_stroke_width=0.0,
-            bond_width=40.0,
-            bond_color="#ff8800",
-            bond_outline_color="#000000",
-            bond_outline_width=4.0,
-            bond_gradient=False,
-            fog=False,
-            gradient=False,
-            auto_orient=False,
-        )
+        cfg = _flat_tube_cfg(atom_scale=atom_scale, bond_width=40.0, bond_color="#ff8800", bond_outline_width=4.0)
         # Tilted tetrahedral 4-way joint (opposing bonds tilted ±z): shared vertex stays pure orange.
-        g_tet = nx.Graph()
-        g_tet.add_node(0, symbol="P", position=[0.0, 0.0, 0.0])
-        g_tet.add_node(1, symbol="C", position=[1.2, -1.0, 2.0])
-        g_tet.add_node(2, symbol="C", position=[-1.2, 1.0, -2.0])
-        g_tet.add_node(3, symbol="C", position=[-1.0, -1.2, -1.0])
-        g_tet.add_node(4, symbol="C", position=[1.0, 1.2, -1.2])
-        for nbr in (1, 2, 3, 4):
-            g_tet.add_edge(0, nbr, bond_order=1.0)
+        g_tet = make_graph(
+            [
+                ("P", (0.0, 0.0, 0.0)),
+                ("C", (1.2, -1.0, 2.0)),
+                ("C", (-1.2, 1.0, -2.0)),
+                ("C", (-1.0, -1.2, -1.0)),
+                ("C", (1.0, 1.2, -1.2)),
+            ],
+            [(0, 1), (0, 2), (0, 3), (0, 4)],
+        )
         svg_tet = render_svg(g_tet, cfg, _unique_ids=False)
         assert "<clipPath" in svg_tet
-        img = np.array(
-            Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg_tet, width=400, background="white"))).convert(
-                "RGB"
-            )
-        )
+        img = _rasterize_rgb(svg_tet)
         cy, cx = img.shape[0] // 2, img.shape[1] // 2
         center_patch = img[cy - 8 : cy + 8, cx - 8 : cx + 8]
         # Zero dark/black pixels inside the shared tetrahedral junction.
@@ -493,12 +399,6 @@ class TestStyleRegions:
     def test_tube_foreshortened_adjacent_bond_continuous_under_rotation(self):
         """Rotating a foreshortened 120° joint by 0.02° across acute 2D angles must vary continuously
         without an abrupt clipping-topology jump."""
-        import io
-
-        import networkx as nx
-        import numpy as np
-        import resvg_py
-        from PIL import Image
 
         def _render_pose(deg_x: float) -> np.ndarray:
             a = np.deg2rad(120.0)
@@ -507,20 +407,9 @@ class TestStyleRegions:
             rot_y = np.array([[np.cos(ry), 0, np.sin(ry)], [0, 1, 0], [-np.sin(ry), 0, np.cos(ry)]])
             rot_x = np.array([[1, 0, 0], [0, np.cos(rx), -np.sin(rx)], [0, np.sin(rx), np.cos(rx)]])
             pts = pts @ (rot_x @ rot_y).T
-            g = nx.Graph()
-            for idx, pt in enumerate(pts):
-                g.add_node(idx, symbol="C", position=tuple(pt))
-            g.add_edge(0, 1, bond_order=1.0)
-            g.add_edge(0, 2, bond_order=1.0)
-            g.graph["aromatic_rings"] = []
-            from xyzrender.types import Molecule
-
+            g = make_graph([("C", pt) for pt in pts], [(0, 1), (0, 2)], aromatic_rings=[])
             svg = str(render(Molecule(graph=g), config="tube", orient=False, fog=False))
-            return np.array(
-                Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg, width=400, background="white"))).convert(
-                    "RGB"
-                )
-            )
+            return _rasterize_rgb(svg)
 
         img_a = _render_pose(6.22)
         img_b = _render_pose(6.24)
@@ -531,22 +420,8 @@ class TestStyleRegions:
 
     def test_skeletal_overlay_drawn_once_in_mixed_tube_scene(self):
         """A skeletal overlay/region with outline width > 0 on a tube base must still render in one pass."""
-        import networkx as nx
-
-        from xyzrender.config import build_config
-        from xyzrender.types import Molecule, OverlayConfig
-
-        g_tube = nx.Graph()
-        g_tube.add_node(0, symbol="C", position=[-2.0, 0.0, -1.0])
-        g_tube.add_node(1, symbol="C", position=[2.0, 0.0, -1.0])
-        g_tube.add_edge(0, 1, bond_order=1.0)
-        g_tube.graph["aromatic_rings"] = []
-
-        g_skel = nx.Graph()
-        g_skel.add_node(0, symbol="N", position=[0.0, -1.5, 1.0])
-        g_skel.add_node(1, symbol="O", position=[0.0, 1.5, 1.0])
-        g_skel.add_edge(0, 1, bond_order=1.0)
-        g_skel.graph["aromatic_rings"] = []
+        g_tube = make_graph([("C", (-2.0, 0.0, -1.0)), ("C", (2.0, 0.0, -1.0))], [(0, 1)], aromatic_rings=[])
+        g_skel = make_graph([("N", (0.0, -1.5, 1.0)), ("O", (0.0, 1.5, 1.0))], [(0, 1)], aromatic_rings=[])
 
         skel_cfg = build_config("skeletal", bond_outline_width=3.0)
         svg = str(
@@ -566,29 +441,14 @@ class TestStyleRegions:
     def test_tube_outline_covered_by_closer_atom_sphere(self):
         """A closer visible sphere (e.g. metal in mtube or unbonded marker in tube) paints cleanly
         over a deeper tube bond's fill and outline in painter order."""
-        import io
-
-        import networkx as nx
-        import numpy as np
-        import resvg_py
-        from PIL import Image
-
-        from xyzrender.types import Molecule
-
         for elem, preset in (("Pd", "mtube"), ("O", "tube")):
-            g = nx.Graph()
-            g.add_node(0, symbol="C", position=[-2.0, 0.0, -2.0])
-            g.add_node(1, symbol="C", position=[2.0, 0.0, -2.0])
-            g.add_node(2, symbol=elem, position=[0.0, 0.0, 2.0])
-            g.add_edge(0, 1, bond_order=1.0)
-            g.graph["aromatic_rings"] = []
-
-            svg = str(render(Molecule(graph=g), config=preset, orient=False, fog=False, gradient=False))
-            img = np.array(
-                Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_string=svg, width=400, background="white"))).convert(
-                    "RGB"
-                )
+            g = make_graph(
+                [("C", (-2.0, 0.0, -2.0)), ("C", (2.0, 0.0, -2.0)), (elem, (0.0, 0.0, 2.0))],
+                [(0, 1)],
+                aromatic_rings=[],
             )
+            svg = str(render(Molecule(graph=g), config=preset, orient=False, fog=False, gradient=False))
+            img = _rasterize_rgb(svg)
             cy, cx = img.shape[0] // 2, img.shape[1] // 2
             patch = img[cy - 10 : cy + 10, cx - 10 : cx + 10]
             black_px = int(np.sum((patch[:, :, 0] < 40) & (patch[:, :, 1] < 40) & (patch[:, :, 2] < 40)))
@@ -597,22 +457,18 @@ class TestStyleRegions:
     def test_tube_outlines_preserve_painter_depth_order(self):
         """Rear tube outlines emit at their bond's painter slot, behind foreground markers,
         dashed TS bonds, vectors, and depth-interleaved MO surfaces."""
-        import networkx as nx
-        import numpy as np
-
-        from xyzrender.types import Molecule, VectorArrow
-
-        g = nx.Graph()
-        g.add_node(0, symbol="C", position=[-2.0, 0.0, -2.0])
-        g.add_node(1, symbol="C", position=[2.0, 0.0, -2.0])
-        g.add_edge(0, 1, bond_order=1.0)
-        g.add_node(2, symbol="O", position=[0.0, 0.0, 2.0])
-        g.add_node(3, symbol="C", position=[0.5, -2.0, 2.0])
-        g.add_node(4, symbol="C", position=[0.5, 2.0, 2.0])
-        g.add_edge(3, 4, bond_order=1.0, TS=True)
-        g.add_node(5, symbol="C", position=[3.0, 3.0, 3.0])
-        g.graph["aromatic_rings"] = []
-
+        g = make_graph(
+            [
+                ("C", (-2.0, 0.0, -2.0)),
+                ("C", (2.0, 0.0, -2.0)),
+                ("O", (0.0, 0.0, 2.0)),
+                ("C", (0.5, -2.0, 2.0)),
+                ("C", (0.5, 2.0, 2.0)),
+                ("C", (3.0, 3.0, 3.0)),
+            ],
+            [(0, 1), (3, 4, {"bond_order": 1.0, "TS": True})],
+            aromatic_rings=[],
+        )
         vec = VectorArrow(origin=np.array([-0.5, -1.0, 1.0]), vector=np.array([0.0, 2.0, 0.0]), color="#ff0000")
         svg = str(render(Molecule(graph=g), config="tube", vector=[vec], orient=False, fog=False))
         rear_outline = svg.find('stroke="#000000"')
@@ -636,15 +492,7 @@ class TestStyleRegions:
 
     def test_tube_short_foreshortened_bond_renders_valid_outline(self):
         """A short foreshortened bond (~2 px projected length) emits valid non-NaN outline lines."""
-        import networkx as nx
-
-        from xyzrender.types import Molecule
-
-        g = nx.Graph()
-        g.add_node(0, symbol="C", position=[0.0, 0.0, 0.0])
-        g.add_node(1, symbol="C", position=[0.05, 0.0, 1.5])
-        g.add_edge(0, 1, bond_order=1.0)
-
+        g = make_graph([("C", (0.0, 0.0, 0.0)), ("C", (0.05, 0.0, 1.5))], [(0, 1)])
         svg = str(render(Molecule(graph=g), config="mtube", orient=False))
         assert "nan" not in svg.lower()
         assert 'stroke="#000000"' in svg
@@ -652,22 +500,8 @@ class TestStyleRegions:
     def test_translucent_foreground_bond_composites_cleanly_over_opaque_tube(self):
         """A translucent foreground overlay bond wraps its outline+fill in a single <g opacity=...>
         group and leaves the opaque rear tube outline intact beneath it."""
-        import networkx as nx
-
-        from xyzrender.config import build_config
-        from xyzrender.types import Molecule, OverlayConfig
-
-        g_back = nx.Graph()
-        g_back.add_node(0, symbol="C", position=[0.0, -2.0, -2.0])
-        g_back.add_node(1, symbol="C", position=[0.0, 2.0, -2.0])
-        g_back.add_edge(0, 1, bond_order=1.0)
-        g_back.graph["aromatic_rings"] = []
-
-        g_front = nx.Graph()
-        g_front.add_node(0, symbol="C", position=[-2.0, 0.0, 2.0])
-        g_front.add_node(1, symbol="C", position=[2.0, 0.0, 2.0])
-        g_front.add_edge(0, 1, bond_order=1.0)
-        g_front.graph["aromatic_rings"] = []
+        g_back = make_graph([("C", (0.0, -2.0, -2.0)), ("C", (0.0, 2.0, -2.0))], [(0, 1)], aromatic_rings=[])
+        g_front = make_graph([("C", (-2.0, 0.0, 2.0)), ("C", (2.0, 0.0, 2.0))], [(0, 1)], aromatic_rings=[])
 
         svg_trans = str(
             render(
@@ -687,22 +521,10 @@ class TestStyleRegions:
     def test_tube_outline_color_and_width_configurable(self, caffeine):
         """Custom bond_outline_color and bond_outline_width apply to tube outline lines."""
         svg_thin = str(
-            render(
-                caffeine,
-                config="mtube",
-                bond_outline_color="#ff00aa",
-                bond_outline_width=2.0,
-                orient=False,
-            )
+            render(caffeine, config="mtube", bond_outline_color="#ff00aa", bond_outline_width=2.0, orient=False)
         )
         svg_thick = str(
-            render(
-                caffeine,
-                config="mtube",
-                bond_outline_color="#ff00aa",
-                bond_outline_width=9.0,
-                orient=False,
-            )
+            render(caffeine, config="mtube", bond_outline_color="#ff00aa", bond_outline_width=9.0, orient=False)
         )
         assert 'stroke="#ff00aa"' in svg_thin
         assert 'stroke="#000000"' not in svg_thin
@@ -714,28 +536,18 @@ class TestStyleRegions:
 
     def test_element_split_order_matches_bond_endpoints_when_drawn_reverse(self):
         """Reverse traversal preserves endpoint colors and tied-depth bond order."""
-        import networkx as nx
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
         # node 0 is front (higher z), node 1 is back (lower z) so render loop draws 1->0
-        g.add_node(0, symbol="O", position=[1.0, 0.0, 1.0])
-        g.add_node(1, symbol="N", position=[-1.0, 0.0, 0.0])
-        g.add_node(2, symbol="C", position=[0.3, 1.3, 1.0])  # tied depth with node 0
-        g.add_edge(0, 1, bond_order=1.0)
-        g.add_edge(1, 2, bond_order=1.0)
-
-        cfg = RenderConfig(
-            atom_scale=0.0,
-            atom_stroke_width=0.0,
+        g = make_graph(
+            [
+                ("O", (1.0, 0.0, 1.0)),
+                ("N", (-1.0, 0.0, 0.0)),
+                ("C", (0.3, 1.3, 1.0)),  # tied depth with node 0
+            ],
+            [(0, 1), (1, 2)],
+        )
+        cfg = _flat_tube_cfg(
             bond_width=14.0,
-            bond_orders=True,
             bond_color_by_element=True,
-            bond_gradient=False,
-            fog=False,
-            gradient=False,
-            auto_orient=False,
             color_overrides={"N": "#1111ff", "O": "#ff1111", "C": "#22dd22"},
         )
         svg = render_svg(g, cfg, _unique_ids=False)
@@ -753,10 +565,7 @@ class TestStyleRegions:
         for ln in split_lines:
             m = re.search(r'x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)" stroke="([^"]+)"', ln)
             assert m is not None
-            x1 = float(m.group(1))
-            x2 = float(m.group(3))
-            col = m.group(5)
-            segs.append((x1, x2, col))
+            segs.append((float(m.group(1)), float(m.group(3)), m.group(5)))
         assert [col for _, _, col in segs] == ["#1111ff", "#ff1111", "#1111ff", "#22dd22"]
         min_x = min(min(x1, x2) for x1, x2, _ in segs)
         left_cols = [col for x1, x2, col in segs if abs(x1 - min_x) < 1e-6 or abs(x2 - min_x) < 1e-6]
@@ -764,8 +573,6 @@ class TestStyleRegions:
 
     def test_region_configs_load_and_validate(self, ethanol):
         """Presets load region specs; every public style route validates its config."""
-        from xyzrender.config import build_config
-
         cfg = build_config("mtube")
         assert cfg.region_specs is not None
         assert "M" in cfg.region_specs
@@ -786,14 +593,7 @@ class TestStyleRegions:
 
     def test_user_region_overrides_preset_region(self):
         """User region wins over preset region for overlapping atoms."""
-        import networkx as nx
-
-        from xyzrender.scene import _apply_style_regions
-
-        g = nx.Graph()
-        g.add_node(0, symbol="Fe")
-        g.add_node(1, symbol="C")
-
+        g = make_graph([("Fe", (0.0, 0.0, 0.0)), ("C", (1.0, 0.0, 0.0))])
         cfg = RenderConfig(region_specs={"M": {"atom_scale": 5.0}})
         _apply_style_regions(cfg, g, regions=[("Fe", "flat")], mapping=original_index_map(g, real_atoms=True))
         # Fe should get flat (gradient=False), not the preset's atom_scale=5.0
@@ -804,14 +604,7 @@ class TestStyleRegions:
 
     def test_preset_region_not_resolved_twice(self):
         """Preset regions cleared after resolution — no duplicates on second call."""
-        import networkx as nx
-
-        from xyzrender.scene import _apply_style_regions
-
-        g = nx.Graph()
-        g.add_node(0, symbol="Fe")
-        g.add_node(1, symbol="C")
-
+        g = make_graph([("Fe", (0.0, 0.0, 0.0)), ("C", (1.0, 0.0, 0.0))])
         cfg = RenderConfig(
             bond_width=12, region_specs={"M": {"atom_scale": 5.0, "bond_width": 0, "colors": {"Fe": "teal"}}}
         )
@@ -838,18 +631,10 @@ class TestOverlayIsolation:
         Synthetic graph: two atoms + one centroid. Real atoms in tube region
         (atom_scale=0), centroid should keep base config's visible radius.
         """
-        import networkx as nx
-
-        from xyzrender.renderer import render_svg
-
-        g = nx.Graph()
-        g.add_node(0, symbol="C", position=[0.0, 0.0, 0.0])
-        g.add_node(1, symbol="N", position=[1.5, 0.0, 0.0])
-        g.add_node(2, symbol="*", position=[0.75, 0.8, 0.0])  # NCI centroid
-        g.add_edge(0, 1, bond_order=1.0)
-        g.add_edge(0, 2, bond_order=1.0, NCI=True)
-        g.add_edge(1, 2, bond_order=1.0, NCI=True)
-
+        g = make_graph(
+            [("C", (0.0, 0.0, 0.0)), ("N", (1.5, 0.0, 0.0)), ("*", (0.75, 0.8, 0.0))],
+            [(0, 1), (0, 2, {"bond_order": 1.0, "NCI": True}), (1, 2, {"bond_order": 1.0, "NCI": True})],
+        )
         tube_cfg = RenderConfig(atom_scale=0, atom_stroke_width=0)
         cfg = RenderConfig(
             fog=False,
@@ -867,10 +652,7 @@ class TestOverlayIsolation:
         """TS bonds should have width capped even when base is tube (bond_width=50)."""
         mol = load(STRUCTURES / "sn2.out", ts_detect=True)
         svg = str(render(mol, config="tube", fog=False, orient=False, hy=True))
-        dashed = re.findall(
-            r'<line[^>]*stroke-dasharray="[^"]*"[^>]*stroke-width="([^"]+)"',
-            svg,
-        )
+        dashed = re.findall(r'<line[^>]*stroke-dasharray="[^"]*"[^>]*stroke-width="([^"]+)"', svg)
         for w in dashed:
             assert float(w) < 30, f"TS bond width {w} should be capped below tube's bond_width"
 
@@ -893,12 +675,9 @@ class TestOverlayIsolation:
 
 
 class TestConfigEdgeCases:
-    def test_style_regions_stripped_from_json(self):
+    def test_style_regions_stripped_from_json(self, tmp_path):
         """style_regions key in JSON should not cause an error."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump({"gradient": False, "style_regions": [{"bad": "data"}]}, f)
-            path = f.name
-        from xyzrender.config import build_region_config
-
-        cfg = build_region_config(path)
+        path = tmp_path / "strip_regions.json"
+        path.write_text(json.dumps({"gradient": False, "style_regions": [{"bad": "data"}]}))
+        cfg = build_region_config(str(path))
         assert cfg.style_regions == []

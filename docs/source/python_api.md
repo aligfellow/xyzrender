@@ -25,15 +25,9 @@ render(mol, output="caffeine.png")   # save as PNG
 render("caffeine.xyz")
 ```
 
-`load()` establishes the source geometry and settings used by later renders.
-Internal preparation trusts this loaded source; it does not reconstruct and
-revalidate the source at each handoff.
-Use API operations on loaded models to keep their geometry, cell and attached
-volumes in the same frame. For geometry edited outside the API, construct a new
-`Molecule(graph=graph, cell_data=cell_data)` from independently owned raw data to
-declare a new source. Rendering keeps the caller's model unchanged.
+`render()` and `render_gif()` never mutate your `Molecule` or `RenderConfig` — reuse a loaded `Molecule` across as many renders as you like. If you edit a NetworkX graph manually outside the API, wrap it in a fresh `Molecule(graph=graph, cell_data=cell_data)`.
 
-Open text files, `io.StringIO` and `sys.stdin` can also be passed to `load()`:
+Open text files, `io.StringIO`, and `sys.stdin` also work with `load()` (single XYZ frame or bare `symbol x y z` lines in Å; extXYZ comments carry charge, spin, and lattice):
 
 ```python
 from io import StringIO
@@ -42,30 +36,16 @@ mol = load(StringIO("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n"))
 render(mol)
 ```
 
-Text streams accept one XYZ frame or bare `symbol x y z` / atomic-number
-lines in Angstrom. Counted XYZ retains its comment's charge, spin, lattice and
-origin just like a file. Bare lines retain the existing QM-style state hints
-and default singlet. Explicit nonzero `charge` and non-`None` `multiplicity`
-override those values. Loading starts at the current stream position, consumes
-only the first counted XYZ frame, and leaves the stream open. Bare lines read
-to the end. TS analysis, SMILES, ensembles and trajectories require their
-existing path/object inputs rather than streams. The CLI's piped input uses
-this same admission route; the loaded model can be reused for static and
-rotation output without reading the stream again.
-
-Use `load(..., unwrap=True)` to reassemble periodic molecules before their
-chemistry is built. This applies to ordinary structures, ensembles and every
-retained trajectory frame. Existing loaded models can still request physical
-unwrapping through `render(..., unwrap=True)` or `render_gif(..., unwrap=True)`.
+For periodic structures split across cell boundaries, pass `unwrap=True` to `load()` (or to `render()` / `render_gif()`).
 
 ### Load-time vs render-time options
 
 The CLI runs everything in one command, but the Python API separates **parsing** from **drawing**:
 
 * **`load()` options** change how the file is *parsed* and must be passed to `load()`:
-  `smiles`, `charge`, `multiplicity`, `kekule`, `rebuild`, `mol_frame`, `bohr`, `quick`,
+  `smiles`, `charge`, `multiplicity`, `kekule`, `rebuild`, `mol_frame`, `bohr`, `quick`, `protein`,
   `ts_detect` (`--ts`), `ts_frame`, `nci_detect` (`--nci`), `cell` (`--cell`),
-  `trajectory`, `var_atoms`, `vibration_mode`, `vibration_frames`, and all `ensemble*` options (`--ensemble`, `--ensemble-color`, `--align-atoms`, `--max-frames`, …).
+  `trajectory`, `var_atoms`, `vibration_mode`, `vibration_frames`, and ensemble options (`ensemble`, `ensemble_color`, `align_atoms`, `auto_align`, `reference_frame`).
 * **`render()` / `render_gif()` options** change how the parsed molecule is *drawn* — everything else
   (styling, bond rules, surfaces, overlays, hulls, annotations, output).
 
@@ -93,31 +73,18 @@ mol = load("caffeine_cell.xyz", cell=True)      # extXYZ Lattice= header
 mol = load("mol.xyz", quick=True)               # skip BO detection (faster, use with bo=False)
 ```
 
-NCI detection uses the admitted chemical graph. Supplied file bonds and formal
-charges remain authoritative unless rebuilding is requested. NCI detection
-suppresses an explicit `quick=True` shortcut, but periodic format defaults still
-apply; it does not promise an additional bond-order or charge-perception pass
-for those formats. The [architecture guide](architecture.md) describes the
-ownership boundary.
-
-Loaded contacts are reference annotations. Static and fixed-scene GIF output
-retain surviving reference annotations through views and atom selection. Omitting
-a participant or required centroid omits its contact. Stored NCI distances,
-angles and scores describe the reference detection. After a genuine
-conformational edit, request new analysis
-with `detect_nci=` rather than treating those measurements as current geometry.
-The CLI `--nci` option admits this reference intent once for both outputs.
+NCI detection respects file connectivity unless `rebuild=True` is passed, and loaded NCI contacts stay attached as reference annotations across views and atom filters (if you deform coordinates afterwards, pass `nci=` at render time to recompute). See [Architecture](architecture.md) for full ownership details.
 
 ## Render options
 
 Render-time CLI flags are available as keyword arguments to `render()`:
 
-Automatic NCI detection can also be requested at render time without changing the loaded molecule. `True` selects all interactions; exact xyzgraph type names or the `hb`, `pi`, and `ion` groups can be supplied as a comma-separated string or list. `render_gif()` accepts the same `detect_nci` values.
+Automatic NCI bond detection can also be requested at render time without changing the loaded molecule via `nci=` (mirroring CLI `--nci`; volumetric NCI cubes use `nci_surf=`). `True` selects all interactions; exact xyzgraph type names or the `hb`, `pi`, and `ion` groups can be supplied as a comma-separated string or list. `render_gif()` accepts the same `nci=` values.
 
 ```python
-render(mol, detect_nci="hbond")
-render(mol, detect_nci=["hb", "pi"])
-render_gif("trajectory.xyz", gif_trj=True, detect_nci="ion")
+render(mol, nci="hbond")
+render(mol, nci=["hb", "pi"])
+render_gif("trajectory.xyz", gif_trj=True, nci="ion")
 ```
 
 Use either `cmap={atom: value}` or `bond_cmap={(atom_i, atom_j): value}` for one scalar property per scene; combining them, including through `RenderConfig`, raises `ValueError`. Atom indices are 1-based in these arguments. Explicit bond pairs create missing bonds on the render-owned molecule. Both map types use the same `cmap_range`, `cmap_palette`, `cmap_symm` and `cbar` controls; ordinary styling of the other atoms or bonds remains available.
@@ -138,22 +105,7 @@ render(mol, hide_bonds=True)                                   # hide all bonds
 
 See [Building a custom preset](configuration.md#building-a-custom-preset) for the JSON schema and `regions` layering.
 
-Preset names, JSON files and mappings inherit the default preset and use the
-API's context-dependent defaults, including showing hydrogens in an ensemble.
-A pre-built `RenderConfig` retains its explicit settings. Render calls own
-their working configuration; a caller's mapping or `RenderConfig` is not mutated.
-
-Named atom requests such as `vdw`, `hy`, `atom_opacity`, `ts_bonds` and
-`nci_bonds` use **1-indexed source atoms**, including after `only` or
-`exclude`. Indexed fields inside a preset or pre-built configuration retain
-their **0-indexed configuration** convention; overlay fields are local to the
-overlay. These are separate conventions, so converting a raw source request
-to a preset field yourself can change its meaning after filtering.
-
-For `vdw`, `True` (or the legacy empty list) selects all atoms, `False` turns
-spheres off, and `None` preserves the preset. A valid string selector that
-matches no atoms selects none. An empty string is invalid; the CLI's bare
-`--vdw` flag passes `True`.
+Preset names, JSON files, and dicts inherit from `default.json` and apply mode defaults (e.g. showing hydrogens in ensembles); pre-built `RenderConfig` objects preserve their explicit settings. Named atom kwargs (`vdw`, `hy`, `atom_opacity`, `ts_bonds`, `nci_bonds`, `only`, `exclude`) are **1-indexed** source atoms, whereas raw fields inside a `RenderConfig` use **0-indexed** internal IDs. For `vdw`, pass `True` (all), `False` (off), `None` (keep preset), or a selector string / list.
 
 ### Bond display rules
 
@@ -166,7 +118,7 @@ topology before display bonds are removed, added or replaced by haptic
 centroids. Explicit TS/NCI and bond-map pairs are drawn afterward.
 
 ```python
-render(mol, unbond=["M-L"])                   # hide all metal-ligand bonds
+render(mol, unbond="M-L")                     # single string, comma-separated, list, or (i, j) pair
 render(mol, unbond=["sbm"])                   # hide all s-block metal bonds (Li, Na, K, etc.)
 render(mol, unbond=["M-het"])                 # hide metal-heteroatom (not C, not H)
 render(mol, unbond=["M-pi"])                  # hide metal pi-coordination (ferrocene-like)
@@ -174,8 +126,8 @@ render(mol, unbond=["pi"])                    # hide all pi-coordination bonds
 render(mol, unbond=["Fe-C"])                  # hide iron-carbon bonds specifically
 render(mol, unbond=["Li"])                    # hide all bonds from lithium atoms
 render(mol, unbond=["2"])                     # hide all bonds from atom 2
-render(mol, unbond=["1-3"])                   # hide bond between atoms 1 and 3
-render(mol, unbond=["M-L"], bond=["2-5"])     # hide M-L but keep bond 2-5
+render(mol, unbond="1-3")                     # hide bond between atoms 1 and 3
+render(mol, unbond="M-L", bond="2-5")         # hide M-L but keep bond 2-5
 render(mol, unbond=["sbm", "M-pi", "1-3"])    # multiple specs
 ```
 
@@ -235,16 +187,16 @@ render(salt, exclude=["25-40"])  # repeatable/list form
 ```
 
 Incident bonds are removed with excluded atoms. Cube/surface fields
-(`mo`, `dens`, `esp`, `nci`) are not cropped by atom filtering.
+(`mo`, `dens`, `esp`, `nci_surf`) are not cropped by atom filtering.
 
 ### Overlays
 
 ```python
 render(mol, vdw=True)               # vdW spheres on all atoms
 render(mol, vdw=[1, 3, 5])          # vdW spheres on specific atoms
-render(mol, ts_bonds=[(1, 6)])      # manual TS bond (1-indexed)
+render(mol, ts_bonds="1-6")         # manual TS bond (1-indexed; string, list, or [(1, 6)] tuples)
 render(mol, ts_color="dodgerblue")  # color for dashed TS bonds
-render(mol, nci_bonds=[(2, 8)])     # manual NCI bond (1-indexed)
+render(mol, nci_bonds="2-8")        # manual NCI bond (1-indexed; string, list, or [(2, 8)] tuples)
 render(mol, nci_color="teal")       # color for dotted NCI bonds
 render(mol, nci_element=True)       # split-half atom colour on NCI/haptic dots (off by default; on in pmol/btube/tube/mtube)
 render(mol, ts_element=True)        # same, for TS dashes (off by default; needs a by_element preset)
@@ -308,7 +260,7 @@ render(
     sidechain_blend=True,                                             # False restores full-CPK pocket heteroatoms
 )
 render(prot, overlay="af_kras.pdb", protein_color="goldenrod", overlay_color="plddt", surf=True)
-render(prot, focus="GDP", pocket=4.0, surf=True, nci=("kras_dens.cube", "kras_grad.cube"))
+render(prot, focus="GDP", pocket=4.0, surf=True, nci_surf=("kras_dens.cube", "kras_grad.cube"))
 render_gif(prot, focus="6IC", pocket=4.0, ligand_color="teal", surf=True, gif_rot="y", output="pocket.gif")
 ```
 
@@ -356,8 +308,8 @@ render(mol_cube, mo=True, iso=0.03, cube_color=("maroon", "teal"), rot="x:-35,y:
 dens_cube = load("caffeine_dens.cube")
 render(dens_cube, dens=True)                       # density isosurface
 render(dens_cube, esp="caffeine_esp.cube")         # ESP mapped onto density
-render(dens_cube, nci="caffeine_grad.cube")        # NCI surface
-render(load("phenol_di-sl2r.cub"), nci="phenol_di-dg_inter.cub", iso=0.005)  # high_field surface
+render(dens_cube, nci_surf="caffeine_grad.cube")   # NCI surface (colouring cube loaded, RDG cube via nci_surf=)
+render(load("phenol_di-sl2r.cub"), nci_surf="phenol_di-dg_inter.cub", iso=0.005)  # IGMH δg surface
 
 # Generic cube / cube-map, molecular envelope, and internal cavity
 render("caffeine.xyz", surf=True, surf_color="steelblue", surf_opacity=0.7)
@@ -465,15 +417,7 @@ orient(mol)        # opens viewer — rotate, close to confirm
 render(mol)        # renders in the manually chosen orientation
 ```
 
-Requires `pip install xyzrender[v]` (Linux only).
-
-Viewer output changes geometry and orientation while retaining the loaded
-chemistry settings and declared topology. If the viewer wraps atoms across a
-periodic cell, the returned coordinates become the new physical source; a
-previously attached volume is no longer compatible with that non-rigid change.
-Contact annotations are retained: periodic wrapping need not change the physical
-interaction. Use an explicit `detect_nci=` render request to reanalyse the returned
-geometry when that is intended.
+Requires `pip install 'xyzrender[v]'` (Linux/macOS), or pass `viewer="ase"` with `pip install 'xyzrender[cif]'`. Viewer orientation keeps the molecule's chemistry and attached volumes in sync (if atoms are wrapped across a periodic boundary, attached volumes become incompatible with the non-rigid edit).
 
 ## Orientation reference
 
@@ -516,96 +460,26 @@ mol_cube = load("caffeine_homo.cube")
 render_gif(mol_cube, gif_rot="y", mo=True, output="homo_rot.gif")
 ```
 
-Fixed rotation, bounce and diffuse motion also accept exactly 3-digit Miller
-indices through `gif_rot` (or the axis in a `gif_bounce` tuple) when the prepared
-scene has a unit cell. Vibration and trajectory motion support Cartesian axes only.
+### Preloading vibrations and trajectories
 
-Diffuse animation uses the same prepared reference scene as static rendering
-and rotation: reference views, ensemble composition and cell expansion happen
-before noise and fading. Overlay and surface requests are unsupported in
-diffuse mode. Pore geometry remains a fixed reference snapshot during motion.
-Displayed atoms, including periodic images and derived centroids, move
-independently. This is illustrative motion; contacts and periodic equivalence
-are not recomputed during the scatter.
-
-Static rendering and rotation/bounce GIFs support `cube=`, `cube_map=`, `mo=True`,
-`dens=True`, `esp=`, `nci=`, `surf=`, and `void=`. Cube-backed wrappers require an
-attached cube (or an external `cube=` path) and raise `ValueError` without one. They
-share parameter defaults, explicit overrides (e.g. `surface_style="flat"`, `rot=`),
-and the retained source-to-volume pose. Rotation
-keeps its own fixed viewport and contour bounds, so its frames need not match a
-separately fitted static image pixel for pixel.
-
-Normal-mode GIFs use one equilibrium center for orientation and rotation, so camera transforms preserve the vibrational displacements. Use `ref="reference.xyz"` to save or reload a reference orientation for vibration, trajectory, or rotation GIFs. An explicit reference takes precedence over automatic PCA orientation.
-
-Load a generated vibration once to use its actual reference for both preview
-and animation, with the same charge, spin, cell and source camera:
+Load a vibration or trajectory once to reuse its parsed frames for both a static preview and an animated GIF:
 
 ```python
 mode = load("frequency.out", vibration_mode=7, vibration_frames=32)
 render(mode, output="mode7.svg")
 render_gif(mode, gif_vib=7, output="mode7.gif")
 
-ts = load("reaction.xyz", vibration_mode=0, ts_detect=True, nci_detect="hb")
-render_gif(ts, gif_ts=True, output="reaction.gif")
+traj = load("traj.xyz", trajectory=True, charge=1, multiplicity=2)
+render(traj, output="preview.svg")
+render_gif(traj, gif_trj=True, output="trajectory.gif")
 ```
 
-File inputs to `render_gif()` use this same admission. A loaded vibration
-retains its generated coordinates and frequencies; rendering does not read
-the file or generate them again. The mode and any explicit `vib_frames` must
-match the load request. XYZ supplies its own frames, with fixed ordered atom
-identities and chemistry settings; use trajectory mode for changing chemistry.
-Each frame retains its own cell and Origin. A cell declared by TS analysis
-supplies a default only where that same source has no per-frame cell.
-Periodic sources share the static bond-display policy in GIF output.
+### GIF notes
 
-QM inputs retain graphRC's released file interface, including native ORCA
-mode selection and fallback. Initial loading can reread QM data; reusing the
-loaded model avoids further parsing or generation during rendering.
-
-For automatic TS analysis use mode zero and `ts_detect=True`. For manual TS
-bonds, omit `ts_detect` and pass `ts_bonds=` to rendering. Load a normal mode
-separately from an automatically analysed TS preview. The CLI also keeps these
-as separate requests when combining `--ts` with `--gif-vib N`.
-
-Load a trajectory once to reuse its admitted frame data and loading options for
-the preview and animation:
-
-```python
-trajectory = load("traj.xyz", trajectory=True, charge=1, multiplicity=2)
-render(trajectory, output="preview.svg")
-render_gif(trajectory, gif_trj=True, output="trajectory.gif")
-```
-
-`load(..., trajectory=True)` retains every frame's canonical coordinates,
-cell and chemistry settings. `var_atoms=True` permits different atom counts
-at loading; later renders trust that admission. The default reference is the
-first XYZ frame or RDKit conformer, and the last QM geometry. Select another
-with `reference_frame=` when loading. Trajectory and ensemble loading are
-separate modes.
-
-Variable-count frame rows do not identify persistent atoms across reordered or
-inserted atoms. Unlike annotations with absent anchors, manual TS/NCI and bond
-colormap pairs require both endpoints in every frame and raise if either is
-absent. A missing edge between present endpoints is created when requested.
-
-Passing a path to `render_gif(..., gif_trj=True)` uses this same loader with
-default loading options. An external `reference_graph` controls orientation
-and carries TS/NCI annotations; it does not override frame charge or spin.
-Known API views retain their rotation directly, while trajectory motion keeps
-the existing policy of rotating each frame about its own center. `unwrap=True`
-normalizes all retained frames before chemistry-dependent preparation.
-An independent TS-analysis reference cannot be rebuilt through periodic unwrap
-when its retained file geometry changes.
-Vibration admission requires a file for generating displacements and
-frequencies. Automatic analysis uses graphRC's public file-based interface;
-the context read and scientific analysis can therefore read the same file.
-
-Initial view preparation and incremental GIF rotation move vector origins and explicit pore centroids as
-points, and vector directions and cell axes as directions, through the same
-frame pose as the atoms. This applies to rotation, trajectory, vibration and
-diffuse frames. Existing pore markers rotate with the frame; this does not
-recompute pore geometry as a trajectory or diffuse structure changes shape.
+- **Axes**: `gif_rot`, `gif_bounce`, and `gif_diffuse` accept Cartesian axes (`x`, `y`, `z`, `xy`, …) and 3-digit Miller indices (`"111"`) when a unit cell is present; vibration and trajectory modes use Cartesian axes only.
+- **Surfaces in rotation/bounce GIFs**: `cube=`, `cube_map=`, `mo=True`, `dens=True`, `esp=`, `nci_surf=`, `surf=`, and `void=` all rotate cleanly around a fixed viewport; overlays and surfaces are not supported in `gif_diffuse`.
+- **Centering & references**: normal modes centre on equilibrium geometry; `ref="reference.xyz"` locks orientation across static renders and GIFs. Vectors and pore markers co-rotate with the scene.
+- **Variable atom counts (`var_atoms=True`)**: permits changing frame atom counts in trajectories; manual `ts_bonds`/`nci_bonds`/`bond_cmap` pairs must exist in every frame, while annotations with absent anchors are omitted. See [Architecture](architecture.md) for full lifecycle details.
 
 ## Return types
 

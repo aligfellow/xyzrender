@@ -6,13 +6,13 @@
 
 # xyzrender documentation
 
-Publication-quality molecular graphics from XYZ, cube, QM output, and more — as SVG, PNG, PDF, or animated GIF.
+Publication-quality molecular graphics from XYZ, cube, PDB/mmCIF, QM output, and more — as SVG, PNG, PDF, TIFF, or animated GIF.
 
 ```{figure} ../../examples/images/bimp_nci_ts.gif
 :width: 600
 :alt: xyzrender NCI transition state example
 
-Transition state animation with NCI surface, vdW spheres, and TS bonds — rendered with a single command.
+Transition state animation with NCI bonds, vdW spheres, and TS bonds — rendered with a single command.
 ```
 
 Simple CLI input:

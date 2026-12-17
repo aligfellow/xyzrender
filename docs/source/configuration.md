@@ -115,8 +115,16 @@ The most commonly overridden keys are below. The full set of fields lives on `Re
   "mo_neg_color": "maroon",
   "nci_mode": "mapped",
   "nci_opacity": 0.9,
-  "dens_iso": 0.001,
+  "dens_isovalue": 0.001,
   "dens_color": "steelblue",
+  "surf_color": "steelblue",
+  "surf_opacity": null,
+  "surf_layer": "front",
+  "protein_style": "cartoon",
+  "protein_color": "auto",
+  "protein_opacity": 1.0,
+  "protein_outline_width": 1.5,
+  "sidechain_blend": true,
   "label_font_size": 30,
   "label_color": "#222222",
   "label_offset": 1.5,
@@ -163,7 +171,7 @@ The `regions` key defines per-atom-group style overrides. Keys are atom selector
 }
 ```
 
-Surface-related keys (`mo_pos_color`, `mo_neg_color`, `dens_iso`, `dens_color`, `nci_mode`, `nci_opacity`, `surf_*`, `void_*`) set wrapper defaults when the corresponding surface mode (`--mo`, `--dens`, `--esp`, `--nci-surf`, `--surf`, `--void`) is active.
+Surface and protein keys (`mo_pos_color`, `mo_neg_color`, `dens_isovalue`, `dens_color`, `nci_mode`, `nci_opacity`, `surf_*`, `void_*`, `protein_*`, `sidechain_blend`) set defaults when the corresponding mode is active (`dens_iso`, `mo_iso`, and `nci_iso` are accepted as shorthand JSON aliases). All keys compose with any built-in preset (`default`, `flat`, `pmol`, `mtube`, `paton`, …).
 
 ## Building a custom preset
 
@@ -225,13 +233,7 @@ If you find yourself repeating the same `--config + flag` combination across man
    render_gif(mol1, gif_rot="y", config=cfg)
    ```
 
-   `build_config()` is only useful when you want to *reuse* a styling. For a single render, `render(mol, config="./my_style.json")` is exactly equivalent.
-
-   An existing `RenderConfig` is also a valid base for `build_config()`. Explicit
-   keyword arguments replace matching values; omitted arguments preserve them.
-   This includes booleans: `hide_bonds=False` disables a base setting of `True`.
-   The returned config owns the mutable state that rendering changes, while
-   read-only surface results remain shared. The supplied base is unchanged.
+   `build_config()` is only needed when you want to *reuse* a styling (and it also accepts an existing `RenderConfig` to derive a variant without mutating the base). For a single render, `render(mol, config="./my_style.json")` is equivalent.
 
    Resolution order is always:
 
@@ -239,35 +241,10 @@ If you find yourself repeating the same `--config + flag` combination across man
    default.json  <  preset / your JSON  <  build_config() kwargs  <  render(...) kwargs
    ```
 
-   The same rule applies to `render_gif()`. Boolean style arguments use `None`
-   for omission: for example, `render(mol, config=cfg, hide_bonds=False)` shows
-   bonds even if `cfg.hide_bonds` is true. Ordinary default calls keep their
-   existing appearance; previously ignored overrides on typed configs now apply.
-
-   Mode defaults are fallbacks for fresh definitions: normal modes and ensembles
-   show hydrogens unless the definition or explicit hydrogen flags say otherwise;
-   MO surfaces default to opacity `0.7` unless the definition or `opacity=` sets
-   it. A typed config keeps its hydrogen visibility and surface opacity on
-   omission. `no_hy=True` wins over `hy`; manually marked TS/NCI hydrogens retain
-   their existing visibility exception. An omitted `orient` preserves the base's
-   choice, and a known source/viewer pose suppresses automatic orientation.
-
-   Regions keep their specificity. Inline region dictionaries patch the effective
-   parent through the same normalization rules; unknown fields raise an error.
-   Named presets and typed region configs describe a complete local atom/bond
-   style, including zero values. Canvas, fog and surface settings remain global.
-   Periodic and ensemble modes disable bond orders in all regions as well as the
-   parent. An explicit `OverlayConfig` replaces the whole overlay block; use
-   `dataclasses.replace(cfg.overlay, ...)` for a partial edit.
-   Nested `overlay.config` definitions use `build_config()` defaults, including
-   mappings, preset names and JSON paths. Typed configs retain their values;
-   scalar overlay shortcuts take precedence. Fog and canvas remain global.
-
-   Crystal replicas and periodic ghost atoms inherit source-selected atom
-   colormaps, opacity, regions, highlights, glow, VdW selection, radius scales,
-   explicit hydrogen visibility, bond colormaps, and manual TS/NCI bond styles.
-   Ghost opacity remains capped by `ghost_opacity`. Annotations remain anchored
-   to primary source atoms.
+   - **Omission vs explicit values**: `None` preserves the base value; explicit kwargs (including `False`, e.g. `hide_bonds=False`) override it for both `render()` and `render_gif()`.
+   - **Mode defaults**: fresh presets/dicts inherit mode fallbacks (e.g. hydrogens shown for ensembles/normal modes; opacity `0.7` for MO cubes), whereas a pre-built `RenderConfig` keeps its explicit settings.
+   - **Regions & overlays**: inline region dicts patch the parent config; named presets/typed region configs define a complete local atom/bond style (canvas, fog, and surfaces stay global). Use `dataclasses.replace(cfg.overlay, ...)` for partial edits to `OverlayConfig`.
+   - **Periodic crystals**: supercell replicas and ghosts inherit source atom/bond styling, colormaps, regions, highlights, and VdW selections (ghosts capped by `ghost_opacity`). See [Architecture](architecture.md) for full ownership details.
 
 6. **Tweak fields not exposed as kwargs.** `build_config()`'s kwargs cover the common style knobs only. For everything else (e.g. `vdw_interlocking`, `skeletal_label_color`, the `overlay` block) set the value in your JSON file, or edit the `RenderConfig` directly:
 
@@ -322,5 +299,3 @@ If no `-o` is given, output defaults to `{input_basename}.svg`.
 | `--bond-gradient` / `--no-bond-gradient` | Cylinder shading on bonds (3D tube look) |
 | `--radius-scale ATOMS FACTOR` | Scale selected atoms (repeatable). Multiplies on top of `-a`. Selectors: `"1-5,M"` |
 | `--region ATOMS CONFIG` | Render atom subset with a different preset (repeatable). Selectors: indices `"1-5"`, elements `"Pt"`, categories `"M"` / `"sbm"` / `"het"` / `"hal"` / `"pnic"` / `"chal"` / `"noble"` / `"triel"` / `"tetrel"`, plus protein role/resname aliases (`"ligand"`, `"sidechains"`, `"6IC"`) |
-
-All protein rendering knobs (`protein_style`, `protein_color`, `protein_colors`, `protein_opacity`, `protein_outline_width`, `protein_outline_color`, `protein_focus`, `protein_pocket_labels`, `sidechain_blend`) and surface knobs (`surf_color`, `surf_opacity`, `surf_layer`) are standard `RenderConfig` keys and work in any custom JSON preset file alongside existing presets (`default`, `flat`, `pmol`, `mtube`, `paton`).

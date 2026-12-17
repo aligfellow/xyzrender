@@ -17,7 +17,7 @@ For standard NCIPlot output, use `sign(λ₂)·ρ` density as the main input and
 
 As an alternative analysis technique, Multiwfn-style `δg` surfaces use `sl2r.cub` as the main input and `dg.cub`, `dg_inter.cub`, or `dg_intra.cub` as `--nci-surf`. These cubes are typically classified as `high_field`.
 
-> **Python.** Most `xyzrender` flags below map 1:1 to keyword arguments on `render()` and `render_gif()`. The Python kwarg matching `--nci-surf` is **`nci=`** (path to the gradient/δg cube): `render(load("dens.cube"), nci="grad.cube", iso=0.3)`. See the [Python API guide](../python_api.md).
+> **Python.** Flags map 1:1 to `render()` and `render_gif()`: load the signed colouring field (`sign(λ₂)·ρ`, e.g. `dens.cube` or `sl2r.cub`) with `load()` and pass the surface-geometry cube (RDG `grad.cube` or IGMH `dg_*.cub`) via **`nci_surf=`**: `render(load("dens.cube"), nci_surf="grad.cube", iso=0.3)` (or pass a `(dens_cube, grad_cube)` tuple on a non-cube molecule/protein). Graph NCI bond detection uses `nci=`. See the [Python API guide](../python_api.md).
 
 ```{note}
 The default `--iso` values are *starting points*, not universal thresholds. They reflect the original NCIPLOT (RDG = 0.3) and Multiwfn IGMH (δg = 0.005) literature conventions. In practice you will need to tune `--iso` per cube — especially for IGMH, where `dg_intra` cubes have a much larger value range than `dg_inter` and typically need `--iso` between 0.05 and 0.3 for clean surfaces.

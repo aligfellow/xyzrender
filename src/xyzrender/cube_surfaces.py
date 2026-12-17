@@ -82,7 +82,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.surfaces import BoundSurface
-    from xyzrender.types import ESPParams, MOParams, NCIParams, RenderConfig
+    from xyzrender.types import ESPParams, MOParams, NCIParams, RenderConfig, SceneState, SurfaceCache
     from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
@@ -442,7 +442,7 @@ def build_density_contours(
     surface_bands: int | None = None,
     surface_gradient_strength: float = 1.25,
     upper_dens: float | None = None,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> SurfaceContours:
     """Build monochrome density isosurface contours from a cube via 3D ray-casting."""
     cube = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
@@ -540,12 +540,12 @@ def build_density_contours(
     )
 
 
-def prime_dens_cache(cube: CubeData, isovalue: float, surface_style: str, cache: dict) -> None:
+def prime_dens_cache(cube: CubeData, isovalue: float, surface_style: str, cache: SurfaceCache) -> None:
     """Populate rotation-invariant schematic upper density threshold once per cube."""
-    if surface_style != "schematic" or "_upper_dens" in cache:
+    if surface_style != "schematic" or cache.upper_dens is not None:
         return
     cube_r = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
-    cache["_upper_dens"] = schematic_upper_density(cube_r, isovalue)
+    cache.upper_dens = schematic_upper_density(cube_r, isovalue)
 
 
 def dens_layers_svg(
@@ -760,7 +760,7 @@ def build_esp_surface(
     surface_bands: int | None = None,
     surface_gradient_strength: float = 1.25,
     upper_dens: float | None = None,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> ESPSurface:
     """Build a pure-vector scalar-mapped surface via exact 3D cube ray-casting."""
     dens_cube = prepare_cube(dens_cube, params.isovalue, cache=cache, cache_key="primary")
@@ -980,21 +980,21 @@ def prime_esp_cache(
     esp_cube: CubeData,
     params: ESPParams,
     config: RenderConfig,
-    cache: dict,
+    cache: SurfaceCache,
 ) -> None:
     """Populate rotation-invariant ESP range and schematic upper density once per cube."""
-    need_upper = config.surface_style == "schematic" and "_upper_dens" not in cache
-    need_range = config.cmap_range is None and "_esp_range" not in cache
+    need_upper = config.surface_style == "schematic" and cache.upper_dens is None
+    need_range = config.cmap_range is None and cache.esp_range is None
     if not (need_upper or need_range):
         return
     dens_r = prepare_cube(dens_cube, params.isovalue, cache=cache, cache_key="primary")
     if need_upper:
-        cache["_upper_dens"] = schematic_upper_density(dens_r, params.isovalue)
+        cache.upper_dens = schematic_upper_density(dens_r, params.isovalue)
     if need_range:
         esp_r = prepare_cube(esp_cube, cache=cache, cache_key="aux")
         iso_range = esp_isosurface_range(dens_r, esp_r, params.isovalue, symm=config.cmap_symm)
         if iso_range is not None:
-            cache["_esp_range"] = iso_range
+            cache.esp_range = iso_range
 
 
 def _bucket_colored_curve(
@@ -1362,25 +1362,25 @@ def _get_mo_lobe_batch(
     isovalue: float,
     lobes_3d: list[Lobe3D],
     *,
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> MOLobeBatch:
     """Lazily build and cache multi-lobe ownership/halo tables within an operation cache."""
-    key = ("_mo_lobe_batch", id(cube), id(cube.grid_data), float(isovalue))
-    if cache is not None and key in cache:
-        return cache[key]
+    key = (id(cube), id(cube.grid_data), float(isovalue))
+    if cache is not None and key in cache.mo_lobe_batches:
+        return cache.mo_lobe_batches[key]
     batch = prepare_mo_lobe_batch(cube, isovalue, [lb.flat_indices for lb in lobes_3d], [lb.phase for lb in lobes_3d])
     if cache is not None:
-        cache[key] = batch
+        cache.mo_lobe_batches[key] = batch
     return batch
 
 
-def prime_mo_cache(cube: CubeData, isovalue: float, cache: dict) -> None:
+def prime_mo_cache(cube: CubeData, isovalue: float, cache: SurfaceCache) -> None:
     """Populate compact 3D lobe indices and voxel coordinates once per cube."""
-    if "lobes_3d" not in cache:
+    if cache.mo_lobes_3d is None:
         cube_r = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
         lobes = find_3d_lobes(cube_r.grid_data, isovalue, steps=cube_r.steps)
-        cache["lobes_3d"] = lobes
-        cache["lobe_pos_list"] = [voxel_positions_ang(cube_r, lb.flat_indices) for lb in lobes]
+        cache.mo_lobes_3d = lobes
+        cache.mo_lobe_pos = [voxel_positions_ang(cube_r, lb.flat_indices) for lb in lobes]
 
 
 # ---------------------------------------------------------------------------
@@ -1692,11 +1692,10 @@ def _get_nci_worker_data(
     surface_mode: str,
     dens_cutoff: float | None,
     regions: list[Lobe3D],
-    cache: dict | None = None,
+    cache: SurfaceCache | None = None,
 ) -> tuple[CubeData, CubeData, MOLobeBatch | None]:
     """Lazily build and cache refined NCI cubes + DDA batch within an operation cache."""
     key = (
-        "_nci_worker_data",
         id(grad_cube),
         id(grad_cube.grid_data),
         id(dens_cube),
@@ -1705,8 +1704,8 @@ def _get_nci_worker_data(
         float(isovalue),
         dens_cutoff,
     )
-    if cache is not None and key in cache:
-        return cache[key]
+    if cache is not None and key in cache.nci_worker_data:
+        return cache.nci_worker_data[key]
     field_cube, dens_r = _prepare_nci_cubes(
         grad_cube, dens_cube, isovalue, surface_mode=surface_mode, dens_cutoff=dens_cutoff
     )
@@ -1717,7 +1716,7 @@ def _get_nci_worker_data(
     )
     result = (field_cube, dens_r, batch)
     if cache is not None:
-        cache[key] = result
+        cache.nci_worker_data[key] = result
     return result
 
 
@@ -1725,13 +1724,13 @@ def prime_nci_cache(
     dens_cube: CubeData,
     grad_cube: CubeData,
     params: NCIParams,
-    cache: dict,
+    cache: SurfaceCache,
     *,
     surface_mode: str = _SURFACE_MODE_AUTO,
     iso_was_explicit: bool = False,
 ) -> None:
     """Populate compact rotation-invariant 3D NCI region indices and colour bounds once per cube."""
-    if "nci_regions" in cache:
+    if cache.nci_regions is not None:
         return
     _validate_surface_cube_compatibility(dens_cube, grad_cube)
     mode, isovalue = resolve_nci_mode_and_iso(
@@ -1741,11 +1740,11 @@ def prime_nci_cache(
         grad_cube, dens_cube, isovalue, surface_mode=mode, dens_cutoff=params.dens_cutoff
     )
     regions = find_nci_regions(field_cube.grid_data, field_cube.steps, isovalue=isovalue, mode=_SURFACE_MODE_HIGH)
-    cache["nci_mode"] = mode
-    cache["nci_iso"] = isovalue
-    cache["nci_regions"] = regions
-    cache["nci_lobe_pos_list"] = [voxel_positions_ang(field_cube, r.flat_indices) for r in regions]
-    cache["nci_color_range"] = (
+    cache.nci_mode = mode
+    cache.nci_iso = isovalue
+    cache.nci_regions = regions
+    cache.nci_lobe_pos = [voxel_positions_ang(field_cube, r.flat_indices) for r in regions]
+    cache.nci_color_range = (
         _auto_nci_color_range(regions, dens_r.grid_data.ravel()) if regions else (_NCI_VMIN, _NCI_VMAX)
     )
 
@@ -1800,7 +1799,7 @@ def _resolve_cube_pose(
     cube: CubeData,
     graph: nx.Graph,
     pose: RigidTransform | None,
-    cache: dict | None,
+    cache: SurfaceCache | None,
 ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, tuple[float, float, float, float] | None]:
     """Return ``(rot, atom_centroid, target_centroid, fixed_bounds)`` for static or GIF frames."""
     if cache is not None:
@@ -1813,7 +1812,7 @@ def _resolve_cube_pose(
     return rot, src_c, dst_c, None
 
 
-def prime_cube_surface(graph: nx.Graph, cfg: RenderConfig, surface: BoundSurface, cache: dict) -> None:
+def prime_cube_surface(graph: nx.Graph, cfg: RenderConfig, surface: BoundSurface, cache: SurfaceCache) -> None:
     """Populate rotation-invariant 3D cache entries for a cube :class:`BoundSurface`."""
     from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
 
@@ -1847,10 +1846,11 @@ def project_cube_surface(
     cfg: RenderConfig,
     surface: BoundSurface,
     *,
-    cache: dict | None = None,
+    state: SceneState,
+    cache: SurfaceCache | None = None,
     surface_mode: str = _SURFACE_MODE_AUTO,
 ) -> None:
-    """Project a volumetric :class:`BoundSurface` onto *cfg* (shared by static renders and GIF frames)."""
+    """Project a volumetric :class:`BoundSurface` onto *state* (shared by static renders and GIF frames)."""
     from xyzrender.colors import DEFAULT_ESP_PALETTE, fog_target
     from xyzrender.config import effective_surface_opacity
     from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
@@ -1864,14 +1864,15 @@ def project_cube_surface(
         if cache is not None:
             prime_mo_cache(surface.cube, params.isovalue, cache)
             cube_in = prepare_cube(surface.cube, params.isovalue, cache=cache, cache_key="primary")
-            lobes_3d = cache["lobes_3d"]
-            lobe_pos_list = cache.get("lobe_pos_list")
+            lobes_3d = cache.mo_lobes_3d
+            assert lobes_3d is not None
+            lobe_pos_list = cache.mo_lobe_pos
             lobe_batch = _get_mo_lobe_batch(cube_in, params.isovalue, lobes_3d, cache=cache)
         else:
             cube_in = surface.cube
             lobes_3d = lobe_pos_list = lobe_batch = None
         rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(cube_in, graph, pose, cache)
-        cfg.mo_contours = build_mo_contours(
+        state.mo_contours = build_mo_contours(
             cube_in,
             params,
             rot=rot,
@@ -1891,9 +1892,9 @@ def project_cube_surface(
         rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(surface.cube, graph, pose, cache)
         if cache is not None:
             prime_esp_cache(surface.cube, surface.aux_cube, params, cfg, cache)
-        esp_range = cfg.cmap_range if cfg.cmap_range is not None else (cache.get("_esp_range") if cache else None)
+        esp_range = cfg.cmap_range if cfg.cmap_range is not None else (cache.esp_range if cache is not None else None)
         surf_op = effective_surface_opacity(cfg)
-        cfg.esp_surface = build_esp_surface(
+        state.esp_surface = build_esp_surface(
             surface.cube,
             surface.aux_cube,
             params,
@@ -1911,7 +1912,7 @@ def project_cube_surface(
             surface_style=cfg.surface_style,
             surface_bands=cfg.surface_bands,
             surface_gradient_strength=cfg.surface_gradient_strength,
-            upper_dens=cache.get("_upper_dens") if cache is not None else None,
+            upper_dens=cache.upper_dens if cache is not None else None,
             cache=cache,
         )
     elif isinstance(params, NCIParams):
@@ -1927,23 +1928,25 @@ def project_cube_surface(
                 surface_mode=surface_mode,
                 iso_was_explicit=surface.iso_was_explicit,
             )
-            regions: list[Lobe3D] | None = cache["nci_regions"]
-            resolved_params = replace(params, isovalue=cache["nci_iso"])
+            regions: list[Lobe3D] | None = cache.nci_regions
+            assert cache.nci_iso is not None
+            assert cache.nci_mode is not None
+            resolved_params = replace(params, isovalue=cache.nci_iso)
             if regions:
                 field_cube, dens_in, batch = _get_nci_worker_data(
                     surface.aux_cube,
                     surface.cube,
-                    cache["nci_iso"],
-                    surface_mode=cache["nci_mode"],
+                    cache.nci_iso,
+                    surface_mode=cache.nci_mode,
                     dens_cutoff=params.dens_cutoff,
                     regions=regions,
                     cache=cache,
                 )
             else:
                 field_cube, dens_in, batch = None, surface.cube, None
-            lobe_pos_list = cache["nci_lobe_pos_list"]
-            color_range = cache["nci_color_range"]
-            eff_mode = cache["nci_mode"]
+            lobe_pos_list = cache.nci_lobe_pos
+            color_range = cache.nci_color_range
+            eff_mode = cache.nci_mode
             eff_iso_explicit = True
         else:
             resolved_params = params
@@ -1951,7 +1954,7 @@ def project_cube_surface(
             regions = field_cube = batch = lobe_pos_list = color_range = None
             eff_mode = surface_mode
             eff_iso_explicit = surface.iso_was_explicit
-        cfg.nci_contours = build_nci_contours(
+        state.nci_contours = build_nci_contours(
             surface.aux_cube,
             dens_in,
             resolved_params,
@@ -1974,7 +1977,7 @@ def project_cube_surface(
         rot, atom_c, target_c, fixed_bounds = _resolve_cube_pose(surface.cube, graph, pose, cache)
         if cache is not None:
             prime_dens_cache(surface.cube, params.isovalue, cfg.surface_style, cache)
-        cfg.dens_contours = build_density_contours(
+        state.dens_contours = build_density_contours(
             surface.cube,
             isovalue=params.isovalue,
             color=resolve_color(params.color),
@@ -1986,7 +1989,7 @@ def project_cube_surface(
             surface_style=cfg.surface_style,
             surface_bands=cfg.surface_bands,
             surface_gradient_strength=cfg.surface_gradient_strength,
-            upper_dens=cache.get("_upper_dens") if cache is not None else None,
+            upper_dens=cache.upper_dens if cache is not None else None,
             cache=cache,
         )
     else:
@@ -1995,6 +1998,7 @@ def project_cube_surface(
 
 def cube_surface_overlays(
     cfg: RenderConfig,
+    state: SceneState,
     scale: float,
     cx: float,
     cy: float,
@@ -2008,14 +2012,14 @@ def cube_surface_overlays(
     atom_radii: np.ndarray,
     fog_col: Color,
 ) -> list[tuple[float, list[str]]]:
-    """Emit depth-sortable ``(z_depth, svg_lines)`` items for all active cube surfaces on *cfg*."""
+    """Emit depth-sortable ``(z_depth, svg_lines)`` items for all active cube surfaces on *state*."""
     from xyzrender.config import effective_surface_opacity
 
     overlays: list[tuple[float, list[str]]] = []
-    if cfg.nci_contours is not None:
+    if state.nci_contours is not None:
         overlays.extend(
             nci_lobe_svg_items(
-                cfg.nci_contours,
+                state.nci_contours,
                 effective_surface_opacity(cfg, default=cfg.nci_opacity),
                 scale,
                 cx,
@@ -2032,12 +2036,12 @@ def cube_surface_overlays(
                 config=cfg,
             )
         )
-    if cfg.mo_contours is not None:
+    if state.mo_contours is not None:
         mo_fog_z_front = float(atom_pos[:, 2].max()) if len(atom_pos) > 0 else 0.0
         mo_fog_z_range = float(max(atom_pos[:, 2].max() - atom_pos[:, 2].min(), 1e-6)) if len(atom_pos) > 0 else 1.0
         overlays.extend(
             mo_lobe_svg_items(
-                cfg.mo_contours,
+                state.mo_contours,
                 effective_surface_opacity(cfg),
                 scale,
                 cx,
@@ -2059,9 +2063,9 @@ def cube_surface_overlays(
                 config=cfg,
             )
         )
-    if cfg.dens_contours is not None and cfg.dens_contours.lobes:
+    if state.dens_contours is not None and state.dens_contours.lobes:
         dens_lines = dens_layers_svg(
-            cfg.dens_contours,
+            state.dens_contours,
             effective_surface_opacity(cfg),
             scale,
             cx,
@@ -2076,10 +2080,10 @@ def cube_surface_overlays(
             config=cfg,
         )
         if dens_lines:
-            overlays.append((cfg.dens_contours.lobes[0].z_depth, dens_lines))
-    if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
+            overlays.append((state.dens_contours.lobes[0].z_depth, dens_lines))
+    if state.esp_surface is not None and state.esp_surface.outer_loops:
         esp_lines = esp_surface_svg(
-            cfg.esp_surface,
+            state.esp_surface,
             scale,
             cx,
             cy,
@@ -2093,5 +2097,5 @@ def cube_surface_overlays(
             clip_id="esp",
         )
         if esp_lines:
-            overlays.append((cfg.esp_surface.z_depth, esp_lines))
+            overlays.append((state.esp_surface.z_depth, esp_lines))
     return overlays

@@ -3,7 +3,13 @@
 import networkx as nx
 import pytest
 
-from xyzrender.selectors import normalize_token, resolve_atom_indices, resolve_element_set
+from xyzrender.selectors import (
+    normalize_bond_specs,
+    normalize_token,
+    parse_bond_pairs,
+    resolve_atom_indices,
+    resolve_element_set,
+)
 
 
 def _metal_graph():
@@ -123,3 +129,36 @@ def test_resolve_no_matches():
 def test_resolve_unknown_raises():
     with pytest.raises(ValueError, match="Unknown category or element"):
         resolve_atom_indices("Xx", _metal_graph())
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("", []),
+        ("   ", []),
+        ([], []),
+        ("1-2", [(1, 2)]),
+        ("1-2,3-4", [(1, 2), (3, 4)]),
+        ("1-2 3-4", [(1, 2), (3, 4)]),
+        ("1 - 2, 3 - 4", [(1, 2), (3, 4)]),
+        ((1, 2), [(1, 2)]),
+        (["1-2", "3-4"], [(1, 2), (3, 4)]),
+        (["1-2", (3, 4)], [(1, 2), (3, 4)]),
+        ([(1, 2), (3, 4)], [(1, 2), (3, 4)]),
+    ],
+)
+def test_parse_bond_pairs_formats(spec, expected):
+    assert parse_bond_pairs(spec) == expected
+    assert parse_bond_pairs(spec, one_indexed=False) == [(a - 1, b - 1) for a, b in expected]
+
+
+@pytest.mark.parametrize("bad", ["1-2-3", "a-b", (True, 2), [1, 2, 3], [(1,)]])
+def test_parse_bond_pairs_rejects_invalid(bad):
+    with pytest.raises(ValueError, match="Invalid"):
+        parse_bond_pairs(bad)
+
+
+def test_normalize_bond_specs():
+    assert normalize_bond_specs("M-L,pi") == ["M-L", "pi"]
+    assert normalize_bond_specs((1, 2)) == ["1-2"]
+    assert normalize_bond_specs(["M-L", (3, 4), "5-6,7-8"]) == ["M-L", "3-4", "5-6", "7-8"]

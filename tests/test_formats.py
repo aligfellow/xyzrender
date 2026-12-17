@@ -6,29 +6,52 @@ All fixtures use checked-in example files — no rdkit or ase generation needed.
 from __future__ import annotations
 
 import importlib.util
+import json
+import logging
 import re
+import shutil
+import sys
+import types
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+import xyzrender as xr
+from tests.conftest import STRUCTURES
+from xyzrender.inputs import parse_abinit_input, parse_poscar, parse_qe_input, parse_qm_input, parse_siesta_fdf
+from xyzrender.parsers import (
+    _abc_angles_to_cell,
+    parse,
+    parse_cif,
+    parse_cjson,
+    parse_cjson_dict,
+    parse_mol,
+    parse_mol2,
+    parse_pdb,
+    parse_sdf,
+    parse_shelxl,
+    parse_smiles,
+)
+from xyzrender.readers import _parse_extxyz_charge_mult, load_molecule, load_trajectory_frames
+from xyzrender.types import CellData
+
 # ---------------------------------------------------------------------------
 # Paths to checked-in test files
 # ---------------------------------------------------------------------------
 
-_STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 _INPUTS = Path(__file__).parent.parent / "examples" / "inputs"
 
-_CAFFEINE_SDF = _STRUCTURES / "caffeine_sdf.sdf"
-_MULTI_SDF = _STRUCTURES / "multi_mol.sdf"
-_WATER_MOL2 = _STRUCTURES / "water_mol2.mol2"
-_WATER_PDB = _STRUCTURES / "water.pdb"
-_WATER_PDB_CRYST = _STRUCTURES / "water_cryst.pdb"
-_ALA_PDB = _STRUCTURES / "ala_phe_ala.pdb"
-_CIF_FILE = _STRUCTURES / "caffeine_cif.cif"
-_SHELXL_FILE = _STRUCTURES / "roy.res"
-_CORONENE_CJSON = _STRUCTURES / "coronene_colors.cjson"
-_SILICON_CJSON = _STRUCTURES / "silicon.cjson"
+_CAFFEINE_SDF = STRUCTURES / "caffeine_sdf.sdf"
+_MULTI_SDF = STRUCTURES / "multi_mol.sdf"
+_WATER_MOL2 = STRUCTURES / "water_mol2.mol2"
+_WATER_PDB = STRUCTURES / "water.pdb"
+_WATER_PDB_CRYST = STRUCTURES / "water_cryst.pdb"
+_CIF_FILE = STRUCTURES / "caffeine_cif.cif"
+_SHELXL_FILE = STRUCTURES / "roy.res"
+_CORONENE_CJSON = STRUCTURES / "coronene_colors.cjson"
+_SILICON_CJSON = STRUCTURES / "silicon.cjson"
 
 _CAFFEINE_ATOMS = 24  # C8N4O2 + 10H
 _CORONENE_ATOMS = 36  # C24H12
@@ -41,8 +64,6 @@ _CORONENE_ATOMS = 36  # C24H12
 
 class TestParseMol:
     def test_parse_mol_caffeine(self):
-        from xyzrender.parsers import parse_mol
-
         d = parse_mol(_CAFFEINE_SDF)
         assert len(d.atoms) == _CAFFEINE_ATOMS
         assert {sym for sym, _ in d.atoms} == {"C", "N", "O", "H"}
@@ -51,15 +72,7 @@ class TestParseMol:
         assert d.pbc_cell is None
 
     def test_v2000_fixed_width_bonds_over_99_atoms(self, tmp_path):
-        import xyzrender
-        from xyzrender.parsers import parse_mol
-
-        lines = [
-            "chain101",
-            "  test",
-            "",
-            "101100  0  0  0  0  0  0  0  0999 V2000",
-        ]
+        lines = ["chain101", "  test", "", "101100  0  0  0  0  0  0  0  0999 V2000"]
         for i in range(101):
             lines.append(f"{i * 1.5:10.4f}{0.0:10.4f}{0.0:10.4f} C   0  0  0  0  0  0  0  0  0  0  0  0")
         for i in range(1, 101):
@@ -76,7 +89,7 @@ class TestParseMol:
         assert len(d.bonds) == 100
         assert d.bonds[-2:] == [(98, 99, 1.0), (99, 100, 2.0)]
 
-        mol = xyzrender.load(mol_path)
+        mol = xr.load(mol_path)
         assert mol.graph.number_of_nodes() == 101
         assert mol.graph.number_of_edges() == 100
         assert mol.graph.edges[99, 100]["bond_order"] == 2.0
@@ -89,8 +102,6 @@ class TestParseMol:
 
 class TestParseSdf:
     def test_parse_sdf_single_and_multiframe(self):
-        from xyzrender.parsers import parse_sdf
-
         d = parse_sdf(_CAFFEINE_SDF, frame=0)
         assert len(d.atoms) == _CAFFEINE_ATOMS
         assert d.bonds is not None
@@ -102,8 +113,6 @@ class TestParseSdf:
         assert len(d1.atoms) == 3  # water
 
     def test_frame_out_of_range(self):
-        from xyzrender.parsers import parse_sdf
-
         with pytest.raises(IndexError):
             parse_sdf(_CAFFEINE_SDF, frame=99)
 
@@ -115,8 +124,6 @@ class TestParseSdf:
 
 class TestParseMol2:
     def test_parse_mol2_water(self):
-        from xyzrender.parsers import parse_mol2
-
         d = parse_mol2(_WATER_MOL2)
         assert len(d.atoms) == 3
         assert {sym for sym, _ in d.atoms} == {"O", "H"}
@@ -131,8 +138,6 @@ class TestParseMol2:
 
 class TestParsePdb:
     def test_parse_pdb_and_cryst1(self):
-        from xyzrender.parsers import parse_pdb
-
         d = parse_pdb(_WATER_PDB)
         assert len(d.atoms) == 3
         assert {sym for sym, _ in d.atoms} == {"O", "H"}
@@ -183,63 +188,45 @@ def _dummy_atom_cjson():
 
 
 class TestParseCjson:
-    def test_atom_count(self):
-        from xyzrender.parsers import parse_cjson
+    @pytest.fixture(scope="class")
+    def coronene(self):
+        return parse_cjson(_CORONENE_CJSON)
 
-        d = parse_cjson(_CORONENE_CJSON)
-        assert len(d.atoms) == _CORONENE_ATOMS
+    def test_atom_count(self, coronene):
+        assert len(coronene.atoms) == _CORONENE_ATOMS
 
-    def test_element_symbols(self):
-        from xyzrender.parsers import parse_cjson
+    def test_element_symbols(self, coronene):
+        assert {sym for sym, _ in coronene.atoms} == {"C", "H"}
 
-        d = parse_cjson(_CORONENE_CJSON)
-        assert {sym for sym, _ in d.atoms} == {"C", "H"}
-
-    def test_bonds_from_file(self):
-        from xyzrender.parsers import parse_cjson
-
-        d = parse_cjson(_CORONENE_CJSON)
-        assert d.bonds is not None
-        assert len(d.bonds) == 42
+    def test_bonds_from_file(self, coronene):
+        assert coronene.bonds is not None
+        assert len(coronene.bonds) == 42
         # Coronene is aromatic — the file carries alternating Kekulé orders
-        assert {order for _, _, order in d.bonds} == {1.0, 2.0}
+        assert {order for _, _, order in coronene.bonds} == {1.0, 2.0}
 
-    def test_name_and_no_cell(self):
-        from xyzrender.parsers import parse_cjson
+    def test_name_and_no_cell(self, coronene):
+        assert coronene.name == "coronene"
+        assert coronene.pbc_cell is None
 
-        d = parse_cjson(_CORONENE_CJSON)
-        assert d.name == "coronene"
-        assert d.pbc_cell is None
+    def test_colors(self, coronene):
+        assert coronene.colors is not None
+        assert len(coronene.colors) == _CORONENE_ATOMS
+        assert coronene.colors[0] == "#30123b"  # first entry is 48, 18, 59
+        assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in coronene.colors)
 
-    def test_colors(self):
-        from xyzrender.parsers import parse_cjson
-
-        d = parse_cjson(_CORONENE_CJSON)
-        assert d.colors is not None
-        assert len(d.colors) == _CORONENE_ATOMS
-        assert d.colors[0] == "#30123b"  # first entry is 48, 18, 59
-        assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in d.colors)
-
-    def test_camera(self):
-        from xyzrender.parsers import parse_cjson
-
-        d = parse_cjson(_CORONENE_CJSON)
-        assert d.camera is not None
+    def test_camera(self, coronene):
+        assert coronene.camera is not None
         # This file was saved from the default (unrotated) Avogadro view
-        np.testing.assert_allclose(d.camera.rotation, np.eye(3), atol=1e-6)
-        assert d.camera.perspective is True
+        np.testing.assert_allclose(coronene.camera.rotation, np.eye(3), atol=1e-6)
+        assert coronene.camera.perspective is True
 
     def test_camera_rotation_orthonormalised(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         # A uniform scale on top of the rotation must be divided out
         d = parse_cjson_dict(_minimal_cjson(properties={"modelView": _model_view(_ROT_Z90 * 2.0)}))
         assert d.camera is not None
         np.testing.assert_allclose(d.camera.rotation, _ROT_Z90, atol=1e-9)
 
     def test_camera_accepts_flat_matrix(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         # Nested rows are what Avogadro writes; a flat 16 is also valid JSON-wise
         flat = [v for row in _model_view(_ROT_Z90) for v in row]
         d = parse_cjson_dict(_minimal_cjson(properties={"modelView": flat}))
@@ -247,8 +234,6 @@ class TestParseCjson:
         np.testing.assert_allclose(d.camera.rotation, _ROT_Z90, atol=1e-9)
 
     def test_legacy_space_separated_keys(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         # cjsonformat.cpp accepts both spellings for these three keys
         root = _minimal_cjson()
         root["chemical json"] = root.pop("chemicalJson")
@@ -259,17 +244,12 @@ class TestParseCjson:
         np.testing.assert_allclose(d.atoms[1][1], [2.0, 2.0, 2.0], atol=1e-9)
 
     def test_mirrored_camera_rejected(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         # A reflection would render the enantiomer — it must be dropped
         model_view = np.eye(4)
         model_view[0, 0] = -1.0
-        d = parse_cjson_dict(_minimal_cjson(properties={"modelView": model_view.tolist()}))
-        assert d.camera is None
+        assert parse_cjson_dict(_minimal_cjson(properties={"modelView": model_view.tolist()})).camera is None
 
     def test_orthographic_projection_flag(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         d = parse_cjson_dict(
             _minimal_cjson(properties={"modelView": np.eye(4).tolist(), "projection": np.eye(4).tolist()})
         )
@@ -277,48 +257,33 @@ class TestParseCjson:
         assert d.camera.perspective is False
 
     def test_no_camera_without_modelview(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         assert parse_cjson_dict(_minimal_cjson()).camera is None
 
     def test_total_charge(self):
-        from xyzrender.parsers import parse_cjson_dict
-
-        d = parse_cjson_dict(_minimal_cjson(properties={"totalCharge": -2}))
-        assert d.charge == -2
+        assert parse_cjson_dict(_minimal_cjson(properties={"totalCharge": -2})).charge == -2
 
     def test_bond_order_defaults_to_single(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson()
         del root["bonds"]["order"]
         assert parse_cjson_dict(root).bonds == [(0, 1, 1.0)]
 
     def test_self_and_out_of_range_bonds_dropped(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson()
         root["bonds"] = {"connections": {"index": [0, 0, 0, 7, 0, 1]}, "order": [1, 1, 2]}
         assert parse_cjson_dict(root).bonds == [(0, 1, 2.0)]
 
     def test_mismatched_colors_ignored(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson()
         root["atoms"]["colors"] = [255, 0, 0]  # 1 colour for 2 atoms
         assert parse_cjson_dict(root).colors is None
 
     def test_unit_cell_from_vectors(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson(unitCell={"cellVectors": [4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 6.0]})
         d = parse_cjson_dict(root)
         assert d.pbc_cell is not None
         np.testing.assert_allclose(np.diag(d.pbc_cell), [4.0, 5.0, 6.0])
 
     def test_cell_vectors_preferred_over_parameters(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson(
             unitCell={
                 "cellVectors": [4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 6.0],
@@ -335,27 +300,20 @@ class TestParseCjson:
         np.testing.assert_allclose(np.diag(d.pbc_cell), [4.0, 5.0, 6.0])
 
     def test_fractional_coords_converted(self):
-        from xyzrender.parsers import parse_cjson
-
         # silicon.cjson has only 3dFractional plus a/b/c/angles
         d = parse_cjson(_SILICON_CJSON)
         assert d.pbc_cell is not None
         assert len(d.atoms) == 2
         # (0.25, 0.25, 0.25) fractional = a quarter of (a + b + c)
-        expected = 0.25 * d.pbc_cell.sum(axis=0)
-        np.testing.assert_allclose(d.atoms[0][1], expected, atol=1e-9)
+        np.testing.assert_allclose(d.atoms[0][1], 0.25 * d.pbc_cell.sum(axis=0), atol=1e-9)
 
     def test_fractional_without_cell_raises(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson()
         root["atoms"]["coords"] = {"3dFractional": [0.0, 0.0, 0.0, 0.5, 0.5, 0.5]}
         with pytest.raises(ValueError, match="no unit cell"):
             parse_cjson_dict(root)
 
     def test_coordinate_sets_frame(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson()
         root["atoms"]["coords"]["3dSets"] = [
             [0.0, 0.0, 0.0, 1.5, 0.0, 0.0],
@@ -364,22 +322,16 @@ class TestParseCjson:
         assert parse_cjson_dict(root, frame=1).atoms[1][1] == (0.0, 2.5, 0.0)
 
     def test_out_of_range_frame_raises(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         with pytest.raises(IndexError):
             parse_cjson_dict(_minimal_cjson(), frame=3)
 
     def test_missing_version_key_raises(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _minimal_cjson()
         del root["chemicalJson"]
         with pytest.raises(ValueError, match="Not a CJSON file"):
             parse_cjson_dict(root)
 
     def test_dummy_atoms_ignored(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _dummy_atom_cjson()
         root["bonds"] = {"connections": {"index": [0, 2]}, "order": [3]}
         d = parse_cjson_dict(root)
@@ -387,23 +339,17 @@ class TestParseCjson:
         assert d.atoms[1][1] == (1.2, 0.0, 0.0)
 
     def test_dummy_atoms_remap_bond_indices(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _dummy_atom_cjson()
         # Bond 0-2 survives (renumbered 0-1); bonds touching the dummy do not
         root["bonds"] = {"connections": {"index": [0, 1, 0, 2, 1, 2]}, "order": [1, 3, 1]}
         assert parse_cjson_dict(root).bonds == [(0, 1, 3.0)]
 
     def test_dummy_atoms_drop_matching_colors(self):
-        from xyzrender.parsers import parse_cjson_dict
-
         root = _dummy_atom_cjson()
         root["atoms"]["colors"] = [255, 0, 0, 0, 255, 0, 0, 0, 255]
         assert parse_cjson_dict(root).colors == ["#ff0000", "#0000ff"]
 
     def test_dispatcher(self):
-        from xyzrender.parsers import parse
-
         assert len(parse(_CORONENE_CJSON).atoms) == _CORONENE_ATOMS
 
 
@@ -414,8 +360,6 @@ class TestParseCjson:
 
 class TestLoaders:
     def test_load_sdf_graph_and_rebuild(self):
-        from xyzrender.readers import load_molecule
-
         g, _ = load_molecule(_CAFFEINE_SDF)
         assert g.number_of_nodes() == _CAFFEINE_ATOMS
         assert g.number_of_edges() > 0
@@ -429,9 +373,6 @@ class TestLoaders:
         assert g_rebuilt.number_of_nodes() == _CAFFEINE_ATOMS
 
     def test_load_mol2_and_pdb(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
         g_mol2, _ = load_molecule(_WATER_MOL2)
         assert g_mol2.number_of_nodes() == 3
 
@@ -445,25 +386,15 @@ class TestLoaders:
         assert cell.lattice.shape == (3, 3)
         np.testing.assert_allclose(np.diag(cell.lattice), [10.0, 10.0, 10.0], atol=1e-2)
 
-    def test_load_cjson_graph(self):
-        from xyzrender.readers import load_molecule
-
+    def test_load_cjson_graph_and_colors(self):
         g, crystal = load_molecule(_CORONENE_CJSON)
         assert g.number_of_nodes() == _CORONENE_ATOMS
         assert g.number_of_edges() == 42
         assert crystal is None
-
-    def test_load_cjson_stamps_colors(self):
-        from xyzrender.readers import load_molecule
-
-        g, _ = load_molecule(_CORONENE_CJSON)
         assert g.nodes[0]["file_color"] == "#30123b"
         assert all("file_color" in g.nodes[i] for i in g.nodes)
 
     def test_load_cjson_crystal(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
         g, crystal = load_molecule(_SILICON_CJSON)
         assert g.number_of_nodes() == 2
         assert isinstance(crystal, CellData)
@@ -476,48 +407,33 @@ class TestLoaders:
 
 
 class TestCjsonCamera:
-    def test_camera_marks_molecule_oriented(self):
-        import xyzrender as xr
+    @pytest.fixture(scope="class")
+    def coronene(self):
+        return xr.load(_CORONENE_CJSON)
 
-        mol = xr.load(_CORONENE_CJSON)
-        assert mol.oriented is True
+    def test_camera_marks_molecule_oriented(self, coronene):
+        assert coronene.oriented is True
 
     def test_camera_can_be_disabled(self):
-        import xyzrender as xr
+        assert xr.load(_CORONENE_CJSON, camera=False).oriented is False
 
-        mol = xr.load(_CORONENE_CJSON, camera=False)
-        assert mol.oriented is False
-
-    def test_camera_rotation_applied(self, tmp_path):
-        import json
-
-        import xyzrender as xr
-
+    def test_camera_rotation_applied(self, coronene, tmp_path):
         raw = json.loads(_CORONENE_CJSON.read_text())
         # 90 degrees about z on top of the file's identity modelView
         raw["properties"]["modelView"] = _model_view(_ROT_Z90)
         rotated_file = tmp_path / "rotated.cjson"
         rotated_file.write_text(json.dumps(raw))
 
-        plain = xr.load(_CORONENE_CJSON)
         turned = xr.load(rotated_file)
-
-        plain_pos = np.array([plain.graph.nodes[i]["position"] for i in plain.graph.nodes])
+        plain_pos = np.array([coronene.graph.nodes[i]["position"] for i in coronene.graph.nodes])
         turned_pos = np.array([turned.graph.nodes[i]["position"] for i in turned.graph.nodes])
         np.testing.assert_allclose(turned_pos, plain_pos @ _ROT_Z90.T, atol=1e-9)
 
-    def test_camera_centres_molecule(self):
-        import xyzrender as xr
-
-        mol = xr.load(_CORONENE_CJSON)
-        pos = np.array([mol.graph.nodes[i]["position"] for i in mol.graph.nodes])
+    def test_camera_centres_molecule(self, coronene):
+        pos = np.array([coronene.graph.nodes[i]["position"] for i in coronene.graph.nodes])
         np.testing.assert_allclose(pos.mean(axis=0), np.zeros(3), atol=1e-9)
 
     def test_camera_rotates_lattice_with_atoms(self, tmp_path):
-        import json
-
-        import xyzrender as xr
-
         raw = json.loads(_SILICON_CJSON.read_text())
         raw["properties"] = {"modelView": _model_view(_ROT_Z90)}
         turned_file = tmp_path / "turned.cjson"
@@ -529,26 +445,17 @@ class TestCjsonCamera:
         assert turned.cell_data is not None
         np.testing.assert_allclose(turned.cell_data.lattice, plain.cell_data.lattice @ _ROT_Z90.T, atol=1e-9)
 
-    def test_file_colors_reach_the_svg(self):
-        import xyzrender as xr
-
-        mol = xr.load(_CORONENE_CJSON)
-        svg = str(xr.render(mol, gradient=False, fog=False, output=None))
+    def test_file_colors_reach_the_svg(self, coronene):
+        svg = str(xr.render(coronene, gradient=False, fog=False, output=None))
         assert "#30123b" in svg.lower()
 
-    def test_mol_color_overrides_file_colors(self):
-        import xyzrender as xr
-
-        mol = xr.load(_CORONENE_CJSON)
-        svg = str(xr.render(mol, mol_color="blue", gradient=False, fog=False, output=None))
+    def test_mol_color_overrides_file_colors(self, coronene):
+        svg = str(xr.render(coronene, mol_color="blue", gradient=False, fog=False, output=None))
         assert "#30123b" not in svg.lower()
 
-    def test_cmap_overrides_file_colors(self):
-        import xyzrender as xr
-
-        mol = xr.load(_CORONENE_CJSON)
-        values = {i: float(i) for i in range(1, mol.graph.number_of_nodes() + 1)}
-        svg = str(xr.render(mol, cmap=values, cmap_palette="viridis", gradient=False, fog=False, output=None))
+    def test_cmap_overrides_file_colors(self, coronene):
+        values = {i: float(i) for i in range(1, coronene.graph.number_of_nodes() + 1)}
+        svg = str(xr.render(coronene, cmap=values, cmap_palette="viridis", gradient=False, fog=False, output=None))
         assert "#30123b" not in svg.lower()
         assert "#440154" in svg.lower()
 
@@ -557,47 +464,24 @@ class TestCjsonCamera:
 # parse_smiles
 # ---------------------------------------------------------------------------
 
-pytest.importorskip("rdkit", reason="rdkit required for SMILES tests")
 
-
+@pytest.mark.skipif(
+    importlib.util.find_spec("rdkit") is None,
+    reason="rdkit required for SMILES tests",
+)
 class TestParseSmiles:
-    def test_atom_count(self):
-        from xyzrender.parsers import parse_smiles
-
-        d = parse_smiles("O")  # water
+    def test_water(self):
+        d = parse_smiles("O")
         assert len(d.atoms) == 3  # O + 2H
-
-    def test_element_symbols(self):
-        from xyzrender.parsers import parse_smiles
-
-        d = parse_smiles("O")
-        symbols = {sym for sym, _ in d.atoms}
-        assert symbols == {"O", "H"}
-
-    def test_bonds_present(self):
-        from xyzrender.parsers import parse_smiles
-
-        d = parse_smiles("O")
+        assert {sym for sym, _ in d.atoms} == {"O", "H"}
         assert d.bonds is not None
         assert len(d.bonds) == 2
-
-    def test_3d_coords(self):
-        from xyzrender.parsers import parse_smiles
-
-        d = parse_smiles("O")
         for _, pos in d.atoms:
             assert len(pos) == 3
             assert all(isinstance(v, float) for v in pos)
-
-    def test_no_pbc_cell(self):
-        from xyzrender.parsers import parse_smiles
-
-        d = parse_smiles("O")
         assert d.pbc_cell is None
 
     def test_benzene_heavy_atoms(self):
-        from xyzrender.parsers import parse_smiles
-
         d = parse_smiles("c1ccccc1")  # benzene, no explicit H in SMILES
         # AddHs gives 12 atoms total (6C + 6H)
         assert len(d.atoms) == 12
@@ -608,25 +492,19 @@ class TestParseSmiles:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("ase") is None,
+    reason="ase required for CIF tests",
+)
 @pytest.mark.filterwarnings("ignore::UserWarning:ase")
 class TestParseCif:
-    def test_atoms_present(self):
-        from xyzrender.parsers import parse_cif
-
+    def test_parse_cif(self):
         d = parse_cif(_CIF_FILE)
         assert len(d.atoms) > 0
-
-    def test_has_pbc_cell(self):
-        from xyzrender.parsers import parse_cif
-
-        d = parse_cif(_CIF_FILE)
         assert d.pbc_cell is not None
         assert d.pbc_cell.shape == (3, 3)
 
     def test_load_molecule_cif_graph(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
         g, crystal = load_molecule(_CIF_FILE)
         assert g.number_of_nodes() > 0
         assert isinstance(crystal, CellData)
@@ -643,30 +521,17 @@ class TestParseCif:
     reason="shelxfile required for SHELXL tests",
 )
 class TestParseShelxl:
-    # roy.res is the ROY polymorph: UNIT C48 H36 N12 O8 S4 → 108 atoms per cell
-    def test_atoms_present(self):
-        from collections import Counter
-
-        from xyzrender.parsers import parse_shelxl
-
+    # roy.res is the ROY polymorph: UNIT C48 H36 N12 O8 S4 -> 108 atoms per cell
+    def test_parse_shelxl(self):
         d = parse_shelxl(_SHELXL_FILE)
         assert len(d.atoms) == 108
         assert Counter(sym for sym, _ in d.atoms) == {"C": 48, "H": 36, "N": 12, "O": 8, "S": 4}
-
-    def test_has_pbc_cell(self):
-        from xyzrender.parsers import parse_shelxl
-
-        d = parse_shelxl(_SHELXL_FILE)
         assert d.pbc_cell is not None
         assert d.pbc_cell.shape == (3, 3)
-        # CELL 3.9453 18.685 16.3948 → row norms recover the a/b/c lengths
-        lengths = np.linalg.norm(d.pbc_cell, axis=1)
-        np.testing.assert_allclose(lengths, [3.9453, 18.685, 16.3948], atol=1e-3)
+        # CELL 3.9453 18.685 16.3948 -> row norms recover the a/b/c lengths
+        np.testing.assert_allclose(np.linalg.norm(d.pbc_cell, axis=1), [3.9453, 18.685, 16.3948], atol=1e-3)
 
     def test_load_molecule_shelxl_graph(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
         g, crystal = load_molecule(_SHELXL_FILE)
         assert g.number_of_nodes() == 108
         assert isinstance(crystal, CellData)
@@ -687,8 +552,6 @@ class TestQmInputs:
 
     @pytest.mark.parametrize("ext", ["com", "inp", "nw", "psi4", "qcin"])
     def test_parse_qm_input_caffeine(self, ext):
-        from xyzrender.inputs import parse_qm_input
-
         path = _INPUTS / f"caffeine.{ext}"
         if not path.exists():
             pytest.skip(f"Missing test file: {path}")
@@ -699,8 +562,6 @@ class TestQmInputs:
 
     @pytest.mark.parametrize("ext", ["com", "inp", "nw"])
     def test_load_molecule_qm_input(self, ext):
-        from xyzrender.readers import load_molecule
-
         path = _INPUTS / f"caffeine.{ext}"
         if not path.exists():
             pytest.skip(f"Missing test file: {path}")
@@ -709,65 +570,35 @@ class TestQmInputs:
         assert crystal is None
 
     def test_get_coords_no_match(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
         path = tmp_path / "empty.inp"
         path.write_text("! some route line\n%maxcore 500\nend\n")
         with pytest.raises(ValueError, match="No coordinate block found"):
             parse_qm_input(str(path))
 
-    def test_charge_mult_orca(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
-        path = tmp_path / "test.inp"
-        path.write_text("! HF\n* xyz -2 3\nH 0 0 0\nH 0 0 1\n*\n")
+    @pytest.mark.parametrize(
+        ("filename", "content", "expected_charge", "expected_mult"),
+        [
+            ("test.inp", "! HF\n* xyz -2 3\nH 0 0 0\nH 0 0 1\n*\n", -2, 3),
+            ("test.qcin", "$molecule\n1 2\nH 0 0 0\nH 0 0 1\n$end\n", 1, 2),
+            ("test.com", "#p HF/STO-3G\n\nTitle\n\n-1 4\nH 0 0 0\nH 0 0 1\n\n", -1, 4),
+            ("test.nw", "charge 2\ngeometry\nH 0 0 0\nH 0 0 1\nend\n", 2, None),
+            ("test.psi4", "molecule {\n3 2\nH 0 0 0\nH 0 0 1\n}\n", 3, 2),
+        ],
+        ids=["orca", "qchem", "gaussian", "nwchem", "psi4"],
+    )
+    def test_charge_mult(self, tmp_path, filename, content, expected_charge, expected_mult):
+        path = tmp_path / filename
+        path.write_text(content)
         atoms, charge, mult = parse_qm_input(str(path))
         assert len(atoms) == 2
-        assert charge == -2
-        assert mult == 3
-
-    def test_charge_mult_qchem(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
-        path = tmp_path / "test.qcin"
-        path.write_text("$molecule\n1 2\nH 0 0 0\nH 0 0 1\n$end\n")
-        _, charge, mult = parse_qm_input(str(path))
-        assert charge == 1
-        assert mult == 2
-
-    def test_charge_mult_gaussian(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
-        path = tmp_path / "test.com"
-        path.write_text("#p HF/STO-3G\n\nTitle\n\n-1 4\nH 0 0 0\nH 0 0 1\n\n")
-        _, charge, mult = parse_qm_input(str(path))
-        assert charge == -1
-        assert mult == 4
-
-    def test_charge_mult_nwchem(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
-        path = tmp_path / "test.nw"
-        path.write_text("charge 2\ngeometry\nH 0 0 0\nH 0 0 1\nend\n")
-        _, charge, _ = parse_qm_input(str(path))
-        assert charge == 2
-
-    def test_charge_mult_psi4(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
-        path = tmp_path / "test.psi4"
-        path.write_text("molecule {\n3 2\nH 0 0 0\nH 0 0 1\n}\n")
-        _, charge, mult = parse_qm_input(str(path))
-        assert charge == 3
-        assert mult == 2
+        assert charge == expected_charge
+        if expected_mult is not None:
+            assert mult == expected_mult
 
 
 def _fake_cclib(monkeypatch, n_frames: int, parser_name: str) -> None:
     """Install a fake cclib in sys.modules.  Avoids importing real cclib
     (~0.4s) just to monkeypatch it."""
-    import sys
-    import types
-
     data = types.SimpleNamespace(
         atomnos=np.array([1, 1, 1]),
         atomcoords=np.zeros((n_frames, 3, 3)),
@@ -778,33 +609,22 @@ def _fake_cclib(monkeypatch, n_frames: int, parser_name: str) -> None:
     monkeypatch.setitem(sys.modules, "cclib.io", fake_io)
 
 
-def test_trajectory_diagnostic_logs_frame_count(caplog, monkeypatch):
-    """_load_qm_frames logs cclib's frame count + parser, so users can tell
-    upstream cclib issues from xyzrender issues."""
-    import logging
-
-    from xyzrender.readers import load_trajectory_frames
-
-    _fake_cclib(monkeypatch, n_frames=5, parser_name="Gaussian")
+@pytest.mark.parametrize(
+    ("n_frames", "parser_name", "filename", "expected_substrings"),
+    [
+        (5, "Gaussian", "dummy.log", ["parsed 5 frame(s)", "parser=Gaussian"]),
+        (1, "ORCA", "dummy.out", ["may not contain the expected multistep data"]),
+    ],
+    ids=["multi-frame", "single-frame-warning"],
+)
+def test_trajectory_diagnostics(caplog, monkeypatch, n_frames, parser_name, filename, expected_substrings):
+    """_load_qm_frames logs cclib frame count/parser and warns on <=1 frame trajectories."""
+    _fake_cclib(monkeypatch, n_frames=n_frames, parser_name=parser_name)
     with caplog.at_level(logging.INFO, logger="xyzrender.readers"):
-        load_trajectory_frames("dummy.log")
+        load_trajectory_frames(filename)
     msgs = [r.getMessage() for r in caplog.records]
-    assert any("parsed 5 frame(s)" in m for m in msgs)
-    assert any("parser=Gaussian" in m for m in msgs)
-
-
-def test_trajectory_diagnostic_warns_on_single_frame(caplog, monkeypatch):
-    """When cclib returns ≤1 frame for what's expected to be a trajectory,
-    warn so users check cclib version or file format."""
-    import logging
-
-    from xyzrender.readers import load_trajectory_frames
-
-    _fake_cclib(monkeypatch, n_frames=1, parser_name="ORCA")
-    with caplog.at_level(logging.INFO, logger="xyzrender.readers"):
-        load_trajectory_frames("dummy.out")
-    msgs = [r.getMessage() for r in caplog.records]
-    assert any("may not contain the expected multistep data" in m for m in msgs)
+    for expected in expected_substrings:
+        assert any(expected in m for m in msgs)
 
 
 _UNIFORM_XYZ = """2
@@ -831,8 +651,6 @@ H 0.0 0.0 1.60
 
 def test_load_trajectory_frames_uniform_atom_counts(tmp_path):
     """A fixed-atom-count trajectory loads normally with no error."""
-    from xyzrender.readers import load_trajectory_frames
-
     p = tmp_path / "uniform.xyz"
     p.write_text(_UNIFORM_XYZ)
 
@@ -845,8 +663,6 @@ def test_load_trajectory_frames_uniform_atom_counts(tmp_path):
 def test_load_trajectory_frames_non_uniform_raises(tmp_path):
     """A trajectory whose frames have differing atom counts is rejected by
     default with a clear, early ValueError."""
-    from xyzrender.readers import load_trajectory_frames
-
     p = tmp_path / "non_uniform.xyz"
     p.write_text(_NON_UNIFORM_XYZ)
 
@@ -860,10 +676,7 @@ def test_load_trajectory_frames_non_uniform_raises(tmp_path):
 
 
 def test_load_trajectory_frames_non_uniform_allowed_with_flag(tmp_path):
-    """var_atoms=True opts into loading a non-uniform trajectory
-    instead of raising."""
-    from xyzrender.readers import load_trajectory_frames
-
+    """var_atoms=True opts into loading a non-uniform trajectory instead of raising."""
     p = tmp_path / "non_uniform.xyz"
     p.write_text(_NON_UNIFORM_XYZ)
 
@@ -871,34 +684,17 @@ def test_load_trajectory_frames_non_uniform_allowed_with_flag(tmp_path):
     assert [len(f["symbols"]) for f in frames] == [2, 3]
 
 
-class TestQeSniff:
-    """Test QE vs Q-Chem disambiguation for .in files."""
-
-    def test_qe_loads_as_crystal_in_load_molecule(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
-        g, crystal = load_molecule(_STRUCTURES / "NV63.in")
-        assert g.number_of_nodes() == 63
-        assert isinstance(crystal, CellData)
-
-
 class TestPoscar:
     """Test VASP POSCAR parser."""
 
     def test_parse_poscar(self):
-        from xyzrender.inputs import parse_poscar
-
-        atoms, lattice = parse_poscar(str(_STRUCTURES / "NV63.vasp"))
+        atoms, lattice = parse_poscar(str(STRUCTURES / "NV63.vasp"))
         assert len(atoms) == 63
         assert lattice.shape == (3, 3)
         np.testing.assert_allclose(np.diag(lattice), [7.14, 7.14, 7.14], atol=0.01)
 
     def test_load_crystal_vasp(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
-        g, crystal = load_molecule(_STRUCTURES / "NV63.vasp")
+        g, crystal = load_molecule(STRUCTURES / "NV63.vasp")
         assert g.number_of_nodes() == 63
         assert isinstance(crystal, CellData)
         np.testing.assert_allclose(np.diag(crystal.lattice), [7.14, 7.14, 7.14], atol=0.01)
@@ -908,9 +704,7 @@ class TestQeInput:
     """Test QE pw.in parser."""
 
     def test_parse_qe_input(self):
-        from xyzrender.inputs import parse_qe_input
-
-        atoms, lattice, charge = parse_qe_input(str(_STRUCTURES / "NV63.in"))
+        atoms, lattice, charge = parse_qe_input(str(STRUCTURES / "NV63.in"))
         assert len(atoms) == 63
         assert charge == -1
         assert lattice is not None
@@ -918,10 +712,7 @@ class TestQeInput:
         np.testing.assert_allclose(np.diag(lattice), [7.14, 7.14, 7.14], atol=0.01)
 
     def test_load_crystal_qe(self):
-        from xyzrender.readers import load_molecule
-        from xyzrender.types import CellData
-
-        g, crystal = load_molecule(_STRUCTURES / "NV63.in")
+        g, crystal = load_molecule(STRUCTURES / "NV63.in")
         assert g.number_of_nodes() == 63
         assert isinstance(crystal, CellData)
         np.testing.assert_allclose(np.diag(crystal.lattice), [7.14, 7.14, 7.14], atol=0.01)
@@ -930,26 +721,19 @@ class TestQeInput:
 class TestExtxyzChargeMult:
     """Test charge/mult parsing from extXYZ comment lines."""
 
-    def test_charge_from_comment(self):
-        from xyzrender.readers import _parse_extxyz_charge_mult
-
-        c, m = _parse_extxyz_charge_mult("charge=2 mult=3")
-        assert c == 2
-        assert m == 3
-
-    def test_aliases(self):
-        from xyzrender.readers import _parse_extxyz_charge_mult
-
-        c, m = _parse_extxyz_charge_mult("crg=-1 m=2")
-        assert c == -1
-        assert m == 2
-
-    def test_no_charge_mult(self):
-        from xyzrender.readers import _parse_extxyz_charge_mult
-
-        c, m = _parse_extxyz_charge_mult('Lattice="1 0 0 0 1 0 0 0 1"')
-        assert c is None
-        assert m is None
+    @pytest.mark.parametrize(
+        ("comment", "expected"),
+        [
+            ("charge=2 mult=3", (2, 3)),
+            ("crg=-1 m=2", (-1, 2)),
+            ('Lattice="1 0 0 0 1 0 0 0 1"', (None, None)),
+            ("a=5.0 b=5.0 c=10.5 m=1.5", (None, None)),
+            ('Lattice="10 0 0 0 10 0 0 0 10" c=-1 m=2', (-1, 2)),
+            ('charge="+2" mult="3"', (2, 3)),
+        ],
+    )
+    def test_parse_extxyz_charge_mult(self, comment, expected):
+        assert _parse_extxyz_charge_mult(comment) == expected
 
 
 class TestPeriodicInputsConsistent:
@@ -965,33 +749,13 @@ class TestPeriodicInputsConsistent:
             ("abinit", _INPUTS / "caffeine.abi"),
         ],
     )
-    def test_consistent_atom_count(self, fmt, path):
-        from xyzrender.readers import load_molecule
-
+    def test_consistent_atoms_and_lattice(self, fmt, path):
         if not path.exists():
             pytest.skip(f"Missing: {path}")
         g, crystal = load_molecule(path)
         assert g.number_of_nodes() == _CAFFEINE_ATOMS
         assert crystal is not None
         assert crystal.lattice.shape == (3, 3)
-
-    @pytest.mark.parametrize(
-        ("fmt", "path"),
-        [
-            ("vasp", _INPUTS / "caffeine.vasp"),
-            ("qe", _INPUTS / "caffeine_qe.in"),
-            ("siesta", _INPUTS / "caffeine.fdf"),
-            ("siesta_bohr", _INPUTS / "caffeine_bohr.fdf"),
-            ("abinit", _INPUTS / "caffeine.abi"),
-        ],
-    )
-    def test_consistent_lattice(self, fmt, path):
-        from xyzrender.readers import load_molecule
-
-        if not path.exists():
-            pytest.skip(f"Missing: {path}")
-        _, crystal = load_molecule(path)
-        assert crystal is not None
         np.testing.assert_allclose(np.diag(crystal.lattice), [16.89, 16.47, 15.44], atol=0.1)
 
 
@@ -999,10 +763,6 @@ class TestAdmissionHardening:
     """Format-admission hardening for extensions, QM coords, periodic inputs, MOL/MOL2, and PDB."""
 
     def test_case_insensitive_extensions_and_bohr_forwarding(self, tmp_path):
-        import shutil
-
-        from xyzrender.readers import load_molecule
-
         upper_pdb = tmp_path / "WATER.PDB"
         shutil.copy(_WATER_PDB, upper_pdb)
         g, _ = load_molecule(upper_pdb)
@@ -1019,16 +779,7 @@ class TestAdmissionHardening:
         g_bohr, _ = load_molecule(unknown, bohr=True)
         np.testing.assert_allclose(g_bohr.nodes[1]["position"][2], 2.0 * 0.529177210903, atol=1e-5)
 
-    def test_extxyz_charge_mult_ignores_floats(self):
-        from xyzrender.readers import _parse_extxyz_charge_mult
-
-        assert _parse_extxyz_charge_mult("a=5.0 b=5.0 c=10.5 m=1.5") == (None, None)
-        assert _parse_extxyz_charge_mult('Lattice="10 0 0 0 10 0 0 0 10" c=-1 m=2') == (-1, 2)
-        assert _parse_extxyz_charge_mult('charge="+2" mult="3"') == (2, 3)
-
     def test_qm_coord_formats_and_charge_mult(self, tmp_path):
-        from xyzrender.inputs import parse_qm_input
-
         # Standard 5-column line with C at x=6.0 + partial charge must NOT shift coords
         p_chg = tmp_path / "charges.inp"
         p_chg.write_text("! HF\n*xyz -2 3\nC 6.0 1.0 2.0 -0.25\nO 0.0 0.0 0.117 -0.834\n*\n")
@@ -1080,8 +831,6 @@ class TestAdmissionHardening:
         assert (nw_chg, nw_mult) == (0, 3)
 
     def test_periodic_input_edge_cases(self, tmp_path):
-        from xyzrender.inputs import parse_abinit_input, parse_poscar, parse_qe_input, parse_siesta_fdf
-
         # POSCAR negative volume scale (-1000 Å³ on unit cube -> 10x10x10 Å)
         poscar = tmp_path / "POSCAR"
         poscar.write_text("cube\n-1000.0\n1 0 0\n0 1 0\n0 0 1\nC\n1\nDirect\n0.5 0.5 0.5\n")
@@ -1096,8 +845,6 @@ class TestAdmissionHardening:
             parse_poscar(str(bad_poscar))
 
         # QE unsupported unit / missing CELL_PARAMETERS raises ValueError (also via load())
-        import xyzrender as xr
-
         qe_alat = tmp_path / "alat.in"
         qe_alat.write_text("&SYSTEM\n ibrav=0\n/\nATOMIC_POSITIONS alat\nC 0 0 0\n")
         with pytest.raises(ValueError, match="Unsupported QE"):
@@ -1144,8 +891,6 @@ class TestAdmissionHardening:
             parse_abinit_input(str(abi))
 
     def test_mol_v2000_v3000_mol2_validation(self, tmp_path):
-        from xyzrender.parsers import parse_mol, parse_mol2
-
         # V2000 M  CHG supersedes atom-block charge code
         v2k = tmp_path / "chg.mol"
         v2k.write_text(
@@ -1203,8 +948,6 @@ class TestAdmissionHardening:
             parse_mol2(bad_mol2)
 
     def test_pdb_multimodel_altloc_elements_and_degenerate_cell(self, tmp_path):
-        from xyzrender.parsers import _abc_angles_to_cell, parse_pdb
-
         pdb = tmp_path / "protein.pdb"
         pdb.write_text(
             "MODEL        1\n"
@@ -1230,3 +973,15 @@ class TestAdmissionHardening:
 
         with pytest.raises(ValueError, match="Lattice angles"):
             _abc_angles_to_cell(10.0, 10.0, 10.0, 90.0, 90.0, 180.0)
+
+
+def test_empty_smi_and_missing_abinit_keywords_raise_value_error(tmp_path):
+    empty_smi = tmp_path / "empty.smi"
+    empty_smi.write_text("\n")
+    with pytest.raises(ValueError, match="Empty SMILES file"):
+        load_molecule(str(empty_smi))
+
+    bad_abinit = tmp_path / "bad.abi"
+    bad_abinit.write_text("# missing natom/ntypat\nacell 5 5 5\n")
+    with pytest.raises(ValueError, match="missing required"):
+        parse_abinit_input(str(bad_abinit))

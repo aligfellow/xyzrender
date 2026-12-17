@@ -17,6 +17,7 @@ from xyzrender.types import (
     AtomAppearance,
     BondAppearance,
     BondStyle,
+    ElementStyle,
     RenderConfig,
     ScalarLegend,
 )
@@ -165,6 +166,11 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         legend = ScalarLegend(vmin, vmax, cfg.cmap_palette or DEFAULT_CMAP_PALETTE)
 
     region_styles = {node: region.config for region in cfg.style_regions for node in region._index_set}
+    element_styles = {
+        id(cfg): ElementStyle.from_config(cfg),
+        **{id(region.config): ElementStyle.from_config(region.config) for region in cfg.style_regions},
+    }
+    node_style_cfg: dict[int, RenderConfig] = {}
     source_highlights = {node: group for group in cfg.highlight_groups for node in group._index_set}
     highlights = {}
     highlight_colors = {id(group): Color.from_str(group.color) for group in cfg.highlight_groups}
@@ -193,6 +199,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         source = data.get(STYLE_SOURCE, node)
         symbol = data["symbol"]
         style = cfg if symbol == "*" else region_styles.get(source, cfg)
+        node_style_cfg[node] = style
         if cfg.atom_cmap is not None and legend is not None:
             color = (
                 scalar_color(cfg.atom_cmap[source], legend.palette, legend.vmin, legend.vmax)
@@ -243,7 +250,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
             and not any(graph.nodes[neighbor]["symbol"] != "C" for neighbor in graph.neighbors(node))
         )
         data[ATOM_APPEARANCE] = AtomAppearance(
-            style,
+            element_styles[id(style)],
             color,
             endpoint_hex,
             atom_scale,
@@ -274,8 +281,8 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         )
         default_style = BondStyle.DASHED if edge.get("TS") else BondStyle.DOTTED if edge.get("NCI") else BondStyle.SOLID
         style = manual_styles.get(source_pair, default_style)
-        left, right = graph.nodes[first][ATOM_APPEARANCE], graph.nodes[second][ATOM_APPEARANCE]
-        config = left.style if style == BondStyle.SOLID and left.style is right.style else cfg
+        left_cfg, right_cfg = node_style_cfg[first], node_style_cfg[second]
+        config = left_cfg if style == BondStyle.SOLID and left_cfg is right_cfg else cfg
         color = edge.get("bond_color_override")
         explicit_color = color is not None
         if not explicit_color:
@@ -326,7 +333,7 @@ def bind_appearance(graph: nx.Graph, cfg: RenderConfig) -> ScalarLegend | None:
         edge[BOND_APPEARANCE] = BondAppearance(
             edge.get("bond_order", 1.0) if config.bond_orders else 1.0,
             style,
-            config,
+            element_styles[id(config)],
             color,
             width,
             outline_width,

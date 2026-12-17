@@ -1,9 +1,18 @@
-"""Tests for export.py — SVG → PNG/PDF conversion via cairosvg."""
+"""Tests for export.py — SVG → PNG/PDF/TIFF conversion."""
+
+from io import BytesIO
 
 import pytest
+from PIL import Image
+
+from xyzrender.export import svg_raster_dimensions, svg_to_pdf, svg_to_png, svg_to_png_bytes, svg_to_tiff
 
 SIMPLE_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="50" cy="50" r="40" fill="red"/></svg>'
+)
+WIDE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 800" width="1000" height="800">'
+    '<rect x="950" y="10" width="40" height="40" fill="blue"/></svg>'
 )
 
 
@@ -13,78 +22,27 @@ def cairosvg():
 
 
 def test_svg_raster_dimensions_wide_viewbox():
-    from xyzrender.export import svg_raster_dimensions
-
-    wide = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 800" width="1000" height="800"></svg>'
-    w, h = svg_raster_dimensions(wide, size=800)
-    assert w == 800
-    assert h == 640
+    w, h = svg_raster_dimensions(WIDE_SVG, size=800)
+    assert (w, h) == (800, 640)
 
 
-def test_svg_to_png_bytes_default_is_square(cairosvg, monkeypatch):
-    from io import BytesIO
-
-    from PIL import Image
-
-    from xyzrender.export import svg_to_png_bytes
-
+@pytest.mark.parametrize(("fit_viewbox", "expected_size"), [(False, (800, 800)), (True, (800, 640))])
+def test_svg_to_png_bytes_square_and_fit_viewbox(cairosvg, monkeypatch, fit_viewbox, expected_size):
     monkeypatch.setattr("xyzrender.export._has_resvg", lambda: False)
-
-    wide = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 800" width="1000" height="800">'
-        '<rect x="950" y="10" width="40" height="40" fill="blue"/></svg>'
-    )
-    png = svg_to_png_bytes(wide, size=800)
-    img = Image.open(BytesIO(png))
-    assert img.width == 800
-    assert img.height == 800
+    png = svg_to_png_bytes(WIDE_SVG, size=800, fit_viewbox=fit_viewbox)
+    assert Image.open(BytesIO(png)).size == expected_size
 
 
-def test_svg_to_png_bytes_fit_viewbox(cairosvg, monkeypatch):
-    from io import BytesIO
-
-    from PIL import Image
-
-    from xyzrender.export import svg_to_png_bytes
-
-    monkeypatch.setattr("xyzrender.export._has_resvg", lambda: False)
-
-    wide = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 800" width="1000" height="800">'
-        '<rect x="950" y="10" width="40" height="40" fill="blue"/></svg>'
-    )
-    png = svg_to_png_bytes(wide, size=800, fit_viewbox=True)
-    img = Image.open(BytesIO(png))
-    assert img.width == 800
-    assert img.height == 640
-
-
-def test_svg_to_png_writes_file(cairosvg, tmp_path):
-    from xyzrender.export import svg_to_png
-
-    out = tmp_path / "out.png"
-    svg_to_png(SIMPLE_SVG, str(out))
+@pytest.mark.parametrize(("fn", "ext", "magic"), [(svg_to_png, "png", b"\x89PNG"), (svg_to_pdf, "pdf", b"%PDF")])
+def test_svg_to_png_and_pdf_write_file(cairosvg, tmp_path, fn, ext, magic):
+    out = tmp_path / f"out.{ext}"
+    fn(SIMPLE_SVG, str(out))
     assert out.exists()
     assert out.stat().st_size > 0
-    # PNG magic bytes
-    assert out.read_bytes()[:4] == b"\x89PNG"
-
-
-def test_svg_to_pdf_writes_file(cairosvg, tmp_path):
-    from xyzrender.export import svg_to_pdf
-
-    out = tmp_path / "out.pdf"
-    svg_to_pdf(SIMPLE_SVG, str(out))
-    assert out.exists()
-    assert out.stat().st_size > 0
-    assert out.read_bytes()[:4] == b"%PDF"
+    assert out.read_bytes()[:4] == magic
 
 
 def test_svg_to_png_cairosvg_fallback_preserves_aspect_ratio(cairosvg, monkeypatch, tmp_path):
-    from PIL import Image
-
-    from xyzrender.export import svg_to_png
-
     monkeypatch.setattr("xyzrender.export._has_resvg", lambda: False)
     wide = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100"></svg>'
     out = tmp_path / "wide.png"
@@ -94,10 +52,6 @@ def test_svg_to_png_cairosvg_fallback_preserves_aspect_ratio(cairosvg, monkeypat
 
 
 def test_svg_to_tiff_writes_deflate_tiff(cairosvg, tmp_path):
-    from PIL import Image
-
-    from xyzrender.export import svg_to_tiff
-
     out = tmp_path / "out.tiff"
     svg_to_tiff(SIMPLE_SVG, str(out), size=120, dpi=150)
     assert out.exists()
@@ -110,10 +64,6 @@ def test_svg_to_tiff_writes_deflate_tiff(cairosvg, tmp_path):
 
 def test_svg_to_png_exact_dpi_dimensions(cairosvg, tmp_path):
     """ViewBox SVGs rasterize to exact dpi/96 pixel sizes (no integer zoom quantization)."""
-    from PIL import Image
-
-    from xyzrender.export import svg_to_png
-
     svg_800 = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">'
         '<circle cx="400" cy="400" r="100" fill="red"/></svg>'
