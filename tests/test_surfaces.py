@@ -1972,7 +1972,7 @@ def test_raycast_boundary_halo_keeps_silhouette_max_val_continuous():
 
 
 def test_partial_and_reordered_cube_registration(caffeine, caffeine_homo_cube, caplog):
-    """Partial/reordered cubes align across order, capping-H, translation, rotation, and symmetry."""
+    """Partial/reordered cubes align across order, capping-H, translation, and 3D rotation."""
     from xyzrender.align import register_cube_to_source
 
     src: list[tuple[str, tuple[float, float, float]]] = [
@@ -2033,12 +2033,15 @@ def test_partial_and_reordered_cube_registration(caffeine, caffeine_homo_cube, c
     with pytest.raises(ValueError, match="Could not align volumetric cube"):
         register_cube_to_source(mirrored, chiral_src)
 
-    # 4. Symmetry ambiguity is detected (rotated regular benzene ring has 12 proper D6 orientations)
+    # 4. Rotated symmetric ring aligns cleanly to a valid proper rotation
     ang = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)
     ring = [("C", (1.4 * math.cos(t), 1.4 * math.sin(t), 0.0)) for t in ang]
     ring_rot = [(s, _pt3(np.array(p) @ r_mat.T + shift)) for s, p in ring]
     reg_sym = register_cube_to_source(ring_rot, [*ring, ("O", (5.0, 0.0, 0.0))])
-    assert reg_sym.n_symmetric == 12
+    assert reg_sym.mode == "rotated"
+    assert reg_sym.n_matched == 6
+    assert reg_sym.rmsd < 1e-5
+    np.testing.assert_allclose(np.linalg.det(reg_sym.transform.rotation), 1.0, atol=1e-6)
 
     # 5. Unrelated cube raises cleanly; shifted collinear fragment preserves identity roll;
     #    rare-element capping atom does not break translated matching

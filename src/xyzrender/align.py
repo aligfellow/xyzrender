@@ -15,7 +15,6 @@ import copy
 import itertools
 import math
 import random
-from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -806,15 +805,13 @@ class CubeRegistration(NamedTuple):
     transform: RigidTransform
     is_partial: bool
     n_matched: int
-    n_cube: int
-    n_source: int
+    n_query: int
     rmsd: float
     mode: str  # "exact" | "ordered_fit" | "in_place" | "translated" | "rotated" | "source_frame"
-    n_symmetric: int = 1
     heavy_only: bool = False
 
 
-def _match_points_by_element(
+def _match_points(
     q_pos: np.ndarray,
     q_sym: tuple[str, ...],
     p_pos: np.ndarray,
@@ -822,62 +819,39 @@ def _match_points_by_element(
     tol: float,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """One-to-one nearest same-element spatial match within *tol* (Å)."""
+    empty = np.empty(0, dtype=np.intp)
     if len(q_pos) == 0 or len(p_pos) == 0:
-        empty = np.empty(0, dtype=np.intp)
         return empty, empty, float("inf")
-    q_min = q_pos.min(axis=0) - tol
-    q_max = q_pos.max(axis=0) + tol
-    in_box = np.all((p_pos >= q_min) & (p_pos <= q_max), axis=1)
-    if not in_box.any():
-        empty = np.empty(0, dtype=np.intp)
+    box_idx = np.nonzero(np.all((p_pos >= q_pos.min(axis=0) - tol) & (p_pos <= q_pos.max(axis=0) + tol), axis=1))[0]
+    if box_idx.size == 0:
         return empty, empty, float("inf")
-    box_idx = np.nonzero(in_box)[0]
-    p_sub = p_pos[box_idx]
-    p_sub_sym = [p_sym[i] for i in box_idx.tolist()]
-
-    tol2 = tol * tol
-    q_matched: list[int] = []
-    p_matched: list[int] = []
-    sq_dists: list[float] = []
-
-    q_by_el: dict[str, list[int]] = {}
-    for i, s in enumerate(q_sym):
-        q_by_el.setdefault(s, []).append(i)
-    p_by_el: dict[str, list[int]] = {}
-    for loc_i, s in enumerate(p_sub_sym):
-        p_by_el.setdefault(s, []).append(loc_i)
-
-    for el, qi_list in q_by_el.items():
-        pi_list = p_by_el.get(el)
-        if not pi_list:
+    p_sub, tol2 = p_pos[box_idx], tol * tol
+    qm: list[int] = []
+    pm: list[int] = []
+    sq: list[float] = []
+    for el in dict.fromkeys(q_sym):
+        qi = [i for i, s in enumerate(q_sym) if s == el]
+        pi = [i for i, idx in enumerate(box_idx.tolist()) if p_sym[idx] == el]
+        if not pi:
             continue
-        qa = q_pos[qi_list]
-        pa = p_sub[pi_list]
-        d2 = np.sum((qa[:, None, :] - pa[None, :, :]) ** 2, axis=2)
+        d2 = np.sum((q_pos[qi, None, :] - p_sub[None, pi, :]) ** 2, axis=2)
         rows, cols = np.nonzero(d2 <= tol2)
-        if rows.size == 0:
-            continue
-        order = np.argsort(d2[rows, cols])
         used_q: set[int] = set()
         used_p: set[int] = set()
-        for k in order.tolist():
+        for k in np.argsort(d2[rows, cols]).tolist():
             r_i, c_i = int(rows[k]), int(cols[k])
-            if r_i in used_q or c_i in used_p:
-                continue
-            used_q.add(r_i)
-            used_p.add(c_i)
-            q_matched.append(qi_list[r_i])
-            p_matched.append(int(box_idx[pi_list[c_i]]))
-            sq_dists.append(float(d2[r_i, c_i]))
-
-    if not q_matched:
-        empty = np.empty(0, dtype=np.intp)
+            if r_i not in used_q and c_i not in used_p:
+                used_q.add(r_i)
+                used_p.add(c_i)
+                qm.append(qi[r_i])
+                pm.append(int(box_idx[pi[c_i]]))
+                sq.append(float(d2[r_i, c_i]))
+    if not qm:
         return empty, empty, float("inf")
-    rmsd = math.sqrt(sum(sq_dists) / len(sq_dists))
-    return np.array(q_matched, dtype=np.intp), np.array(p_matched, dtype=np.intp), rmsd
+    return np.array(qm, dtype=np.intp), np.array(pm, dtype=np.intp), math.sqrt(sum(sq) / len(sq))
 
 
-def _frame_from_triple(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray | None:
+def _triple_frame(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray | None:
     """Right-handed orthonormal frame ``[e1, e2, e3]`` (``det == +1``) from 3 non-collinear points."""
     u = b - a
     nu = float(np.linalg.norm(u))
@@ -886,248 +860,118 @@ def _frame_from_triple(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarra
     e1 = u / nu
     w = np.cross(e1, c - a)
     nw = float(np.linalg.norm(w))
-    if nw < 1e-6:
-        return None
-    e3 = w / nw
-    e2 = np.cross(e3, e1)
-    return np.column_stack((e1, e2, e3))
+    return np.column_stack((e1, np.cross(w / nw, e1), w / nw)) if nw >= 1e-6 else None
 
 
-def _select_anchor_triples(
-    q_pos: np.ndarray,
-    q_sym: tuple[str, ...],
-    p_sym: tuple[str, ...],
-    max_triples: int = 2,
+def _anchor_triples(
+    q_pos: np.ndarray, q_sym: tuple[str, ...], pool: list[int], el_idx: dict[str, np.ndarray]
 ) -> list[tuple[int, int, int]]:
-    """Pick up to *max_triples* well-conditioned, rare-element non-collinear triples in *q_pos*."""
-    n = len(q_pos)
-    if n < 3:
-        return []
-    counts = Counter(p_sym)
-    # Exclude query atoms whose element is absent from target; sort remaining by target rarity then centrality
-    centroid = q_pos.mean(axis=0)
-    rad = np.linalg.norm(q_pos - centroid, axis=1)
-    order = sorted(
-        (i for i in range(n) if counts.get(q_sym[i], 0) > 0),
-        key=lambda i: (counts[q_sym[i]], float(rad[i])),
-    )
-    if len(order) < 3:
-        return []
-    pool = order[: min(len(order), 24)]
-    span = float(np.linalg.norm(q_pos.max(axis=0) - q_pos.min(axis=0)))
-    target_d = min(max(span * 0.45, 2.0), 12.0)
-
+    """Pick up to 2 disjoint, rare-element, non-collinear anchor triples."""
     triples: list[tuple[int, int, int]] = []
     used: set[int] = set()
-    for _ in range(max_triples):
-        cand_pool = [i for i in pool if i not in used]
-        if len(cand_pool) < 3:
-            cand_pool = pool
-        best_score = float("inf")
-        best_t: tuple[int, int, int] | None = None
-        for idx_i, a in enumerate(cand_pool[:12]):
-            for idx_j in range(idx_i + 1, len(cand_pool)):
-                b = cand_pool[idx_j]
-                dab = float(np.linalg.norm(q_pos[b] - q_pos[a]))
-                if dab < 1.0:
-                    continue
-                for idx_k in range(idx_j + 1, len(cand_pool)):
-                    c = cand_pool[idx_k]
-                    dac = float(np.linalg.norm(q_pos[c] - q_pos[a]))
-                    dbc = float(np.linalg.norm(q_pos[c] - q_pos[b]))
-                    if dac < 1.0 or dbc < 1.0:
-                        continue
-                    area = 0.5 * float(np.linalg.norm(np.cross(q_pos[b] - q_pos[a], q_pos[c] - q_pos[a])))
-                    if area < 0.35:
-                        continue
-                    rarity = counts.get(q_sym[a], 10**6) + counts.get(q_sym[b], 10**6) + counts.get(q_sym[c], 10**6)
-                    geom = abs(dab - target_d) + abs(dac - target_d) + abs(dbc - target_d)
-                    score = rarity * 2.0 + geom - min(area, 6.0)
-                    if score < best_score:
-                        best_score = score
-                        best_t = (a, b, c)
-        if best_t is None or best_t in triples:
+    while len(triples) < 2:
+        cand = [i for i in pool if i not in used]
+        if len(cand) < 3:
             break
-        triples.append(best_t)
-        used.update(best_t)
+        a = cand[0]
+        b = max(
+            cand[1:],
+            key=lambda i: min(float(np.linalg.norm(q_pos[i] - q_pos[a])), 10.0) - 1e-3 * el_idx[q_sym[i]].size,
+        )
+        u = q_pos[b] - q_pos[a]
+        c = max(
+            (i for i in cand[1:] if i != b),
+            key=lambda i: (
+                float(np.linalg.norm(np.cross(u, q_pos[i] - q_pos[a]))) / (1.0 + 1e-2 * el_idx[q_sym[i]].size)
+            ),
+        )
+        if float(np.linalg.norm(u)) >= 1.0 and 0.5 * float(np.linalg.norm(np.cross(u, q_pos[c] - q_pos[a]))) >= 0.35:
+            triples.append((a, b, c))
+            used.update((a, b, c))
+        else:
+            used.add(a)
     return triples
 
 
-def _dedup_placements(
-    candidates: list[tuple[np.ndarray, np.ndarray, int, float]],
-    q_pos: np.ndarray,
-    *,
-    pos_tol: float = 0.25,
-) -> list[tuple[np.ndarray, np.ndarray, int, float]]:
-    """Deduplicate rigid placements by max atom-wise displacement (preserving symmetry-distinct rotations)."""
-    unique: list[tuple[np.ndarray, np.ndarray, int, float]] = []
-    # Sort best match count desc, then lowest RMSD
-    for rot, trans, n_m, rmsd in sorted(candidates, key=lambda x: (-x[2], x[3])):
-        mapped = q_pos @ rot.T + trans
-        is_dup = False
-        for u_rot, u_trans, _, _ in unique:
-            if float(np.max(np.linalg.norm(mapped - (q_pos @ u_rot.T + u_trans), axis=1))) < pos_tol:
-                is_dup = True
-                break
-        if not is_dup:
-            unique.append((rot, trans, n_m, rmsd))
-    return unique
-
-
-def _find_translated_matches(
+def _find_rigid_match(
     q_pos: np.ndarray,
     q_sym: tuple[str, ...],
     p_pos: np.ndarray,
     p_sym: tuple[str, ...],
     tol: float,
     min_matched: int,
-) -> list[tuple[np.ndarray, np.ndarray, int, float]]:
-    """Find pure-translation alignments (``R = I``) matching at least *min_matched* atoms."""
-    counts = Counter(p_sym)
-    anchors = sorted(
-        (i for i in range(len(q_pos)) if counts.get(q_sym[i], 0) > 0),
-        key=lambda i: counts[q_sym[i]],
-    )
+) -> tuple[RigidTransform, int, float, str] | None:
+    """Find first rigid alignment (pure translation, then proper 3D rotation ``det R == +1``)."""
+    el_idx = {s: np.array([i for i, ps in enumerate(p_sym) if ps == s], dtype=np.intp) for s in set(q_sym)}
+    anchors = sorted((i for i in range(len(q_pos)) if el_idx[q_sym[i]].size), key=lambda i: el_idx[q_sym[i]].size)
     if not anchors:
-        return []
-    eye = np.eye(3, dtype=float)
-    found: list[tuple[np.ndarray, np.ndarray, int, float]] = []
-    # Try up to 2 distinct anchors so a single unmatched capping atom cannot mask a valid translation
-    for a in anchors[:2]:
-        idx_a = np.array([i for i, s in enumerate(p_sym) if s == q_sym[a]], dtype=np.intp)
-        shifts = p_pos[idx_a] - q_pos[a]
+        return None
 
-        if len(q_pos) >= 2:
-            # Pick farthest companion atom whose element exists in target
-            other = [i for i in anchors if i != a]
-            if other:
-                b = max(other, key=lambda i: float(np.linalg.norm(q_pos[i] - q_pos[a])))
-                idx_b = np.array([i for i, s in enumerate(p_sym) if s == q_sym[b]], dtype=np.intp)
-                pb = p_pos[idx_b]
-                qb_shifted = q_pos[b] + shifts
-                tol2 = tol * tol
-                keep = np.zeros(len(shifts), dtype=bool)
-                for s0 in range(0, len(shifts), 256):
-                    chunk = qb_shifted[s0 : s0 + 256]
-                    d2 = np.sum((chunk[:, None, :] - pb[None, :, :]) ** 2, axis=2)
-                    keep[s0 : s0 + 256] = d2.min(axis=1) <= tol2
-                shifts = shifts[keep]
+    # 1. Pure translation (handles recentered cubes & collinear fragments without spinning)
+    for a in anchors[:2]:
+        shifts = p_pos[el_idx[q_sym[a]]] - q_pos[a]
+        other = [i for i in anchors if i != a]
+        if other:
+            b = max(other, key=lambda i: float(np.linalg.norm(q_pos[i] - q_pos[a])))
+            pb, qb = p_pos[el_idx[q_sym[b]]], q_pos[b] + shifts
+            keep = np.zeros(len(shifts), dtype=bool)
+            for s0 in range(0, len(shifts), 256):
+                d2 = np.sum((qb[s0 : s0 + 256, None, :] - pb[None, :, :]) ** 2, axis=2)
+                keep[s0 : s0 + 256] = d2.min(axis=1) <= tol * tol
+            shifts = shifts[keep]
         for dt in shifts:
-            qi, pi, _ = _match_points_by_element(q_pos + dt, q_sym, p_pos, p_sym, tol)
+            qi, pi, _ = _match_points(q_pos + dt, q_sym, p_pos, p_sym, tol)
             if len(qi) >= min_matched:
                 dt_ref = (p_pos[pi] - q_pos[qi]).mean(axis=0)
-                rmsd_ref = float(np.sqrt(np.mean(np.sum((q_pos[qi] + dt_ref - p_pos[pi]) ** 2, axis=1))))
-                found.append((eye, dt_ref, len(qi), rmsd_ref))
-        if found:
-            break
-    return _dedup_placements(found, q_pos)
+                rmsd = float(np.sqrt(np.mean(np.sum((q_pos[qi] + dt_ref - p_pos[pi]) ** 2, axis=1))))
+                reg_t = RigidTransform(np.eye(3, dtype=float), np.zeros(3, dtype=float), dt_ref)
+                return reg_t, len(qi), rmsd, "translated"
 
-
-def _find_rotated_matches(
-    q_pos: np.ndarray,
-    q_sym: tuple[str, ...],
-    p_pos: np.ndarray,
-    p_sym: tuple[str, ...],
-    tol: float,
-    min_matched: int,
-    *,
-    max_tri_evals: int = 4096,
-) -> list[tuple[np.ndarray, np.ndarray, int, float]]:
-    """Find proper rigid alignments (``det R == +1``) via rare-element anchor-triangle hashing."""
-    triples = _select_anchor_triples(q_pos, q_sym, p_sym, max_triples=2)
-    if not triples:
-        return []
-    el_indices: dict[str, np.ndarray] = {}
-    for s in set(q_sym):
-        el_indices[s] = np.array([i for i, ps in enumerate(p_sym) if ps == s], dtype=np.intp)
-
-    # Probe atoms for microsecond rejection of false triangles before full element match
-    probe_tol2 = (tol * 2.5) ** 2
-    found: list[tuple[np.ndarray, np.ndarray, int, float]] = []
-
-    for a, b, c in triples:
-        tri_evals = 0
-        fq = _frame_from_triple(q_pos[a], q_pos[b], q_pos[c])
+    # 2. Proper 3D rotation + translation via rare-element anchor triangles
+    for a, b, c in _anchor_triples(q_pos, q_sym, anchors[:18], el_idx):
+        fq = _triple_frame(q_pos[a], q_pos[b], q_pos[c])
         if fq is None:
             continue
-        ia_all = el_indices.get(q_sym[a], np.empty(0, dtype=np.intp))
-        ib_all = el_indices.get(q_sym[b], np.empty(0, dtype=np.intp))
-        ic_all = el_indices.get(q_sym[c], np.empty(0, dtype=np.intp))
-        if ia_all.size == 0 or ib_all.size == 0 or ic_all.size == 0:
-            continue
-
+        ia_all, ib_all, ic_all = el_idx[q_sym[a]], el_idx[q_sym[b]], el_idx[q_sym[c]]
+        pa_all, pb_all, pc_all = p_pos[ia_all], p_pos[ib_all], p_pos[ic_all]
         dab = float(np.linalg.norm(q_pos[b] - q_pos[a]))
         dac = float(np.linalg.norm(q_pos[c] - q_pos[a]))
         dbc = float(np.linalg.norm(q_pos[c] - q_pos[b]))
-        pa_all, pb_all, pc_all = p_pos[ia_all], p_pos[ib_all], p_pos[ic_all]
+        tri_evals = 0
 
-        rem = [i for i in range(len(q_pos)) if i not in (a, b, c)]
-        probes = rem[:: max(1, len(rem) // 4)][:4]
-        probe_pos = q_pos[probes] if probes else None
-        probe_targets = [p_pos[el_indices[q_sym[i]]] for i in probes] if probes else []
-
-        # Chunk over ia_all to keep peak memory small even for 5,000+ atom structures
         for s0 in range(0, len(ia_all), 256):
-            if tri_evals >= max_tri_evals:
+            if tri_evals >= 4096:
                 break
             pa_chunk = pa_all[s0 : s0 + 256]
-            d_ab_mat = np.linalg.norm(pa_chunk[:, None, :] - pb_all[None, :, :], axis=2)
-            r_ab, c_ab = np.nonzero(np.abs(d_ab_mat - dab) <= tol)
+            ab_dist = np.linalg.norm(pa_chunk[:, None, :] - pb_all[None, :, :], axis=2)
+            r_ab, c_ab = np.nonzero(np.abs(ab_dist - dab) <= tol)
             if r_ab.size == 0:
                 continue
-            d_ac_mat = np.linalg.norm(pa_chunk[:, None, :] - pc_all[None, :, :], axis=2)
-            ac_mask = np.abs(d_ac_mat - dac) <= tol
-
+            ac_mask = np.abs(np.linalg.norm(pa_chunk[:, None, :] - pc_all[None, :, :], axis=2) - dac) <= tol
             for r_i, c_i in zip(r_ab.tolist(), c_ab.tolist(), strict=True):
-                if tri_evals >= max_tri_evals:
+                if tri_evals >= 4096:
                     break
+                ia_g, ib_g = int(ia_all[s0 + r_i]), int(ib_all[c_i])
                 cand_c = np.nonzero(ac_mask[r_i])[0]
-                if cand_c.size == 0:
+                if ia_g == ib_g or cand_c.size == 0:
                     continue
-                pa_v = pa_chunk[r_i]
-                pb_v = pb_all[c_i]
-                d_bc_sub = np.linalg.norm(pc_all[cand_c] - pb_v, axis=1)
-                good_c = cand_c[np.abs(d_bc_sub - dbc) <= tol]
-                ia_g = int(ia_all[s0 + r_i])
-                ib_g = int(ib_all[c_i])
-                if ia_g == ib_g:
-                    continue
-                for ci_loc in good_c.tolist():
-                    ic_g = int(ic_all[ci_loc])
-                    if ic_g in (ia_g, ib_g):
+                pa_v, pb_v = pa_chunk[r_i], pb_all[c_i]
+                bc_hit = np.abs(np.linalg.norm(pc_all[cand_c] - pb_v, axis=1) - dbc) <= tol
+                for ci_loc in cand_c[bc_hit].tolist():
+                    if int(ic_all[ci_loc]) in (ia_g, ib_g):
                         continue
                     tri_evals += 1
-                    fp = _frame_from_triple(pa_v, pb_v, pc_all[ci_loc])
+                    fp = _triple_frame(pa_v, pb_v, pc_all[ci_loc])
                     if fp is None:
                         continue
-                    rot = fp @ fq.T  # det == +1 guaranteed
-                    trans = pa_v - rot @ q_pos[a]
-
-                    if probe_pos is not None:
-                        mapped_p = probe_pos @ rot.T + trans
-                        hits = 0
-                        for m_pt, p_el_pts in zip(mapped_p, probe_targets, strict=True):
-                            if len(p_el_pts) and float(np.min(np.sum((p_el_pts - m_pt) ** 2, axis=1))) <= probe_tol2:
-                                hits += 1
-                        if hits < max(1, len(probes) // 2):
-                            continue
-
-                    qi, pi, _ = _match_points_by_element(q_pos @ rot.T + trans, q_sym, p_pos, p_sym, tol * 1.5)
+                    rot = fp @ fq.T
+                    qi, pi, _ = _match_points((q_pos - q_pos[a]) @ rot.T + pa_v, q_sym, p_pos, p_sym, tol * 1.5)
                     if len(qi) >= min_matched:
-                        # Final Kabsch refinement on all matched atoms (proper rotation, det == +1)
-                        qm, pm = q_pos[qi], p_pos[pi]
-                        qc, pc = qm.mean(axis=0), pm.mean(axis=0)
-                        rot_ref = kabsch_rotation(qm - qc, pm - pc)
-                        trans_ref = pc - rot_ref @ qc
-                        qi2, _, rmsd_ref = _match_points_by_element(
-                            q_pos @ rot_ref.T + trans_ref, q_sym, p_pos, p_sym, tol * 1.5
-                        )
-                        if len(qi2) >= min_matched and rmsd_ref <= tol * 1.5:
-                            found.append((rot_ref, trans_ref, len(qi2), rmsd_ref))
-        if found:
-            break
-
-    return _dedup_placements(found, q_pos)
+                        reg_r = RigidTransform.fit(q_pos[qi], p_pos[pi])
+                        qi2, _, rmsd_r = _match_points(reg_r.points(q_pos), q_sym, p_pos, p_sym, tol * 1.5)
+                        if len(qi2) >= min_matched and rmsd_r <= tol * 1.5:
+                            return reg_r, len(qi2), rmsd_r, "rotated"
+    return None
 
 
 def register_cube_to_source(
@@ -1136,111 +980,66 @@ def register_cube_to_source(
     *,
     allow_single_dummy: bool = False,
 ) -> CubeRegistration:
-    """Register a full, reordered, or partial volumetric cube onto *source_atoms*.
-
-    Handles:
-    - Exact ordered full match (zero-cost fast path, preserves collinear roll).
-    - Reordered full cubes or partial fragments (e.g. carved pocket + ligand NCI/MO cubes,
-      tolerating protonation / capping-H differences by matching heavy atoms first).
-    - In-place, pure-translation (recentered), and proper-rotation (``det R == +1``) fits.
-    - Detection of symmetry-equivalent orientations or duplicate sites.
-    """
+    """Register a full, reordered, or partial volumetric cube onto *source_atoms*."""
     n_cube, n_src = len(cube_atoms), len(source_atoms)
     identity = RigidTransform(np.eye(3, dtype=float), np.zeros(3, dtype=float), np.zeros(3, dtype=float))
     if n_cube == 0 or n_src == 0:
-        return CubeRegistration(identity, False, n_cube, n_cube, n_src, 0.0, "exact")
+        return CubeRegistration(identity, False, n_cube, n_cube, 0.0, "exact")
 
     c_sym = tuple(s for s, _ in cube_atoms)
     s_sym = tuple(s for s, _ in source_atoms)
     c_pos = np.array([p for _, p in cube_atoms], dtype=float)
     s_pos = np.array([p for _, p in source_atoms], dtype=float)
-    c_cent = c_pos.mean(axis=0)
 
-    # Fast path 1: same atom count and element order
+    # Fast path: same atom count and element order
     legacy_fit: tuple[RigidTransform, float] | None = None
     if n_cube == n_src and c_sym == s_sym:
         if np.allclose(c_pos, s_pos, atol=1e-6, rtol=0):
-            return CubeRegistration(identity, False, n_cube, n_cube, n_src, 0.0, "exact")
+            return CubeRegistration(identity, False, n_cube, n_cube, 0.0, "exact")
         reg = RigidTransform.fit(c_pos, s_pos)
         fit_rmsd = float(np.sqrt(np.mean(np.sum((reg.points(c_pos) - s_pos) ** 2, axis=1))))
         if fit_rmsd < 0.5:
-            return CubeRegistration(reg, False, n_cube, n_cube, n_src, fit_rmsd, "ordered_fit")
+            return CubeRegistration(reg, False, n_cube, n_cube, fit_rmsd, "ordered_fit")
         legacy_fit = (reg, fit_rmsd)
 
-    # Match heavy atoms first so protonation / link-H differences never break alignment
-    q_h_idx = [i for i, s in enumerate(c_sym) if s != "H"]
-    p_h_idx = [i for i, s in enumerate(s_sym) if s != "H"]
-    use_heavy = len(q_h_idx) >= 3 and len(p_h_idx) >= 3
-    q_pos = c_pos[q_h_idx] if use_heavy else c_pos
-    q_sym = tuple(c_sym[i] for i in q_h_idx) if use_heavy else c_sym
-    p_pos = s_pos[p_h_idx] if use_heavy else s_pos
-    p_sym = tuple(s_sym[i] for i in p_h_idx) if use_heavy else s_sym
-    min_matched = max(min(3, len(q_pos)), math.ceil(0.80 * len(q_pos)))
+    # Match heavy atoms first so missing PDB hydrogens / capping-H atoms never break alignment
+    qh = [i for i, s in enumerate(c_sym) if s != "H"]
+    ph = [i for i, s in enumerate(s_sym) if s != "H"]
+    use_heavy = len(qh) >= 3 and len(ph) >= 3
+    q_pos, q_sym = (c_pos[qh], tuple(c_sym[i] for i in qh)) if use_heavy else (c_pos, c_sym)
+    p_pos, p_sym = (s_pos[ph], tuple(s_sym[i] for i in ph)) if use_heavy else (s_pos, s_sym)
+    min_m = max(min(3, len(q_pos)), math.ceil(0.80 * len(q_pos)))
 
-    # Tier A: In-place subset match (R = I, t = 0) — zero rotational/symmetry ambiguity
+    # 1. In-place subset match (zero rotational ambiguity; guards collinear roll)
     for tol in (0.10, 0.25):
-        qi, pi, rmsd = _match_points_by_element(q_pos, q_sym, p_pos, p_sym, tol)
-        if len(qi) >= min_matched and rmsd <= tol:
-            max_d = float(np.max(np.linalg.norm(q_pos[qi] - p_pos[pi], axis=1)))
-            if max_d < 0.05 or len(qi) < 3:
-                return CubeRegistration(
-                    identity, True, len(qi), len(q_pos), len(p_pos), rmsd, "in_place", heavy_only=use_heavy
-                )
+        qi, pi, rmsd = _match_points(q_pos, q_sym, p_pos, p_sym, tol)
+        if len(qi) >= min_m and rmsd <= tol:
+            if float(np.max(np.linalg.norm(q_pos[qi] - p_pos[pi], axis=1))) < 0.05 or len(qi) < 3:
+                return CubeRegistration(identity, True, len(qi), len(q_pos), rmsd, "in_place", use_heavy)
             qm, pm = q_pos[qi], p_pos[pi]
-            qc, pc = qm.mean(axis=0), pm.mean(axis=0)
-            # Guard collinear matched subsets: Kabsch roll is undefined for rank-1 geometry, so translate only.
-            svals = np.linalg.svd(qm - qc, compute_uv=False)
-            rot = kabsch_rotation(qm - qc, pm - pc) if (len(svals) >= 2 and svals[1] > 0.3) else np.eye(3, dtype=float)
-            reg_t = RigidTransform(rot, qc, pc)
+            svals = np.linalg.svd(qm - qm.mean(axis=0), compute_uv=False)
+            reg_t = (
+                RigidTransform.fit(qm, pm)
+                if len(svals) >= 2 and svals[1] > 0.3
+                else RigidTransform(np.eye(3, dtype=float), qm.mean(axis=0), pm.mean(axis=0))
+            )
             rmsd_r = float(np.sqrt(np.mean(np.sum((reg_t.points(qm) - pm) ** 2, axis=1))))
-            return CubeRegistration(
-                reg_t, True, len(qi), len(q_pos), len(p_pos), rmsd_r, "in_place", heavy_only=use_heavy
-            )
+            return CubeRegistration(reg_t, True, len(qi), len(q_pos), rmsd_r, "in_place", use_heavy)
 
-    # Tier B: Pure translation (R = I, t = dt) — handles recentered cubes without spinning symmetric rings
-    for tol in (0.10, 0.25):
-        t_matches = _find_translated_matches(q_pos, q_sym, p_pos, p_sym, tol, min_matched)
-        if t_matches:
-            best_n, best_rmsd = t_matches[0][2], t_matches[0][3]
-            tied = [m for m in t_matches if m[2] == best_n and m[3] <= best_rmsd + 0.02]
-            best = min(tied, key=lambda m: float(np.linalg.norm(m[1])))
-            reg_t = RigidTransform(best[0], c_cent, c_cent + best[1])
-            return CubeRegistration(
-                reg_t, True, best[2], len(q_pos), len(p_pos), best[3], "translated", len(tied), heavy_only=use_heavy
-            )
-
-    # Tier C: Arbitrary proper 3D rotation + translation (det R == +1)
-    rot_sets: list[tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...], int, bool]] = [
-        (q_pos, q_sym, p_pos, p_sym, min_matched, use_heavy)
-    ]
-    # If heavy atoms were collinear (e.g. CH3-CN), retry with all atoms so H's can resolve roll
+    # 2. Pure translation or proper 3D rotation (retry all atoms if heavy core was collinear)
+    sets = [(q_pos, q_sym, p_pos, p_sym, min_m, use_heavy)]
     if use_heavy and len(c_pos) > len(q_pos):
-        rot_sets.append((c_pos, c_sym, s_pos, s_sym, max(3, math.ceil(0.80 * len(c_pos))), False))
-
-    for qp, qs, pp, ps, req, is_heavy in rot_sets:
-        if len(qp) < 3:
-            continue
+        sets.append((c_pos, c_sym, s_pos, s_sym, max(3, math.ceil(0.80 * len(c_pos))), False))
+    for qp, qs, pp, ps, req, is_heavy in sets:
         for tol in (0.12, 0.25):
-            r_matches = _find_rotated_matches(qp, qs, pp, ps, tol, req)
-            if r_matches:
-                best_n, best_rmsd = r_matches[0][2], r_matches[0][3]
-                tied = [m for m in r_matches if m[2] == best_n and m[3] <= best_rmsd + 0.02]
-                # Break ties deterministically: smallest rotation angle (max trace), then smallest shift
-                best = min(tied, key=lambda m: (-float(np.trace(m[0])), float(np.linalg.norm(m[1]))))
-                rot, trans, n_m, rmsd = best
-                reg_t = RigidTransform(rot, c_cent, c_cent @ rot.T + trans)
-                return CubeRegistration(
-                    reg_t, True, n_m, len(qp), len(pp), rmsd, "rotated", len(tied), heavy_only=is_heavy
-                )
+            hit = _find_rigid_match(qp, qs, pp, ps, tol, req)
+            if hit is not None:
+                return CubeRegistration(hit[0], True, hit[1], len(qp), hit[2], hit[3], is_heavy)
 
-    # Legacy fallback for same-size ordered external cubes that weren't geometrically congruent
     if legacy_fit is not None:
-        return CubeRegistration(legacy_fit[0], False, n_cube, n_cube, n_src, legacy_fit[1], "ordered_fit")
-
-    # Protein volumetric grids sometimes carry a single placeholder dummy atom in the PDB frame
+        return CubeRegistration(legacy_fit[0], False, n_cube, n_cube, legacy_fit[1], "ordered_fit")
     if allow_single_dummy and n_cube == 1:
-        return CubeRegistration(identity, True, 0, 1, n_src, 0.0, "source_frame")
-
+        return CubeRegistration(identity, True, 0, 1, 0.0, "source_frame")
     msg = (
         f"Could not align volumetric cube ({n_cube} atoms) onto molecular source ({n_src} atoms); "
         "ensure the cube matches the full structure or a rigid fragment of it"

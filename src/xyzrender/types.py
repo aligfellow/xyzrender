@@ -214,44 +214,25 @@ def _resolve_cube_pose(
 
     reg = register_cube_to_source(cube.atoms, source_atoms, allow_single_dummy=allow_single_dummy)
     if reg.is_partial:
-        sym_note = (
-            f"; {reg.n_symmetric} symmetry-equivalent placements found"
-            " — check orientation if cube field breaks symmetry"
-            if reg.n_symmetric > 1
-            else ""
-        )
         if reg.mode == "source_frame":
             logger.warning(
-                "Partial cube (1 unmatched placeholder atom vs %d source atoms) — assuming source coordinate frame",
-                len(source_atoms),
-            )
-        elif len(cube.atoms) != len(source_atoms):
-            mode_label = {
-                "in_place": "matched in source frame",
-                "translated": "translated to source frame",
-                "rotated": "rotated/translated to source frame",
-            }.get(reg.mode, reg.mode)
-            unit = "heavy atoms" if reg.heavy_only else "atoms"
-            logger.warning(
-                "Partial cube (%d/%d atoms; %d/%d %s matched, %s, RMSD %.3f Å%s) — aligned onto full geometry",
-                len(cube.atoms),
-                len(source_atoms),
-                reg.n_matched,
-                reg.n_cube,
-                unit,
-                mode_label,
-                reg.rmsd,
-                sym_note,
+                "Partial cube (1 placeholder atom vs %d source atoms) — assuming source frame", len(source_atoms)
             )
         else:
+            prefix = (
+                f"Partial cube ({len(cube.atoms)}/{len(source_atoms)} atoms; "
+                if len(cube.atoms) != len(source_atoms)
+                else "Reordered cube ("
+            )
+            unit = "heavy atoms" if reg.heavy_only else "atoms"
             logger.warning(
-                "Cube atom order differs from structure (%d/%d matched, %s, RMSD %.3f Å%s)"
-                " — aligned onto full geometry",
+                "%s%d/%d %s matched, %s, RMSD %.3f Å) — aligned onto full geometry",
+                prefix,
                 reg.n_matched,
-                reg.n_cube,
+                reg.n_query,
+                unit,
                 reg.mode,
                 reg.rmsd,
-                sym_note,
             )
 
     pose = reg.transform.then(base_pose)
