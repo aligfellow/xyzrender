@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "xyzrender": {
+      "command": "/home/iribarri/software/xyzrender/.venv/bin/python",
+      "args": ["-m", "xyzrender.mcp"]
+    }
+  }
+}
