@@ -163,13 +163,25 @@ def _load_cube_input(
     return parse_cube(str(arg))
 
 
-def cube_supplies_density(cube: object, cube_map: object, esp: object, nci_surf: object) -> bool:
-    """Return True when ``cube=`` supplies the density grid for ``esp=`` or single-cube ``nci_surf=``."""
+def cube_supplies_density(
+    cube: object,
+    cube_map: object,
+    esp: object,
+    nci_surf: object,
+    *,
+    mo: bool = False,
+    dens: bool = False,
+) -> bool:
+    """Return True when ``cube=`` supplies the primary grid for ``mo``/``dens``/``esp``/``nci_surf``."""
     return (
         cube is not None
         and cube is not False
         and cube_map is None
-        and (esp is not None or (nci_surf is not None and not isinstance(nci_surf, tuple)))
+        and (
+            (cube is not True and (mo or dens))
+            or esp is not None
+            or (nci_surf is not None and not isinstance(nci_surf, tuple))
+        )
     )
 
 
@@ -202,7 +214,7 @@ def resolve_cube_surface(
 
     has_esp = esp is not None
     has_nci = nci_surf is not None
-    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci_surf)
+    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci_surf, mo=mo, dens=dens)
     has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
     if has_cube:
         cols = normalize_cube_color(overrides.cube_color)
