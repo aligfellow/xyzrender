@@ -186,30 +186,77 @@ class SourceFrame:
         return replace(self, nodes=tuple((node_map[node], row) for node, row in self.nodes if node in node_map))
 
     def volume_pose(self, cube: CubeData) -> RigidTransform:
-        """Register an attached volume to the source, then use the known pose.
+        """Register an attached volume to the source, then compose with the known pose.
 
-        An external source frame uses the legacy best fit once at this
-        explicit attachment boundary; it need not be exactly congruent.
-        A volume already in the source frame needs no fit, including for
-        single atoms and collinear structures whose roll cannot be inferred.
-        Returned centers use the full cube atom centroid for surface bounds.
+        Supports exact ordered cubes, reordered cubes, and partial-fragment cubes
+        (in-place, recentered, or rigidly rotated), emitting a warning whenever a
+        partial or reordered alignment is used.
         """
         if not self.volume_compatible:
             raise ValueError("Source-volume pose was invalidated by non-rigid physical preparation")
-        if len(cube.atoms) == 0:
-            source = np.array([position for _, position in self.atoms], dtype=float)
-            centroid = source.mean(axis=0) if len(source) > 0 else np.zeros(3)
-            return RigidTransform(self.pose.rotation, centroid, self.pose.points(centroid))
-        if len(cube.atoms) != len(self.atoms) or any(a[0] != b[0] for a, b in zip(cube.atoms, self.atoms, strict=True)):
-            raise ValueError("Surface volume and molecular source must have matching atom identities and order")
-        original = np.array([position for _, position in cube.atoms], dtype=float)
-        source = np.array([position for _, position in self.atoms], dtype=float)
-        pose = self.pose
-        if not np.allclose(original, source, atol=1e-6, rtol=0):
-            registration = RigidTransform.fit(original, source)
-            pose = registration.then(pose)
-        centroid = original.mean(axis=0)
-        return RigidTransform(pose.rotation, centroid, pose.points(centroid))
+        return _resolve_cube_pose(cube, self.atoms, self.pose)
+
+
+def _resolve_cube_pose(
+    cube: CubeData,
+    source_atoms: tuple[tuple[str, tuple[float, float, float]], ...] | list[tuple[str, tuple[float, float, float]]],
+    base_pose: RigidTransform,
+    *,
+    allow_single_dummy: bool = False,
+) -> RigidTransform:
+    """Register *cube* onto *source_atoms*, log partial/reordered warnings, and apply *base_pose*."""
+    from xyzrender.align import register_cube_to_source
+
+    if len(cube.atoms) == 0:
+        source = np.array([position for _, position in source_atoms], dtype=float)
+        centroid = source.mean(axis=0) if len(source) > 0 else np.zeros(3, dtype=float)
+        return RigidTransform(base_pose.rotation, centroid, base_pose.points(centroid))
+
+    reg = register_cube_to_source(cube.atoms, source_atoms, allow_single_dummy=allow_single_dummy)
+    if reg.is_partial:
+        sym_note = (
+            f"; {reg.n_symmetric} symmetry-equivalent placements found"
+            " — check orientation if cube field breaks symmetry"
+            if reg.n_symmetric > 1
+            else ""
+        )
+        if reg.mode == "source_frame":
+            logger.warning(
+                "Partial cube (1 unmatched placeholder atom vs %d source atoms) — assuming source coordinate frame",
+                len(source_atoms),
+            )
+        elif len(cube.atoms) != len(source_atoms):
+            mode_label = {
+                "in_place": "matched in source frame",
+                "translated": "translated to source frame",
+                "rotated": "rotated/translated to source frame",
+            }.get(reg.mode, reg.mode)
+            unit = "heavy atoms" if reg.heavy_only else "atoms"
+            logger.warning(
+                "Partial cube (%d/%d atoms; %d/%d %s matched, %s, RMSD %.3f Å%s) — aligned onto full geometry",
+                len(cube.atoms),
+                len(source_atoms),
+                reg.n_matched,
+                reg.n_cube,
+                unit,
+                mode_label,
+                reg.rmsd,
+                sym_note,
+            )
+        else:
+            logger.warning(
+                "Cube atom order differs from structure (%d/%d matched, %s, RMSD %.3f Å%s)"
+                " — aligned onto full geometry",
+                reg.n_matched,
+                reg.n_cube,
+                reg.mode,
+                reg.rmsd,
+                sym_note,
+            )
+
+    pose = reg.transform.then(base_pose)
+    centroid = np.array([position for _, position in cube.atoms], dtype=float).mean(axis=0)
+    return RigidTransform(pose.rotation, centroid, pose.points(centroid))
 
 
 logger = logging.getLogger(__name__)
@@ -365,9 +412,11 @@ class Molecule:
     def _surface_pose(self, cube: CubeData) -> RigidTransform:
         """Register an attached volume against the trusted physical source."""
         if self.protein is not None:
-            return self.protein_pose or RigidTransform(
+            base_pose = self.protein_pose or RigidTransform(
                 np.eye(3, dtype=float), np.zeros(3, dtype=float), np.zeros(3, dtype=float)
             )
+            source_atoms, _ = self.protein.all_atoms_and_bonds(pose=None)
+            return _resolve_cube_pose(cube, source_atoms, base_pose, allow_single_dummy=True)
         return self._source().volume_pose(cube)
 
     def orient(

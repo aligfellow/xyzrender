@@ -1767,7 +1767,8 @@ def test_generic_cube_and_cube_map_base_layer(tmp_path, inline_gif):
     assert out_gif.stat().st_size > 500
 
     bad_renders: list[tuple[dict[str, Any], str]] = [
-        ({"cube": bin_cube, "dens": True}, "mutually exclusive"),
+        ({"cube": True, "dens": True}, "mutually exclusive"),
+        ({"mo": True, "dens": True}, "mutually exclusive"),
         ({"cube": bin_cube, "cube_map": prop_cube, "esp": prop_path}, "mutually exclusive"),
         ({"cube": bin_cube, "cube_map": prop_cube, "cube_color": ("teal", "coral")}, "cmap-palette"),
         ({"cube": bin_cube, "cube_color": "viridis"}, "cmap-palette"),
@@ -1968,3 +1969,123 @@ def test_raycast_boundary_halo_keeps_silhouette_max_val_continuous():
     # Tiny 2x2x2 boundary edge case must not fail
     tiny = make_cube(np.full((2, 2, 2), 0.1, dtype=np.float32), step=0.5, atoms=())
     assert raycast_cube_isosurface(tiny, iso, None, None, None, res=32) is not None
+
+
+def test_partial_and_reordered_cube_registration(caffeine, caffeine_homo_cube, caplog):
+    """Partial/reordered cubes align across order, capping-H, translation, rotation, and symmetry."""
+    from xyzrender.align import register_cube_to_source
+
+    src: list[tuple[str, tuple[float, float, float]]] = [
+        (d["symbol"], (float(d["position"][0]), float(d["position"][1]), float(d["position"][2])))
+        for _, d in caffeine.graph.nodes(data=True)
+    ]
+    rng = np.random.default_rng(11)
+
+    # 1. Partial fragment (shuffled + extra link-H atoms): in-place, translated, and 3D-rotated
+    heavy_idx = [i for i, (s, _) in enumerate(src) if s != "H"]
+    sub_idx = rng.permutation(heavy_idx[:8]).tolist()
+    frag = [src[i] for i in sub_idx] + [("H", (9.0, 9.0, 9.0)), ("H", (-9.0, -9.0, -9.0))]
+
+    reg_in = register_cube_to_source(frag, src)
+    assert reg_in.is_partial
+    assert reg_in.mode == "in_place"
+    assert reg_in.n_matched == 8
+    assert reg_in.rmsd < 1e-6
+
+    def _pt3(arr: np.ndarray) -> tuple[float, float, float]:
+        return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+    shift = np.array([12.5, -7.2, 4.1])
+    frag_t = [(s, _pt3(np.array(p) + shift)) for s, p in frag]
+    reg_t = register_cube_to_source(frag_t, src)
+    assert reg_t.mode == "translated"
+    assert reg_t.rmsd < 1e-6
+    np.testing.assert_allclose(reg_t.transform.points(np.array(frag_t[0][1])), frag[0][1], atol=1e-6)
+
+    ax, ay, az = np.deg2rad([38.0, -71.0, 124.0])
+    rx = np.array([[1, 0, 0], [0, math.cos(ax), -math.sin(ax)], [0, math.sin(ax), math.cos(ax)]])
+    ry = np.array([[math.cos(ay), 0, math.sin(ay)], [0, 1, 0], [-math.sin(ay), 0, math.cos(ay)]])
+    rz = np.array([[math.cos(az), -math.sin(az), 0], [math.sin(az), math.cos(az), 0], [0, 0, 1]])
+    r_mat = rz @ ry @ rx
+    frag_r = [(s, _pt3(np.array(p) @ r_mat.T + shift)) for s, p in frag]
+    reg_r = register_cube_to_source(frag_r, src)
+    assert reg_r.mode == "rotated"
+    assert reg_r.rmsd < 1e-5
+    np.testing.assert_allclose(np.linalg.det(reg_r.transform.rotation), 1.0, atol=1e-6)
+    for orig_atom, rot_atom in zip(frag[:8], frag_r[:8], strict=True):
+        np.testing.assert_allclose(reg_r.transform.points(np.array(rot_atom[1])), orig_atom[1], atol=1e-5)
+
+    # 2. Full-size cube with scrambled atom order aligns without crashing
+    reordered = [src[i] for i in rng.permutation(len(src))]
+    reg_ord = register_cube_to_source(reordered, src)
+    assert reg_ord.is_partial
+    assert reg_ord.rmsd < 1e-6
+
+    # 3. Chiral mirror-inverted fragment MUST NOT align with improper reflection
+    chiral_src = [
+        ("C", (0.0, 0.0, 0.0)),
+        ("N", (1.5, 0.0, 0.0)),
+        ("O", (0.0, 1.6, 0.0)),
+        ("S", (0.0, 0.0, 1.9)),
+        ("F", (1.5, 1.6, 1.9)),
+    ]
+    mirrored = [(s, (-p[0], p[1], p[2])) for s, p in chiral_src[:4]]
+    with pytest.raises(ValueError, match="Could not align volumetric cube"):
+        register_cube_to_source(mirrored, chiral_src)
+
+    # 4. Symmetry ambiguity is detected (rotated regular benzene ring has 12 proper D6 orientations)
+    ang = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)
+    ring = [("C", (1.4 * math.cos(t), 1.4 * math.sin(t), 0.0)) for t in ang]
+    ring_rot = [(s, _pt3(np.array(p) @ r_mat.T + shift)) for s, p in ring]
+    reg_sym = register_cube_to_source(ring_rot, [*ring, ("O", (5.0, 0.0, 0.0))])
+    assert reg_sym.n_symmetric == 12
+
+    # 5. Unrelated cube raises cleanly; shifted collinear fragment preserves identity roll;
+    #    rare-element capping atom does not break translated matching
+    with pytest.raises(ValueError, match="Could not align volumetric cube"):
+        register_cube_to_source([("P", (0.0, 0.0, 0.0)), ("P", (2.0, 0.0, 0.0)), ("P", (0.0, 2.0, 0.0))], src)
+
+    col_src = [("C", (0.0, 0.0, 0.0)), ("O", (1.2, 0.0, 0.0)), ("O", (-1.2, 0.0, 0.0)), ("N", (0.0, 4.0, 0.0))]
+    col_frag = [(s, (p[0] + 0.08, p[1], p[2])) for s, p in col_src[:3]]
+    reg_col = register_cube_to_source(col_frag, col_src)
+    assert reg_col.mode == "in_place"
+    np.testing.assert_allclose(reg_col.transform.rotation, np.eye(3), atol=1e-8)
+
+    cap_t = [*frag_t, ("S", _pt3(np.array([5.0, 5.0, 5.0]) + shift))]
+    reg_cap_t = register_cube_to_source(cap_t, src)
+    assert reg_cap_t.mode == "translated"
+    assert reg_cap_t.n_matched == 8
+
+    # 6. End-to-end: cube= supplies volume for mo=True / dens=True on a plain XYZ + partial-cube warning
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="xyzrender.types"):
+        svg_mo = str(xr.render(caffeine, cube=caffeine_homo_cube, mo=True, orient=False, canvas_size=200))
+    assert "<path" in svg_mo
+
+    # Partial rotated MO cube on caffeine logs warning and renders cleanly
+    partial_mo = CubeData(
+        atoms=frag_r,
+        origin=(caffeine_homo_cube.origin * BOHR_TO_ANG @ r_mat.T + shift) / BOHR_TO_ANG,
+        steps=caffeine_homo_cube.steps @ r_mat.T,
+        grid_shape=caffeine_homo_cube.grid_shape,
+        grid_data=caffeine_homo_cube.grid_data,
+        mo_index=caffeine_homo_cube.mo_index,
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="xyzrender.types"):
+        svg_part = str(xr.render(caffeine, cube=partial_mo, mo=True, orient=False, canvas_size=200))
+    assert "<path" in svg_part
+    assert any("Partial cube" in rec.message for rec in caplog.records)
+
+    # Partial rotated cube on a real protein (7rpz.pdb) aligns and warns cleanly
+    prot = xr.load(STRUCTURES / "7rpz.pdb")
+    assert prot.protein is not None
+    p_atoms, _ = prot.protein.all_atoms_and_bonds(pose=None)
+    p_sub = [p_atoms[i] for i in rng.permutation(20)]
+    p_rot = [(s, _pt3(np.array(p) @ r_mat.T + shift)) for s, p in p_sub]
+    prot_cube = make_cube(np.zeros((2, 2, 2), dtype=np.float32), atoms=p_rot)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="xyzrender.types"):
+        pose = prot._surface_pose(prot_cube)
+    assert any("Partial cube" in rec.message for rec in caplog.records)
+    np.testing.assert_allclose(pose.points(np.array(p_rot[0][1])), p_sub[0][1], atol=1e-4)

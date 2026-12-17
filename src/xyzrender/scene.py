@@ -195,7 +195,9 @@ class SurfaceOptions:
         """Return True when a generic ``cube``/``cube_map`` surface (not ESP/NCI density) is active."""
         from xyzrender.surfaces import cube_supplies_density
 
-        supplies_dens = cube_supplies_density(self.cube, self.cube_map, self.esp, self.nci_surf)
+        supplies_dens = cube_supplies_density(
+            self.cube, self.cube_map, self.esp, self.nci_surf, mo=self.mo, dens=self.dens
+        )
         return ((self.cube is not None and self.cube is not False) or self.cube_map is not None) and not supplies_dens
 
     def active_cube_modes(self) -> tuple[str, ...]:
