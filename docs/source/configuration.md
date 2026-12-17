@@ -76,7 +76,7 @@ Create a JSON file with any keys you want to override. Everything else falls bac
 xyzrender caffeine.xyz --config my_style.json
 ```
 
-The most commonly overridden keys are below. The full set of fields lives on `RenderConfig` in [`src/xyzrender/types.py`](https://github.com/aligfellow/xyzrender/blob/main/src/xyzrender/types.py) (also rendered in the [Types reference](api/types.rst)) — anything documented there is a valid preset key, including `radius_scale`, `atom_opacity`, `vdw_interlocking`, `atom_interlocking`, `vdw_outline_width`, `vdw_h_scale`, `h_scale`, `mo_outline_width`, `mo_outline_color`, `surface_style`, `skeletal_style`, `skeletal_label_color`, `cell_color`, `cell_line_width`, `axis_colors`, `axis_width_scale`, `highlight_colors`, `hull_colors`, `hull_edge_width_ratio`, `vector_scale`, `vector_color`, `dof_strength`, `glow_strength`, …
+The most commonly overridden keys are below. The full set of fields lives on `RenderConfig` in [`src/xyzrender/types.py`](https://github.com/aligfellow/xyzrender/blob/main/src/xyzrender/types.py) (also rendered in the [Types reference](api/types.rst)) — anything documented there is a valid preset key, including `radius_scale`, `atom_opacity`, `vdw_interlocking`, `atom_interlocking`, `vdw_outline_width`, `vdw_h_scale`, `h_scale`, `surface_outline_width`, `surface_outline_color`, `surface_style`, `skeletal_style`, `skeletal_label_color`, `cell_color`, `cell_line_width`, `axis_colors`, `axis_width_scale`, `highlight_colors`, `hull_colors`, `hull_edge_width_ratio`, `vector_scale`, `vector_color`, `dof_strength`, `glow_strength`, …
 
 ```json
 {
@@ -105,13 +105,16 @@ The most commonly overridden keys are below. The full set of fields lives on `Re
   "vdw_outline_width": 0,
   "h_scale": 0.6,
   "vdw_h_scale": 0.7,
-  "surface_opacity": 1.0,
-  "surface_style": "solid",
+  "surface_opacity": null,
+  "surface_style": "banded",
+  "surface_bands": null,
+  "surface_gradient_strength": 1.25,
+  "surface_outline_width": 0.0,
+  "surface_outline_color": "#000000",
   "mo_pos_color": "steelblue",
   "mo_neg_color": "maroon",
-  "mo_outline_width": 0,
-  "mo_outline_color": "#000000",
-  "nci_mode": "avg",
+  "nci_mode": "mapped",
+  "nci_opacity": 0.9,
   "dens_iso": 0.001,
   "dens_color": "steelblue",
   "label_font_size": 30,
@@ -160,7 +163,7 @@ The `regions` key defines per-atom-group style overrides. Keys are atom selector
 }
 ```
 
-Surface-related keys (`mo_pos_color`, `mo_neg_color`, `dens_iso`, `dens_color`) are only used when `--mo`, `--dens`, or `--esp` is active.
+Surface-related keys (`mo_pos_color`, `mo_neg_color`, `dens_iso`, `dens_color`, `nci_mode`, `nci_opacity`, `surf_*`, `void_*`) set wrapper defaults when the corresponding surface mode (`--mo`, `--dens`, `--esp`, `--nci-surf`, `--surf`, `--void`) is active.
 
 ## Building a custom preset
 
@@ -243,7 +246,7 @@ If you find yourself repeating the same `--config + flag` combination across man
 
    Mode defaults are fallbacks for fresh definitions: normal modes and ensembles
    show hydrogens unless the definition or explicit hydrogen flags say otherwise;
-   MO surfaces default to opacity `0.6` unless the definition or `opacity=` sets
+   MO surfaces default to opacity `0.7` unless the definition or `opacity=` sets
    it. A typed config keeps its hydrogen visibility and surface opacity on
    omission. `no_hy=True` wins over `hy`; manually marked TS/NCI hydrogens retain
    their existing visibility exception. An omitted `orient` preserves the base's
@@ -271,7 +274,7 @@ If you find yourself repeating the same `--config + flag` combination across man
    ```python
    cfg = build_config("./my_style.json")
    cfg.surface_style = "mesh"
-   cfg.mo_outline_width = 5.0
+   cfg.surface_outline_width = 2.0
    cfg.overlay.color = "teal"
    render(mol, config=cfg)
    ```

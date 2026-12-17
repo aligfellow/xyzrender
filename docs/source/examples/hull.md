@@ -154,8 +154,9 @@ xyzrender MOF-5.xyz --pore --no-cell -o mof5_pore.svg
 # Faces + pore sphere:
 xyzrender MOF-5.xyz --hull faces --pore --no-cell -o mof5_faces_pore.svg
 
-# Customise pore sphere:
+# Customise pore sphere (spheres also share --surface-style, --surface-bands & --surface-gradient-strength):
 xyzrender MOF-5.xyz --pore --pore-color coral --pore-opacity 0.3 -o mof5_pore_custom.svg
+xyzrender MOF-5.xyz --pore --surface-style flat --no-cell -o mof5_pore_flat.svg
 
 # Animated rotation with faces + pore:
 xyzrender MOF-5.xyz --hull faces --pore --no-cell --gif-rot
@@ -183,7 +184,7 @@ render_gif(mol, hull="faces", pore=True, no_cell=True, gif_rot="y", output="mof5
 | Option | Description |
 |--------|-------------|
 | `pore` | Enable pore sphere detection and rendering |
-| `pore_color` | Pore sphere colour (default: `"#f0d060"` warm yellow) |
+| `pore_color` | Pore sphere colour (default: `"darkgoldenrod"`) |
 | `pore_opacity` | Pore sphere opacity (default: 0.5) |
 | `face_planarity` | SVD planarity tolerance for 3D face filtering (default: 0.25) |
 | `ring_min_size` / `ring_max_size` | Ring size range for face/pore detection |

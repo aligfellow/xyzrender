@@ -44,7 +44,9 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
-    from xyzrender.types import VectorArrow
+    from xyzrender.cube import CubeData
+    from xyzrender.mol_surface import CavityVolume3D
+    from xyzrender.types import VectorArrow, VoidParams
 
 from xyzrender.config import SurfaceOverrides, load_config
 from xyzrender.readers import (
@@ -88,6 +90,7 @@ __all__ = [
     "GIFResult",
     "Molecule",
     "SVGResult",
+    "compute_void",
     "load",
     "measure",
     "orient",
@@ -166,6 +169,44 @@ def _admit_overlay_mol(
 # ---------------------------------------------------------------------------
 # Public API functions
 # ---------------------------------------------------------------------------
+
+
+def _warn_ignored_surface_params(
+    *,
+    has_cube_any: bool,
+    cube_color: object,
+    has_nci: bool,
+    nci_mode: str | None,
+    nci_cutoff: float | None,
+    hull: object,
+    hull_color: object,
+    hull_opacity: float | None,
+    hull_edge: bool | None,
+    has_surf: bool,
+    surf_color: str | None,
+    surf_probe: float | None,
+    surf_layer: str | None,
+    surf_opacity: float | None,
+    has_void: bool,
+    void_color: str | None,
+    void_probe: float | None,
+    void_opacity: float | None,
+) -> None:
+    """Emit consistent warnings when surface-specific kwargs are passed without their parent surface."""
+    if not has_cube_any and cube_color is not None:
+        logger.warning("cube_color ignored (no cube surface active)")
+    if not has_nci and nci_mode is not None:
+        logger.warning("nci_mode ignored (no NCI surface)")
+    if not has_nci and nci_cutoff is not None:
+        logger.warning("nci_cutoff ignored (no NCI surface)")
+    if hull is None and (hull_color is not None or hull_opacity is not None or hull_edge is not None):
+        logger.warning("hull params ignored (hull not active)")
+    if not has_surf and (
+        surf_color is not None or surf_probe is not None or surf_layer is not None or surf_opacity is not None
+    ):
+        logger.warning("surf params ignored (surf not active)")
+    if not has_void and (void_color is not None or void_probe is not None or void_opacity is not None):
+        logger.warning("void params ignored (void not active)")
 
 
 def _needs_ts_detection(
@@ -794,6 +835,68 @@ def measure(
     return _measure_graph(graph, modes)
 
 
+def compute_void(
+    molecule: str | os.PathLike | Molecule,
+    *,
+    atoms: str | list[int] | None = None,
+    probe: float | None = None,
+    probe_out: float | None = None,
+    trim: float | None = None,
+    min_volume: float = 4.0,
+    grid_n: int = 48,
+    smooth_sigma: float = 0.7,
+) -> CavityVolume3D | None:
+    """Compute enclosed 3D cavity volume and SDF without rendering.
+
+    Parameters
+    ----------
+    molecule:
+        A :class:`Molecule` or path to a structure file (loaded with ``quick=True``).
+    atoms:
+        Optional 1-indexed atom selector (e.g. ``"1-60"`` or ``[1, 2, ...]``) for the
+        host framework. ``None`` uses all real atoms.
+    probe:
+        Inner rolling-ball probe radius in Å. ``None`` (default) auto-sizes to
+        each cavity.
+    probe_out:
+        Optional outer window-sealing probe radius in Å (e.g.
+        ``probe=1.4, probe_out=4.0``). ``None`` (default) auto-sizes from each
+        cavity's exact minimax escape bottleneck.
+    trim:
+        Optional frontier trim distance at open windows in Å. ``None`` auto-scales.
+    min_volume:
+        Minimum reported (post-smoothing) cavity volume in Å³ (default ``4.0``).
+        Cavities whose final smoothed volume falls below this threshold are discarded.
+    grid_n:
+        Base voxel resolution along the longest axis (default ``48``).
+    smooth_sigma:
+        Gaussian SDF smoothing sigma in voxels (default ``0.7``).
+
+    Returns
+    -------
+    CavityVolume3D | None
+        Cavity descriptor carrying ``approx_volume``, ``r_max``, ``n_cavities``,
+        ``voxels_3d``, ``spacing``, and ``cube`` — or ``None`` if no enclosed cavity
+        is found.
+    """
+    from xyzrender.mol_surface import compute_cavity_volume
+    from xyzrender.surfaces import resolve_surface_nodes, surface_atom_arrays
+
+    graph = molecule.graph if isinstance(molecule, Molecule) else load(molecule, quick=True).graph
+    indices = resolve_surface_nodes(atoms, graph, what="void") if atoms is not None else None
+    _, pos, rad = surface_atom_arrays(graph, indices)
+    return compute_cavity_volume(
+        pos,
+        rad,
+        probe_radius=probe,
+        probe_out=probe_out,
+        trim=trim,
+        min_volume=min_volume,
+        grid_n=grid_n,
+        smooth_sigma=smooth_sigma,
+    )
+
+
 def render(
     molecule: str | os.PathLike | Molecule,
     *,
@@ -840,6 +943,7 @@ def render(
     no_hy: bool = False,
     bo: bool | None = None,
     orient: bool | None = None,
+    rot: str | Sequence[str] | None = None,
     ref: str | os.PathLike | None = None,
     # --- Atom filtering ---
     only: _AtomSelector | list[_AtomSelector] | None = None,
@@ -884,22 +988,30 @@ def render(
     # --- Surface opacity ---
     opacity: float | None = None,
     # --- Surfaces ---
+    cube: bool | str | os.PathLike | CubeData | None = None,
+    cube_map: str | os.PathLike | CubeData | None = None,
+    cube_color: str | Sequence[str] | None = None,
     mo: bool = False,
     dens: bool = False,
-    esp: str | os.PathLike | None = None,
-    nci: str | os.PathLike | None = None,
+    esp: str | os.PathLike | CubeData | None = None,
+    nci: str | os.PathLike | CubeData | None = None,
     iso: float | None = None,
-    mo_pos_color: str | None = None,
-    mo_neg_color: str | None = None,
-    mo_blur: float | None = None,
-    mo_upsample: int | None = None,
-    mo_outline_width: float | None = None,
-    mo_outline_color: str | None = None,
-    flat_mo: bool | None = None,
-    dens_color: str | None = None,
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
     surface_style: str | None = None,
+    surface_bands: int | None = None,
+    surface_gradient_strength: float | None = None,
+    surface_outline_width: float | None = None,
+    surface_outline_color: str | None = None,
+    surf: bool | str | list[int] | None = None,
+    surf_color: str | None = None,
+    surf_probe: float | None = None,
+    surf_layer: str | None = None,
+    surf_opacity: float | None = None,
+    void: bool | str | list[int] | VoidParams | None = None,
+    void_color: str | None = None,
+    void_probe: float | None = None,
+    void_opacity: float | None = None,
     # --- Convex hull ---
     hull: bool | str | list[int] | list[list[int]] | None = None,
     hull_color: str | list[str] | None = None,
@@ -1122,9 +1234,16 @@ def render(
     converter = _output_converter(output_path) if output_path is not None else None
     mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
 
+    has_cube = (cube is not None and cube is not False) or cube_map is not None
     active_surfaces = tuple(
         name
-        for name, active in (("mo", mo), ("dens", dens), ("esp", esp is not None), ("nci", nci is not None))
+        for name, active in (
+            ("cube", has_cube),
+            ("mo", mo),
+            ("dens", dens),
+            ("esp", esp is not None),
+            ("nci", nci is not None),
+        )
         if active
     )
     cfg = _prepare_source_style(
@@ -1145,8 +1264,6 @@ def render(
         bond_color=bond_color,
         bond_outline_color=bond_outline_color,
         bond_outline_width=bond_outline_width,
-        mo_outline_color=mo_outline_color,
-        mo_outline_width=mo_outline_width,
         ts_element=ts_element,
         ts_dash=ts_dash,
         ts_width=ts_width,
@@ -1192,8 +1309,18 @@ def render(
         glow_strength=glow_strength,
         radius_scale=radius_scale,
         surface_style=surface_style,
+        surface_bands=surface_bands,
+        surface_gradient_strength=surface_gradient_strength,
+        surface_outline_width=surface_outline_width,
+        surface_outline_color=surface_outline_color,
+        surf_color=surf_color,
+        surf_probe=surf_probe,
+        surf_layer=surf_layer,
+        surf_opacity=surf_opacity,
+        void_color=void_color,
+        void_probe=void_probe,
+        void_opacity=void_opacity,
         haptic=haptic,
-        mo=mo,
         hy=hy,
         no_hy=no_hy,
         bo=bo,
@@ -1221,6 +1348,7 @@ def render(
         stereo_style=stereo_style,
         surface_active=has_surface,
         mo=mo,
+        rot=rot,
         hide_metals=hide_metals,
         cell=CellOptions(
             no_cell=no_cell,
@@ -1253,29 +1381,40 @@ def render(
     )
 
     # --- Warn about ignored surface-specific params ---
-    if not mo and (mo_pos_color or mo_neg_color or mo_blur is not None or mo_upsample is not None or flat_mo):
-        logger.warning("MO-specific params ignored (mo not active)")
-    if not dens and dens_color is not None:
-        logger.warning("dens_color ignored (dens not active)")
-    if nci is None and nci_mode is not None:
-        logger.warning("nci_mode ignored (no NCI surface)")
-    if hull is None and (hull_color is not None or hull_opacity is not None or hull_edge is not None):
-        logger.warning("hull params ignored (hull not active)")
+    _warn_ignored_surface_params(
+        has_cube_any=has_surface,
+        cube_color=cube_color,
+        has_nci=nci is not None,
+        nci_mode=nci_mode,
+        nci_cutoff=nci_cutoff,
+        hull=hull,
+        hull_color=hull_color,
+        hull_opacity=hull_opacity,
+        hull_edge=hull_edge,
+        has_surf=surf is not None and surf is not False,
+        surf_color=surf_color,
+        surf_probe=surf_probe,
+        surf_layer=surf_layer,
+        surf_opacity=surf_opacity,
+        has_void=void is not None and void is not False,
+        void_color=void_color,
+        void_probe=void_probe,
+        void_opacity=void_opacity,
+    )
 
     _validate_and_compute_surfaces(
         scene,
+        cube=cube,
+        cube_map=cube_map,
         mo=mo,
         dens=dens,
         esp=esp,
         nci=nci,
+        surf=surf,
+        void=void,
         overrides=SurfaceOverrides(
             iso=iso,
-            mo_pos_color=mo_pos_color,
-            mo_neg_color=mo_neg_color,
-            mo_blur=mo_blur,
-            mo_upsample=mo_upsample,
-            flat_mo=flat_mo,
-            dens_color=dens_color,
+            cube_color=cube_color,
             nci_mode=nci_mode,
             nci_cutoff=nci_cutoff,
         ),
@@ -1361,6 +1500,7 @@ def render_gif(
     no_hy: bool = False,
     bo: bool | None = None,
     orient: bool | None = None,
+    rot: str | Sequence[str] | None = None,
     ref: str | os.PathLike | None = None,
     # --- Atom filtering ---
     only: _AtomSelector | list[_AtomSelector] | None = None,
@@ -1421,18 +1561,30 @@ def render_gif(
     vector_scale: float | None = None,
     vector_color: str | None = None,
     # --- Surfaces (gif_rot only) ---
+    cube: bool | str | os.PathLike | CubeData | None = None,
+    cube_map: str | os.PathLike | CubeData | None = None,
+    cube_color: str | Sequence[str] | None = None,
     mo: bool = False,
     dens: bool = False,
+    esp: str | os.PathLike | CubeData | None = None,
+    nci: str | os.PathLike | CubeData | None = None,
+    nci_mode: str | None = None,
+    nci_cutoff: float | None = None,
     iso: float | None = None,
-    mo_pos_color: str | None = None,
-    mo_neg_color: str | None = None,
-    mo_blur: float | None = None,
-    mo_upsample: int | None = None,
-    mo_outline_width: float | None = None,
-    mo_outline_color: str | None = None,
-    flat_mo: bool | None = None,
-    dens_color: str | None = None,
     surface_style: str | None = None,
+    surface_bands: int | None = None,
+    surface_gradient_strength: float | None = None,
+    surface_outline_width: float | None = None,
+    surface_outline_color: str | None = None,
+    surf: bool | str | list[int] | None = None,
+    surf_color: str | None = None,
+    surf_probe: float | None = None,
+    surf_layer: str | None = None,
+    surf_opacity: float | None = None,
+    void: bool | str | list[int] | VoidParams | None = None,
+    void_color: str | None = None,
+    void_probe: float | None = None,
+    void_opacity: float | None = None,
     # --- Reference hull / pore features ---
     hull: bool | str | list[int] | list[list[int]] | None = None,
     hull_color: str | list[str] | None = None,
@@ -1579,20 +1731,68 @@ def render_gif(
         has_filter=only is not None or exclude is not None,
     )
 
-    if (mo or dens) and (has_vibration or gif_trj or gif_diffuse):
-        active_surf = "mo" if mo else "dens"
-        active_gif = (
-            "gif_ts" if gif_ts else ("gif_vib" if gif_vib is not None else ("gif_trj" if gif_trj else "gif_diffuse"))
+    has_cube = (cube is not None and cube is not False) or cube_map is not None
+    has_esp = esp is not None
+    has_nci = nci is not None
+    has_surf = surf is not None and surf is not False
+    has_void = void is not None and void is not False
+
+    _warn_ignored_surface_params(
+        has_cube_any=bool(has_cube or mo or dens or has_esp or has_nci),
+        cube_color=cube_color,
+        has_nci=has_nci,
+        nci_mode=nci_mode,
+        nci_cutoff=nci_cutoff,
+        hull=hull,
+        hull_color=hull_color,
+        hull_opacity=hull_opacity,
+        hull_edge=hull_edge,
+        has_surf=has_surf,
+        surf_color=surf_color,
+        surf_probe=surf_probe,
+        surf_layer=surf_layer,
+        surf_opacity=surf_opacity,
+        has_void=has_void,
+        void_color=void_color,
+        void_probe=void_probe,
+        void_opacity=void_opacity,
+    )
+
+    if (has_cube or mo or dens or has_esp or has_nci or has_surf or has_void) and (
+        has_vibration or gif_trj or gif_diffuse
+    ):
+        active_surf = next(
+            name
+            for name, on in (
+                ("cube", has_cube),
+                ("mo", mo),
+                ("dens", dens),
+                ("esp", has_esp),
+                ("nci", has_nci),
+                ("surf", has_surf),
+                ("void", has_void),
+            )
+            if on
         )
-        msg = f"render_gif: {active_surf} surface is only supported with gif_rot, not {active_gif}"
+        active_gif = next(
+            name
+            for name, on in (
+                ("gif_ts", gif_ts),
+                ("gif_vib", gif_vib is not None),
+                ("gif_trj", gif_trj),
+                ("gif_diffuse", gif_diffuse),
+            )
+            if on
+        )
+        msg = f"render_gif: {active_surf} surface is only supported with gif_rot/gif_bounce, not {active_gif}"
         raise ValueError(msg)
 
     if overlay is not None and (has_vibration or gif_trj or gif_diffuse):
         msg = "render_gif: overlay= is only supported with gif_rot"
         raise ValueError(msg)
 
-    if overlay is not None and (mo or dens):
-        msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens)"
+    if overlay is not None and (has_cube or mo or dens or has_esp or has_nci):
+        msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)"
         raise ValueError(msg)
 
     if rot_frames != 120 and not gif_rot and bounce_deg is None:
@@ -1701,7 +1901,11 @@ def render_gif(
         vector=vector,
         vector_scale=vector_scale,
         vector_color=vector_color,
-        surface_modes=tuple(name for name, active in (("mo", mo), ("dens", dens)) if active),
+        surface_modes=tuple(
+            name
+            for name, active in (("cube", has_cube), ("mo", mo), ("dens", dens), ("esp", has_esp), ("nci", has_nci))
+            if active
+        ),
         nci_bonds=nci_bonds,
         vdw=vdw,
         idx=idx,
@@ -1717,8 +1921,6 @@ def render_gif(
         bond_color=bond_color,
         bond_outline_color=bond_outline_color,
         bond_outline_width=bond_outline_width,
-        mo_outline_color=mo_outline_color,
-        mo_outline_width=mo_outline_width,
         ts_element=ts_element,
         ts_dash=ts_dash,
         ts_width=ts_width,
@@ -1764,8 +1966,18 @@ def render_gif(
         glow_strength=glow_strength,
         radius_scale=radius_scale,
         surface_style=surface_style,
+        surface_bands=surface_bands,
+        surface_gradient_strength=surface_gradient_strength,
+        surface_outline_width=surface_outline_width,
+        surface_outline_color=surface_outline_color,
+        surf_color=surf_color,
+        surf_probe=surf_probe,
+        surf_layer=surf_layer,
+        surf_opacity=surf_opacity,
+        void_color=void_color,
+        void_probe=void_probe,
+        void_opacity=void_opacity,
         haptic=haptic,
-        mo=mo,
         hy=hy,
         no_hy=no_hy,
         bo=bo,
@@ -1824,6 +2036,13 @@ def render_gif(
         if ref is not None:
             _apply_reference(rmol, cfg, Path(ref), ref_mol=_admit_reference_mol(rmol, ref))
             reference_graph = None  # The explicit file view now owns the pose.
+        if rot is not None:
+            from xyzrender.align import ROTATION_VIEW, apply_camera_rotation, prepare_view
+
+            if cfg.auto_orient and not rmol.oriented:
+                prepare_view(rmol, cfg, ROTATION_VIEW)
+            apply_camera_rotation(rmol, cfg, rot)
+            reference_graph = None
 
         if gif_trj:
             from xyzrender.annotations import bind_annotations
@@ -1879,7 +2098,7 @@ def render_gif(
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
-    gif_has_surface = bool(mo or dens)
+    gif_has_surface = bool(has_cube or mo or dens or has_esp or has_nci)
     ref_mol = _admit_reference_mol(mol, ref)
     overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=gif_has_surface)
     scene = _finish_scene(
@@ -1895,6 +2114,7 @@ def render_gif(
         stereo_style=stereo_style,
         surface_active=gif_has_surface,
         mo=mo,
+        rot=rot,
         hide_metals=hide_metals,
         cell=CellOptions(
             no_cell=no_cell,
@@ -1947,28 +2167,38 @@ def render_gif(
     rmol, cfg = scene.model, scene.config
 
     # Surfaces
-    surfaces = ()
-    if mo or dens:
-        from xyzrender.config import build_surface_params
-        from xyzrender.surfaces import bind_surface
+    from xyzrender.surfaces import BoundSurface
 
-        mo_p, dens_p, _, _ = build_surface_params(
+    bound: list[BoundSurface] = []
+    if has_cube or mo or dens or has_esp or has_nci:
+        from xyzrender.surfaces import resolve_cube_surface
+
+        bound_cube = resolve_cube_surface(
+            rmol,
             cfg,
             SurfaceOverrides(
                 iso=iso,
-                mo_pos_color=mo_pos_color,
-                mo_neg_color=mo_neg_color,
-                mo_blur=mo_blur,
-                mo_upsample=mo_upsample,
-                flat_mo=flat_mo,
-                dens_color=dens_color,
+                cube_color=cube_color,
+                nci_mode=nci_mode,
+                nci_cutoff=nci_cutoff,
             ),
-            has_mo=mo,
-            has_dens=dens,
+            cube=cube,
+            cube_map=cube_map,
+            mo=mo,
+            dens=dens,
+            esp=esp,
+            nci=nci,
         )
-        surfaces = tuple(
-            bind_surface(rmol, rmol.cube_data, cfg, params) for params in (mo_p, dens_p) if params is not None
-        )
+        if bound_cube is not None:
+            bound.append(bound_cube)
+    if has_surf or has_void:
+        from xyzrender.surfaces import bind_surface, build_mol_surface_params
+
+        s_params, v_params = build_mol_surface_params(cfg, rmol.graph, surf=surf, void=void, has_cube=bool(bound))
+        for m_params in (s_params, v_params):
+            if m_params is not None:
+                bound.append(bind_surface(rmol, None, m_params))
+    surfaces = tuple(bound)
 
     _render_rotation_gif(
         scene,

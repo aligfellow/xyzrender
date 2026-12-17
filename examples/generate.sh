@@ -86,7 +86,7 @@ xyzrender "$DIR/isothio_xtb.xyz" -c 1 --stereo -o "$IMG/isothio_stereo.svg"
 xyzrender "$DIR/mn-h2.log" --ts --stereo --no-orient -o "$IMG/mn-h2_ts_stereo.svg"
 
 echo "=== Molecular orbitals ==="
-xyzrender "$DIR/caffeine_lumo.cube" --mo --mo-colors maroon teal --opacity 0.8 --mo-outline-width 5 -o "$IMG/caffeine_lumo.svg"
+xyzrender "$DIR/caffeine_lumo.cube" --mo --cube-color maroon teal --opacity 0.8 --surface-outline-width 5 -o "$IMG/caffeine_lumo.svg"
 xyzrender "$DIR/caffeine_homo.cube" --mo --hy --iso 0.03 -o "$IMG/caffeine_homo_iso_hy.svg"
 xyzrender "$DIR/caffeine_homo.cube" --mo -o "$IMG/caffeine_homo.svg" --gif-rot -go "$IMG/caffeine_homo.gif"
 
@@ -95,16 +95,22 @@ xyzrender "$DIR/caffeine_homo.cube" --mo --surface-style mesh -o "$IMG/caffeine_
 xyzrender "$DIR/caffeine_homo.cube" --mo --surface-style contour -o "$IMG/caffeine_homo_contour.svg"
 xyzrender "$DIR/caffeine_homo.cube" --mo --surface-style dot -o "$IMG/caffeine_homo_dot.svg"
 xyzrender "$DIR/caffeine_dens.cube" --dens --surface-style contour -o "$IMG/caffeine_dens_contour.svg"
+xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --surface-style mesh -o "$IMG/caffeine_esp_mesh.svg"
 xyzrender "$DIR/base-pair-dens.cube" --nci-surf "$DIR/base-pair-grad.cube" --surface-style mesh -o "$IMG/base-pair-nci_mesh.svg"
 
 echo "=== Density surface ==="
 xyzrender "$DIR/caffeine_dens.cube" --dens --iso 0.01 -o "$IMG/caffeine_dens_iso.svg"
-xyzrender "$DIR/caffeine_dens.cube" --dens --dens-color teal --opacity 0.75 -o "$IMG/caffeine_dens_custom.svg"
+xyzrender "$DIR/caffeine_dens.cube" --dens --cube-color teal --opacity 0.75 -o "$IMG/caffeine_dens_custom.svg"
 xyzrender "$DIR/caffeine_dens.cube" --dens -o "$IMG/caffeine_dens.svg" --gif-rot -go "$IMG/caffeine_dens.gif"
 
 echo "=== ESP surface ==="
-xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" -o "$IMG/caffeine_esp.svg"
+xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" -o "$IMG/caffeine_esp.svg" --gif-rot -go "$IMG/caffeine_esp.gif"
 xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --iso 0.005 --opacity 0.75 -o "$IMG/caffeine_esp_custom.svg"
+
+echo "=== Molecular surfaces & internal cavities ==="
+xyzrender "$DIR/caffeine.xyz" --surf -o "$IMG/caffeine_surf.svg"
+xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --void -o "$IMG/pd_cage_void.svg"
+xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --surf --surface-style creased -o "$IMG/pd_cage_surf_creased.svg"
 
 echo "=== GIF animations ==="
 xyzrender "$DIR/caffeine.xyz" -o "$IMG/caffeine_gif.svg" --gif-rot -go "$IMG/caffeine.gif"
@@ -214,7 +220,6 @@ echo "=== NCI surfaces ==="
 # NCIPLOT (low-field RDG) — defaults: --iso 0.3, classified as low_field automatically
 xyzrender "$DIR/base-pair-dens.cube" --nci-surf "$DIR/base-pair-grad.cube" -o "$IMG/base-pair-nci_surf.svg"
 xyzrender "$DIR/phenol_di-dens.cube" --nci-surf "$DIR/phenol_di-grad.cube" -o "$IMG/phenol_di-nci_surf.svg"
-xyzrender "$DIR/base-pair-dens.cube" --nci-surf "$DIR/base-pair-grad.cube" --nci-mode pixel -o "$IMG/base-pair-nci_pixel.svg"
 
 # Multiwfn IGMH (high-field δg) — auto-classified as high_field; iso must be tuned per cube
 xyzrender "$DIR/phenol_di-sl2r.cub" --nci-surf "$DIR/phenol_di-dg_inter.cub" --iso 0.005 -o "$IMG/phenol_di_igmh_inter.svg"

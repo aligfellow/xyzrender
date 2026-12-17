@@ -7,7 +7,8 @@ import logging
 from collections import Counter
 from collections.abc import Mapping
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -22,6 +23,7 @@ from xyzrender.types import (
     _STYLE_SOURCE,
     ATOM_APPEARANCE,
     BOND_APPEARANCE,
+    DEFAULT_SURFACE_OPACITY,
     AtomAppearance,
     BondAppearance,
     BondStyle,
@@ -35,6 +37,7 @@ from xyzrender.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Any
 
 
@@ -45,22 +48,52 @@ class SurfaceOverrides:
     Constructed once at the public-API boundary and passed through internal
     surface-pipeline calls as a single object — replaces a kwargs-dict hop.
     Non-``None`` fields supersede preset defaults on ``cfg`` inside
-    :func:`build_surface_params`.
+    :func:`build_surface_params` and :func:`~xyzrender.surfaces.resolve_cube_surface`.
 
-    ``nci_mode`` accepts ``'avg'``, ``'pixel'``, ``'uniform'``, or a colour
-    name/hex (implying uniform mode). ``flat_mo=None`` preserves the base;
-    explicit ``True`` or ``False`` overrides it.
+    ``cube_color`` accepts 1 colour (single-sign ``--cube``/``--dens``/uniform ``--nci-surf``)
+    or 2 colours (bipolar ``±iso`` for ``--cube``/``--mo``). ``nci_mode`` accepts
+    ``'mapped'`` (default), ``'avg'``, ``'uniform'``, or a colour name/hex.
     """
 
     iso: float | None = None
-    mo_pos_color: str | None = None
-    mo_neg_color: str | None = None
-    mo_blur: float | None = None
-    mo_upsample: int | None = None
-    flat_mo: bool | None = None
-    dens_color: str | None = None
+    cube_color: str | Sequence[str] | None = None
     nci_mode: str | None = None
     nci_cutoff: float | None = None
+
+
+def effective_surface_opacity(cfg: RenderConfig, *, default: float = DEFAULT_SURFACE_OPACITY) -> float:
+    """Resolve effective surface/cube opacity (explicit ``cfg.surface_opacity`` or *default*)."""
+    return float(cfg.surface_opacity) if cfg.surface_opacity is not None else float(default)
+
+
+def normalize_cube_color(cube_color: str | Sequence[str] | None) -> tuple[str, ...] | None:
+    """Normalize ``cube_color`` to 1 colour (single-sign) or 2 colours (bipolar ±iso).
+
+    Accepts a single string (including comma-separated ``"teal,coral"``) or a
+    1-/2-element sequence. Rejects continuous colormap palette names with a
+    direct message pointing to ``--cmap-palette``.
+    """
+    if cube_color is None:
+        return None
+    from xyzrender.colors import PALETTES
+
+    raw_items = [cube_color] if isinstance(cube_color, str) else list(cube_color)
+    tokens: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            s = part.strip()
+            if s:
+                tokens.append(s)
+    if not tokens:
+        return None
+    for tok in tokens:
+        if tok.lower() in PALETTES:
+            msg = f"{tok!r} is a colormap palette; use --cmap-palette for --esp / --cube-map"
+            raise ValueError(msg)
+    if len(tokens) not in (1, 2):
+        msg = f"cube_color takes 1 color (single-sign) or 2 colors (bipolar ±iso), got {len(tokens)}"
+        raise ValueError(msg)
+    return tuple(tokens)
 
 
 logger = logging.getLogger(__name__)
@@ -69,11 +102,20 @@ _PRESET_DIR = Path(__file__).parent / "presets"
 _DEFAULT_CONFIG: dict | None = None
 _FIELD_ALIASES = (
     ("mo_iso", "mo_isovalue"),
-    ("mo_blur", "mo_blur_sigma"),
-    ("mo_upsample", "mo_upsample_factor"),
     ("dens_iso", "dens_isovalue"),
     ("nci_iso", "nci_isovalue"),
 )
+_RENDER_CONFIG_FIELDS = frozenset(f.name for f in fields(RenderConfig))
+VALID_NCI_MODES = ("mapped", "avg", "uniform")
+
+
+def _resolve_nci_mode_color(mode: str) -> str:
+    """Resolve an explicit colour passed to ``nci_mode``, raising a clear error on unknown mode names."""
+    try:
+        return resolve_color(mode)
+    except ValueError:
+        msg = f"Unknown nci_mode: {mode!r} (expected {', '.join(repr(m) for m in VALID_NCI_MODES)}, or a valid color)"
+        raise ValueError(msg) from None
 
 
 def _load_default() -> dict:
@@ -225,7 +267,7 @@ def _render_config_fields(config_data: dict) -> dict:
         "bond_color",
         "bond_outline_color",
         "vdw_outline_color",
-        "mo_outline_color",
+        "surface_outline_color",
         "ts_color",
         "nci_color",
         "atom_stroke_color",
@@ -236,6 +278,9 @@ def _render_config_fields(config_data: dict) -> dict:
         "mo_pos_color",
         "mo_neg_color",
         "dens_color",
+        "surf_color",
+        "void_color",
+        "pore_sphere_color",
         "mol_color",
         "vector_color",
     )
@@ -256,9 +301,9 @@ def _render_config_fields(config_data: dict) -> dict:
             overlay_kw["config"] = build_config(ov_inner)
         merged["overlay"] = OverlayConfig(**overlay_kw)
 
-    # nci_mode can be a mode name ("avg", "pixel", "uniform") or a color — resolve if color
-    if "nci_mode" in merged and merged["nci_mode"] not in ("avg", "pixel", "uniform", None):
-        merged["nci_mode"] = resolve_color(merged["nci_mode"])
+    # nci_mode can be a mode name ("mapped", "avg", "uniform") or a color — resolve if color
+    if "nci_mode" in merged and merged["nci_mode"] not in (*VALID_NCI_MODES, None):
+        merged["nci_mode"] = _resolve_nci_mode_color(merged["nci_mode"])
 
     # axis_colors comes from JSON as a list of 3 strings; convert to tuple and resolve
     if "axis_colors" in merged:
@@ -281,18 +326,41 @@ def _render_config_fields(config_data: dict) -> dict:
     if "radius_scale" in merged and isinstance(merged["radius_scale"], dict):
         merged["radius_scale"] = [(sel, factor) for sel, factor in merged["radius_scale"].items()]
 
-    # Validate surface_style
-    if "surface_style" in merged and merged["surface_style"] not in ("solid", "mesh", "contour", "dot"):
-        msg = f"Invalid surface_style: {merged['surface_style']!r} (must be 'solid', 'mesh', 'contour', or 'dot')"
-        raise ValueError(msg)
-    if "glow_strength" in merged and merged["glow_strength"] < 0:
-        raise ValueError("glow_strength must be >= 0")
-
     # Non-empty vdw_indices in a raw config enables VdW unless show_vdw is set explicitly.
     if "vdw_indices" in merged and "show_vdw" not in merged and merged["vdw_indices"] is not None:
         merged["show_vdw"] = bool(merged["vdw_indices"])
 
     return merged
+
+
+_VALID_SURFACE_STYLES = ("banded", "smooth", "flat", "creased", "schematic", "mesh", "contour", "dot")
+
+
+def validate_surface_config(cfg: RenderConfig) -> None:
+    """Validate surface configuration fields on any :class:`RenderConfig` instance."""
+    if cfg.surface_style not in _VALID_SURFACE_STYLES:
+        msg = f"Invalid surface_style: {cfg.surface_style!r} (must be one of {', '.join(_VALID_SURFACE_STYLES)})"
+        raise ValueError(msg)
+    if cfg.surface_bands is not None and (
+        isinstance(cfg.surface_bands, bool) or not isinstance(cfg.surface_bands, int) or cfg.surface_bands < 2
+    ):
+        raise ValueError("surface_bands must be an integer >= 2")
+    for name, value in (
+        ("surface_opacity", cfg.surface_opacity),
+        ("surf_opacity", cfg.surf_opacity),
+        ("void_opacity", cfg.void_opacity),
+        ("nci_opacity", cfg.nci_opacity),
+        ("surface_gradient_strength", cfg.surface_gradient_strength),
+        ("surface_outline_width", cfg.surface_outline_width),
+        ("surf_probe", cfg.surf_probe),
+        ("glow_strength", cfg.glow_strength),
+    ):
+        if value is not None and (not isfinite(value) or value < 0):
+            raise ValueError(f"{name} must be finite and >= 0")
+    if cfg.surf_layer is not None and cfg.surf_layer not in ("front", "back"):
+        raise ValueError("surf_layer must be one of front, back")
+    if cfg.void_probe is not None and (not isfinite(cfg.void_probe) or cfg.void_probe <= 0):
+        raise ValueError("void_probe must be finite and > 0")
 
 
 def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -> RenderConfig:
@@ -303,14 +371,20 @@ def build_render_config(config_data: dict | RenderConfig, cli_overrides: dict) -
     read-only surface assets remain trusted; only preparation-owned mutable
     state is detached.
     """
-    fields = {} if isinstance(config_data, RenderConfig) else _render_config_fields(config_data)
-    fields.update(_render_config_fields({key: value for key, value in cli_overrides.items() if value is not None}))
-    cfg = replace(config_data, **fields) if isinstance(config_data, RenderConfig) else RenderConfig(**fields)
+    fields_map = {} if isinstance(config_data, RenderConfig) else _render_config_fields(config_data)
+    fields_map.update(_render_config_fields({key: value for key, value in cli_overrides.items() if value is not None}))
+    unknown = sorted(set(fields_map) - _RENDER_CONFIG_FIELDS)
+    if unknown:
+        msg = f"Unrecognized config key(s): {', '.join(unknown)}"
+        raise ValueError(msg)
+    cfg = replace(config_data, **fields_map) if isinstance(config_data, RenderConfig) else RenderConfig(**fields_map)
     validate_gradient(cfg)
+    validate_surface_config(cfg)
     cfg.vectors = deepcopy(cfg.vectors)
     cfg.cell_data = deepcopy(cfg.cell_data)
     cfg.annotations = list(cfg.annotations)
     cfg.style_regions = list(cfg.style_regions)
+    cfg.mol_surfaces = list(cfg.mol_surfaces)
     cfg.overlay = copy(cfg.overlay)
     return cfg
 
@@ -346,8 +420,6 @@ def build_config(
     bond_color=None,
     bond_outline_color=None,
     bond_outline_width=None,
-    mo_outline_color=None,
-    mo_outline_width=None,
     ts_color=None,
     ts_element: bool | None = None,
     ts_dash: tuple[float, float] | str | None = None,
@@ -406,6 +478,17 @@ def build_config(
     glow_strength: float | None = None,
     radius_scale: list[tuple[str | list[int], float]] | None = None,
     surface_style: str | None = None,
+    surface_bands: int | None = None,
+    surface_gradient_strength: float | None = None,
+    surface_outline_width: float | None = None,
+    surface_outline_color: str | None = None,
+    surf_color: str | None = None,
+    surf_probe: float | None = None,
+    surf_layer: str | None = None,
+    surf_opacity: float | None = None,
+    void_color: str | None = None,
+    void_probe: float | None = None,
+    void_opacity: float | None = None,
 ) -> RenderConfig:
     """Build a :class:`~xyzrender.types.RenderConfig` from a preset and style kwargs.
 
@@ -466,8 +549,6 @@ def build_config(
         "bond_color": bond_color,
         "bond_outline_color": bond_outline_color,
         "bond_outline_width": bond_outline_width,
-        "mo_outline_color": mo_outline_color,
-        "mo_outline_width": mo_outline_width,
         "ts_color": ts_color,
         "ts_element": ts_element,
         "ts_dash": ts_dash,
@@ -524,6 +605,17 @@ def build_config(
         "glow_strength": glow_strength,
         "radius_scale": radius_scale,
         "surface_style": surface_style,
+        "surface_bands": surface_bands,
+        "surface_gradient_strength": surface_gradient_strength,
+        "surface_outline_width": surface_outline_width,
+        "surface_outline_color": surface_outline_color,
+        "surf_color": surf_color,
+        "surf_probe": surf_probe,
+        "surf_layer": surf_layer,
+        "surf_opacity": surf_opacity,
+        "void_color": void_color,
+        "void_probe": void_probe,
+        "void_opacity": void_opacity,
     }
     if bond_color is not None and bond_color_by_element is None:
         overrides["bond_color_by_element"] = False
@@ -564,43 +656,65 @@ def build_surface_params(
     nci_params: NCIParams | None = None
 
     iso = overrides.iso
+    cols = normalize_cube_color(overrides.cube_color)
 
     if has_mo:
+        if cols is not None:
+            if len(cols) != 2:
+                raise ValueError("--mo requires 2 colors (POS NEG), got 1")
+            pos_c, neg_c = cols
+        else:
+            pos_c, neg_c = cfg.mo_pos_color, cfg.mo_neg_color
         mo_params = MOParams(
             isovalue=iso if iso is not None else cfg.mo_isovalue,
-            pos_color=overrides.mo_pos_color or cfg.mo_pos_color,
-            neg_color=overrides.mo_neg_color or cfg.mo_neg_color,
-            blur_sigma=overrides.mo_blur if overrides.mo_blur is not None else cfg.mo_blur_sigma,
-            upsample_factor=overrides.mo_upsample if overrides.mo_upsample is not None else cfg.mo_upsample_factor,
-            flat=overrides.flat_mo if overrides.flat_mo is not None else cfg.flat_mo,
+            pos_color=pos_c,
+            neg_color=neg_c,
         )
 
     if has_dens:
+        if cols is not None:
+            if len(cols) != 1:
+                raise ValueError("--dens takes 1 color, got 2; use --mo or --cube for bipolar ±iso")
+            dens_c = cols[0]
+        else:
+            dens_c = cfg.dens_color
         dens_params = DensParams(
             isovalue=iso if iso is not None else cfg.dens_isovalue,
-            color=overrides.dens_color or cfg.dens_color,
+            color=dens_c,
         )
 
     if has_esp:
+        if cols is not None:
+            raise ValueError(
+                "cube_color applies to single-color or bipolar cubes; use --cmap-palette for --esp / --cube-map"
+            )
         esp_params = ESPParams(
             isovalue=iso if iso is not None else cfg.dens_isovalue,
         )
 
     if has_nci:
-        nci_mode = overrides.nci_mode or cfg.nci_mode
-        if nci_mode in ("avg", "pixel"):
-            _nci_color_mode = nci_mode
-            _nci_color = "forestgreen"
-        elif nci_mode == "uniform":
-            _nci_color_mode = "uniform"
-            _nci_color = "forestgreen"
+        if cols is not None:
+            if len(cols) != 1:
+                raise ValueError("--nci-surf takes 1 color for uniform mode, got 2")
+            if overrides.nci_mode is not None and overrides.nci_mode != "uniform":
+                raise ValueError("Cannot combine --nci-mode with --cube-color")
+            nci_color_mode = "uniform"
+            nci_color = resolve_color(cols[0])
         else:
-            _nci_color_mode = "uniform"
-            _nci_color = resolve_color(nci_mode)
+            nci_mode = overrides.nci_mode or cfg.nci_mode
+            if nci_mode in ("mapped", "avg"):
+                nci_color_mode = nci_mode
+                nci_color = "forestgreen"
+            elif nci_mode == "uniform":
+                nci_color_mode = "uniform"
+                nci_color = "forestgreen"
+            else:
+                nci_color_mode = "uniform"
+                nci_color = _resolve_nci_mode_color(nci_mode)
         nci_params = NCIParams(
             isovalue=iso if iso is not None else cfg.nci_isovalue,
-            color=_nci_color,
-            color_mode=_nci_color_mode,
+            color=nci_color,
+            color_mode=nci_color_mode,
             dens_cutoff=overrides.nci_cutoff,
         )
 
@@ -619,16 +733,22 @@ def _stereocenter_hydrogens(graph: nx.Graph) -> set[int]:
     """
     from xyzgraph.stereo import assign_rs
 
-    def is_specified_atom(node: int) -> bool:
-        """Exclude nodes (atoms) with unspecified/wildcard symbols."""
-        return graph.nodes[node].get("symbol") != "*"
-
-    def is_not_ts_or_nci(left: int, right: int) -> bool:
-        """Exclude edges pertaining to NCIs or TSs."""
-        bond = graph.edges[left, right]
-        return not bond.get("NCI", False) and not bond.get("TS", False)
-
-    covalent_graph = nx.subgraph_view(graph, filter_node=is_specified_atom, filter_edge=is_not_ts_or_nci)
+    has_non_covalent = any(d.get("symbol") == "*" for _, d in graph.nodes(data=True)) or any(
+        d.get("NCI") or d.get("TS") for _, _, d in graph.edges(data=True)
+    )
+    if has_non_covalent:
+        # Materialize a plain graph rather than nx.subgraph_view so assign_rs
+        # avoids firing Python filter callbacks tens of thousands of times.
+        covalent_graph = nx.Graph()
+        covalent_graph.graph.update(graph.graph)
+        covalent_graph.add_nodes_from((n, d) for n, d in graph.nodes(data=True) if d.get("symbol") != "*")
+        covalent_graph.add_edges_from(
+            (u, v, d)
+            for u, v, d in graph.edges(data=True)
+            if u in covalent_graph and v in covalent_graph and not d.get("NCI") and not d.get("TS")
+        )
+    else:
+        covalent_graph = graph
     centers = set(assign_rs(covalent_graph))
     return {
         neighbor
@@ -646,7 +766,7 @@ def capture_hydrogen_visibility(graph: nx.Graph, cfg: RenderConfig) -> None:
     """
     if not cfg.hide_h:
         return
-    protected = _stereocenter_hydrogens(graph)
+    ch_candidates: list[int] = []
     for node, data in graph.nodes(data=True):
         if data["symbol"] == "H":
             neighbors = [
@@ -654,11 +774,15 @@ def capture_hydrogen_visibility(graph: nx.Graph, cfg: RenderConfig) -> None:
                 for neighbor, edge in graph[node].items()
                 if graph.nodes[neighbor]["symbol"] != "*" and not edge.get("TS") and not edge.get("NCI")
             ]
-            data[_HIDDEN_HYDROGEN] = (
-                bool(neighbors)
-                and node not in protected
-                and all(graph.nodes[neighbor]["symbol"] == "C" for neighbor in neighbors)
-            )
+            if neighbors and all(graph.nodes[neighbor]["symbol"] == "C" for neighbor in neighbors):
+                ch_candidates.append(node)
+            else:
+                data[_HIDDEN_HYDROGEN] = False
+    if not ch_candidates:
+        return
+    protected = _stereocenter_hydrogens(graph)
+    for node in ch_candidates:
+        graph.nodes[node][_HIDDEN_HYDROGEN] = node not in protected
 
 
 def _source_style_graph(graph: nx.Graph) -> tuple[nx.Graph, dict[int, int]]:

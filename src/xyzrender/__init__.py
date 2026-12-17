@@ -4,21 +4,25 @@ import logging
 from importlib.metadata import version
 
 from xyzrender.annotations import load_cmap
-from xyzrender.api import Molecule, load, measure, orient, render, render_gif
+from xyzrender.api import Molecule, compute_void, load, measure, orient, render, render_gif
 from xyzrender.config import build_config
-from xyzrender.types import GIFResult, OverlayConfig, RenderConfig, StyleRegion, SVGResult
+from xyzrender.mol_surface import CavityVolume3D
+from xyzrender.types import GIFResult, OverlayConfig, RenderConfig, StyleRegion, SVGResult, VoidParams
 
 __version__ = version("xyzrender")
 
 __all__ = [
+    "CavityVolume3D",
     "GIFResult",
     "Molecule",
     "OverlayConfig",
     "RenderConfig",
     "SVGResult",
     "StyleRegion",
+    "VoidParams",
     "__version__",
     "build_config",
+    "compute_void",
     "configure_logging",
     "load",
     "load_cmap",

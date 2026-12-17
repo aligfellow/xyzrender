@@ -18,8 +18,7 @@ import numpy as np
 from xyzrender.align import apply_companion_pose
 from xyzrender.cmap import colorbar_extra_width, colorbar_svg, validate_cmap_selection
 from xyzrender.colors import (
-    _FOG_NEAR,
-    DEFAULT_ESP_PALETTE,
+    FOG_NEAR,
     WHITE,
     Color,
     blend_fog,
@@ -30,7 +29,8 @@ from xyzrender.colors import (
     resolve_color,
 )
 from xyzrender.config import bind_appearance, capture_hydrogen_visibility
-from xyzrender.dens import dens_layers_svg
+from xyzrender.cube_surfaces import cube_surface_overlays
+from xyzrender.export import FONT_MONO, FONT_SANS
 from xyzrender.hull import (
     get_convex_hull_edges_silhouette,
     get_ring_edges,
@@ -40,14 +40,15 @@ from xyzrender.hull import (
     normalize_hull_subsets,
 )
 from xyzrender.interlock import compute_interlock_polygons
-from xyzrender.mo import mo_lobe_svg_items
 from xyzrender.skeletal import skeletal_atom_svg, skeletal_bond_svg
 from xyzrender.types import ATOM_APPEARANCE, BOND_APPEARANCE, BondAppearance, BondStyle, RenderConfig, ScalarLegend
 from xyzrender.utils import project_point, ring_side
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
+    from xyzrender.contours import LobeContour2D
+    from xyzrender.mol_surface import MolecularSurface
     from xyzrender.types import AtomAppearance, VectorArrow
     from xyzrender.utils import RigidTransform
 
@@ -239,21 +240,33 @@ def scene_bounds(
             groups.append((tip[None, :], padding))
     bounds = [_point_bounds(points, padding, axis, pivot) for points, padding in groups]
 
-    # Static surface precedence is retained; frame contours are prepared once
-    # before fitting, independently of the molecular full-orbit envelope.
-    surface_bounds = None
-    contour = cfg.dens_contours if cfg.dens_contours is not None else cfg.nci_contours
-    if cfg.mo_contours is not None:
-        mo = cfg.mo_contours
-        if mo.lobe_x_min is not None:
-            surface_bounds = np.array([mo.lobe_x_min, mo.lobe_y_min]), np.array([mo.lobe_x_max, mo.lobe_y_max])
-    elif contour is not None:
-        surface_bounds = np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])
-    if cfg.esp_surface is not None:
+    # Union all populated static/frame cube surfaces before fitting, independently
+    # of the molecular full-orbit envelope.
+    for contour in (cfg.mo_contours, cfg.dens_contours, cfg.nci_contours):
+        if contour is not None and any(lb.loops for lb in contour.lobes):
+            if contour.lobe_x_min is not None:
+                bounds.append(
+                    (
+                        np.array([contour.lobe_x_min, contour.lobe_y_min]),
+                        np.array([contour.lobe_x_max, contour.lobe_y_max]),
+                    )
+                )
+            else:
+                bounds.append((np.array([contour.x_min, contour.y_min]), np.array([contour.x_max, contour.y_max])))
+    if cfg.esp_surface is not None and cfg.esp_surface.outer_loops:
         esp = cfg.esp_surface
-        surface_bounds = np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])
-    if surface_bounds is not None:
-        bounds.append(surface_bounds)
+        if esp.img_bounds is not None:
+            ex0, ex1, ey0, ey1 = esp.img_bounds
+            bounds.append((np.array([ex0, ey0]), np.array([ex1, ey1])))
+        else:
+            bounds.append((np.array([esp.x_min, esp.y_min]), np.array([esp.x_max, esp.y_max])))
+    for ms in cfg.mol_surfaces:
+        if ms.lobe is not None and ms.lobe.loops:
+            x0 = ms.lobe_x_min if ms.lobe_x_min is not None else ms.x_min
+            y0 = ms.lobe_y_min if ms.lobe_y_min is not None else ms.y_min
+            x1 = ms.lobe_x_max if ms.lobe_x_max is not None else ms.x_max
+            y1 = ms.lobe_y_max if ms.lobe_y_max is not None else ms.y_max
+            bounds.append((np.array([x0, y0]), np.array([x1, y1])))
     return np.array([lo for lo, _ in bounds]).min(axis=0), np.array([hi for _, hi in bounds]).max(axis=0)
 
 
@@ -305,15 +318,18 @@ def _sphere_gradient_stops(
     user_space: bool = False,
     fog_color: Color | None = None,
     fog_factor: float = 0.0,
+    banded: bool | None = None,
+    bands: int | None = None,
 ) -> str:
     """Serialize sphere shading stops with optional fog."""
     end = "1" if user_space else "100%"
-    if cfg.gradient == "bands":
-        bands = cfg.gradient_bands
-        palette = get_band_colors(color, cfg, strength)
+    use_bands = (cfg.gradient == "bands") if banded is None else banded
+    if use_bands:
+        n_bands = cfg.gradient_bands if bands is None else bands
+        palette = get_band_colors(color, cfg, strength, bands=n_bands)
         stops = [("0%", palette[0])]
-        for index in range(bands - 1):
-            offset = f"{(index + 1) / bands:.9g}"
+        for index in range(n_bands - 1):
+            offset = f"{(index + 1) / n_bands:.9g}"
             stops.extend(((offset, palette[index]), (offset, palette[index + 1])))
         stops.append((end, palette[-1]))
     elif vdw:
@@ -670,50 +686,44 @@ def _build_depth_overlays(
     n = len(ctx.symbols)
     overlays: list[tuple[float, list[str]]] = []
 
-    if cfg.nci_contours is not None:
-        from xyzrender.nci import nci_lobe_svg_items, nci_static_svg_defs
-
-        if cfg.nci_contours.raster_png:
-            svg.extend(nci_static_svg_defs(cfg.nci_contours, ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h))
-        overlays.extend(
-            nci_lobe_svg_items(
-                cfg.nci_contours,
-                cfg.surface_opacity,
-                ctx.scale,
-                ctx.cx,
-                ctx.cy,
-                ctx.canvas_w,
-                ctx.canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=mesh_sw,
-                mesh_inner_width=mesh_inner_sw,
-            )
-        )
-
     if cfg.pore_spheres and cfg.pore_node_ids:
+        from xyzrender.contours import resolve_surface_bands
         from xyzrender.hull import pore_size_colors
 
         fp_colors = pore_size_colors(cfg.pore_node_ids, ctx.graph)
-        pore_colors = fp_colors if len(set(fp_colors)) > 1 else [cfg.pore_sphere_color] * len(cfg.pore_node_ids)
+        raw_pore_colors = fp_colors if len(set(fp_colors)) > 1 else [cfg.pore_sphere_color] * len(cfg.pore_node_ids)
+        pore_colors = [resolve_color(c) for c in raw_pore_colors]
+        pore_flat = cfg.surface_style in ("flat", "creased") or cfg.surface_gradient_strength <= 0
+        pore_stepped = (cfg.gradient == "bands" or cfg.surface_bands is not None) and cfg.surface_style not in (
+            "smooth",
+            "schematic",
+        )
         pore_grad_cache: dict[str, str] = {}
-        svg.append("  <defs>")
-        for hex_color in set(pore_colors):
-            base = Color.from_hex(hex_color)
-            dark = base.darken(
-                strength=cfg.vdw_gradient_strength,
-                hue_shift_factor=cfg.hue_shift_factor,
-                light_shift_factor=cfg.light_shift_factor,
-                saturation_shift_factor=cfg.saturation_shift_factor,
+        if not pore_flat:
+            svg.append("  <defs>")
+            n_pb = (
+                resolve_surface_bands("banded", cfg.surface_bands)
+                if cfg.surface_bands is not None
+                else cfg.gradient_bands
             )
-            gid = f"pore_{hex_color[1:]}"
-            pore_grad_cache[hex_color] = gid
-            svg.append(
-                f'    <radialGradient id="{gid}" cx=".5" cy=".5" fx=".33" fy=".33" r=".66">'
-                f'<stop offset="0%" stop-color="{base.hex}"/>'
-                f'<stop offset="100%" stop-color="{dark.hex}"/>'
-                f"</radialGradient>"
-            )
-        svg.append("  </defs>")
+            for hex_color in dict.fromkeys(pore_colors):
+                gid = f"pore_{hex_color[1:]}"
+                pore_grad_cache[hex_color] = gid
+                stops = _sphere_gradient_stops(
+                    Color.from_hex(hex_color),
+                    cfg,
+                    cfg.surface_gradient_strength,
+                    banded=pore_stepped,
+                    bands=n_pb,
+                )
+                svg.append("    " + _sphere_gradient_def(gid, stops, banded=pore_stepped))
+            svg.append("  </defs>")
+        pore_out_w = _surface_outline_width(ctx)
+        pore_stroke = (
+            f'stroke="{cfg.surface_outline_color}" stroke-width="{pore_out_w:.2f}"'
+            if pore_out_w > 0
+            else 'stroke="none"'
+        )
         for pidx, p_node_ids in enumerate(cfg.pore_node_ids):
             if cfg.pore_centroids and cfg.pore_radii and pidx < len(cfg.pore_centroids):
                 centroid = np.array(cfg.pore_centroids[pidx])
@@ -727,48 +737,94 @@ def _build_depth_overlays(
                 radius = float(np.linalg.norm(ring_pos - centroid, axis=1).min()) * 0.7
             sx, sy = project_point(centroid, ctx.scale, ctx.cx, ctx.cy, ctx.canvas_w, ctx.canvas_h)
             sr = radius * ctx.scale
-            gid = pore_grad_cache[pore_colors[pidx]]
+            fill_attr = pore_colors[pidx] if pore_flat else f"url(#{pore_grad_cache[pore_colors[pidx]]})"
             overlays.append(
                 (
                     float(centroid[2]),
                     [
                         f'  <circle cx="{sx:.1f}" cy="{sy:.1f}" r="{sr:.1f}" '
-                        f'fill="url(#{gid})" fill-opacity="{cfg.pore_sphere_opacity:.2f}" stroke="none"/>'
+                        f'fill="{fill_attr}" opacity="{cfg.pore_sphere_opacity:.2f}" {pore_stroke}/>'
                     ],
                 )
             )
 
-    if cfg.mo_contours is not None:
-        mo_fog_z_front = float(ctx.pos[:, 2].max())
-        mo_fog_z_range = float(max(ctx.pos[:, 2].max() - ctx.pos[:, 2].min(), 1e-6))
-        overlays.extend(
-            mo_lobe_svg_items(
-                cfg.mo_contours,
-                cfg.surface_opacity,
-                ctx.scale,
-                ctx.cx,
-                ctx.cy,
-                ctx.canvas_w,
-                ctx.canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=mesh_sw,
-                mesh_inner_width=mesh_inner_sw,
-                flat=cfg.flat_mo,
-                outline_width=cfg.mo_outline_width * ctx.scale_ratio,
-                outline_color=cfg.mo_outline_color,
-                atom_pos=ctx.pos,
-                atom_radii=ctx.radii,
-                fog_enabled=cfg.fog,
-                fog_strength=cfg.fog_strength,
-                fog_col=ctx.fog_col,
-                fog_z_front=mo_fog_z_front,
-                fog_z_range=mo_fog_z_range,
-            )
+    overlays.extend(
+        cube_surface_overlays(
+            cfg,
+            ctx.scale,
+            ctx.cx,
+            ctx.cy,
+            ctx.canvas_w,
+            ctx.canvas_h,
+            stroke_width=mesh_sw,
+            mesh_inner_width=mesh_inner_sw,
+            outline_width=_surface_outline_width(ctx),
+            atom_pos=ctx.pos,
+            atom_radii=ctx.radii,
+            fog_col=ctx.fog_col,
         )
+    )
+
+    for i, ms, lobe in _iter_mol_surfaces(cfg, "interleaved"):
+        ms_lines = _mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}")
+        if ms_lines:
+            overlays.append((lobe.z_depth, ms_lines))
 
     # Stable sort preserves insertion order for ties, keeping NCI items coherent.
     overlays.sort(key=lambda x: x[0])
     return overlays
+
+
+def _iter_mol_surfaces(cfg: RenderConfig, layer: str) -> Iterator[tuple[int, MolecularSurface, LobeContour2D]]:
+    """Yield ``(index, surface, lobe)`` for non-empty molecular surfaces on *layer*."""
+    for i, ms in enumerate(cfg.mol_surfaces):
+        if ms.layer == layer and ms.lobe is not None and ms.lobe.loops:
+            yield i, ms, ms.lobe
+
+
+def _surface_outline_width(
+    ctx: _PaintContext,
+    override_w: float | None = None,
+    surface_style: str | None = None,
+) -> float:
+    """Resolve canvas-relative surface outline width (with built-in ink default for ``creased``)."""
+    from xyzrender.contours import DEFAULT_CREASED_OUTLINE_WIDTH
+
+    raw_w = override_w if override_w is not None else ctx.cfg.surface_outline_width
+    style = surface_style or ctx.cfg.surface_style
+    if style == "creased" and raw_w == 0.0:
+        raw_w = DEFAULT_CREASED_OUTLINE_WIDTH
+    return raw_w * (min(ctx.canvas_w, ctx.canvas_h) / float(REFERENCE_CANVAS))
+
+
+def _mol_surface_svg_lines(
+    ctx: _PaintContext,
+    ms: MolecularSurface,
+    stroke_width: float = 1.5,
+    mesh_inner_width: float = 0.8,
+    *,
+    clip_id: str | None = None,
+) -> list[str]:
+    """Emit SVG elements for one :class:`MolecularSurface`, preserving fallback outline colours."""
+    from xyzrender.mol_surface import molecular_surface_svg
+
+    cfg = ctx.cfg
+    out_w = _surface_outline_width(ctx, ms.outline_width, ms.surface_style)
+    out_col = (ms.outline_color or cfg.surface_outline_color) if out_w > 0 else None
+    return molecular_surface_svg(
+        ms,
+        ctx.scale,
+        ctx.cx,
+        ctx.cy,
+        ctx.canvas_w,
+        ctx.canvas_h,
+        stroke_width=stroke_width,
+        mesh_inner_width=mesh_inner_width,
+        outline_width=out_w,
+        outline_color=out_col,
+        config=cfg,
+        clip_id=clip_id,
+    )
 
 
 def _shaded_stroke(
@@ -1316,7 +1372,7 @@ def _paint_atom(
             svg.append("  " + _sphere_gradient_def(grad_id, stops, sphere=(xi, yi, r_px)))
             fs_atom = blend_fog(stroke_atom, ctx.fog_col, ctx.fog_f[ai]) if cfg.fog else stroke_atom
         else:
-            fog_amount = ctx.fog_f[ai] if cfg.fog else 0.0
+            fog_amount = float(ctx.fog_f[ai]) if cfg.fog else 0.0
             key = (
                 ctx.color_hex[ai],
                 acfg.hue_shift_factor,
@@ -1481,7 +1537,7 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     elif cfg.cbar and cfg.esp_surface is not None:
         cbar_vmin = cfg.esp_surface.esp_vmin
         cbar_vmax = cfg.esp_surface.esp_vmax
-        cbar_palette = cfg.cmap_palette or DEFAULT_ESP_PALETTE
+        cbar_palette = cfg.esp_surface.palette
 
     cb_extra_w = (
         colorbar_extra_width(cbar_vmin, cbar_vmax, fs_label, cfg.cbar_unit)
@@ -1493,8 +1549,8 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
     bonds, has_solid_bond = _drawing_bonds(scene)
     hidden = {i for i, atom in enumerate(atoms) if atom.hidden}
     zr = max(pos[:, 2].max() - pos[:, 2].min(), 1e-6)
-    fog_d = np.clip((pos[:, 2].max() - pos[:, 2] - _FOG_NEAR) / zr, 0.0, 1.0)
-    fog_f = fog_alpha(fog_d, cfg.fog_strength) if cfg.fog else np.zeros(n)
+    fog_d = np.clip((pos[:, 2].max() - pos[:, 2] - FOG_NEAR) / zr, 0.0, 1.0)
+    fog_f = np.round(fog_alpha(fog_d, cfg.fog_strength), 2) if cfg.fog else np.zeros(n)
     fog_col = fog_target(cfg.background, cfg.fog_color)
 
     n_dof_levels = 20
@@ -1567,7 +1623,9 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
         svg.append("  </defs>")
     atom_defs_index = len(svg)
 
-    # --- Back layers: convex hull, unit cell box, z-sorted surface overlays ---
+    # --- Back layers: back molecular surfaces, convex hull, unit cell box, z-sorted surface overlays ---
+    for i, ms, _ in _iter_mol_surfaces(cfg, "back"):
+        svg.extend(_mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}"))
     svg.extend(_convex_hull_svg(ctx, bonds))
     svg.extend(_cell_box_svg(ctx))
     overlays = _build_depth_overlays(ctx, svg, mesh_sw, mesh_inner_sw)
@@ -1747,26 +1805,9 @@ def _paint_svg(scene: DrawingScene, *, _log: bool = True, _unique_ids: bool = Tr
             draw_shaft=False,
         )
 
-    # --- Top layers: density, ESP, VdW, annotations, on-top vectors, colorbar ---
-    if cfg.dens_contours is not None:
-        svg.extend(
-            dens_layers_svg(
-                cfg.dens_contours,
-                cfg.surface_opacity,
-                scale,
-                cx,
-                cy,
-                canvas_w,
-                canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=mesh_sw,
-                mesh_inner_width=mesh_inner_sw,
-            )
-        )
-    if cfg.esp_surface is not None:
-        from xyzrender.esp import esp_surface_svg
-
-        svg.extend(esp_surface_svg(cfg.esp_surface, scale, cx, cy, canvas_w, canvas_h, cfg.surface_opacity))
+    # --- Top layers: molecular surfaces, VdW, annotations, on-top vectors, colorbar ---
+    for i, ms, _ in _iter_mol_surfaces(cfg, "front"):
+        svg.extend(_mol_surface_svg_lines(ctx, ms, mesh_sw, mesh_inner_sw, clip_id=f"msurf_{i}"))
     _paint_vdw_overlay(ctx, svg, z_order, vdw_set, vdw_radii)
     if cfg.annotations:
         svg.extend(
@@ -1888,7 +1929,7 @@ def _draw_arrow_svg(
             escaped_label = html.escape(label, quote=False)
             svg.append(
                 f'  <text x="{lx:.1f}" y="{ly:.1f}" font-size="{fs:.1f}" fill="{color}" '
-                f'font-family="Arial,sans-serif" text-anchor="middle" font-weight="bold">{escaped_label}</text>'
+                f'font-family="{FONT_SANS}" text-anchor="middle" font-weight="bold">{escaped_label}</text>'
             )
 
 
@@ -1900,7 +1941,7 @@ def _text_svg(x: float, y: float, text: str, font_size: float, color: str, *, ha
     """
     escaped = html.escape(text, quote=False)
     attrs = (
-        f'x="{x:.1f}" y="{y:.1f}" font-family="monospace" font-size="{font_size:.1f}px" '
+        f'x="{x:.1f}" y="{y:.1f}" font-family="{FONT_MONO}" font-size="{font_size:.1f}px" '
         f'font-weight="bold" text-anchor="middle" dominant-baseline="central"'
     )
     if halo:

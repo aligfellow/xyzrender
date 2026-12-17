@@ -130,6 +130,27 @@ def resolve_element_set(token: str) -> frozenset[str]:
     )
 
 
+def nodes_by_original_index(graph: nx.Graph) -> dict[int, list[int]]:
+    """Map 0-based original input atom IDs to all matching real non-ghost graph node IDs.
+
+    Handles both filtered graphs (``_ORIGINAL_INDEX_ATTR``) and replicated
+    supercells (``_STYLE_SOURCE``), excluding dummy ``*`` and ghost ``image`` nodes.
+    """
+    from xyzrender.types import _STYLE_SOURCE
+
+    by_orig: dict[int, list[int]] = {}
+    for nid, data in graph.nodes(data=True):
+        if data.get("symbol") == "*" or data.get("image"):
+            continue
+        src = data.get(_STYLE_SOURCE, nid)
+        orig = data.get(
+            _ORIGINAL_INDEX_ATTR,
+            graph.nodes[src].get(_ORIGINAL_INDEX_ATTR, src) if src in graph else src,
+        )
+        by_orig.setdefault(orig, []).append(nid)
+    return by_orig
+
+
 def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
     """Resolve a spec string to a set of 0-indexed atom indices in *graph*.
 
@@ -177,15 +198,28 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
     # Filtered render graphs may carry the original 0-indexed atom number so
     # user-facing selectors can still refer to the input file after relabeling.
     if re.fullmatch(r"\d+(-\d+)?", spec.strip()):
+        from xyzrender.types import _STYLE_SOURCE
+
         stripped = spec.strip()
         if "-" in stripped:
             a, b = stripped.split("-")
             wanted = set(range(int(a) - 1, int(b)))
         else:
             wanted = {int(stripped) - 1}
-        if any(_ORIGINAL_INDEX_ATTR in data for _, data in graph.nodes(data=True)):
-            return {nid for nid, data in graph.nodes(data=True) if data.get(_ORIGINAL_INDEX_ATTR, nid) in wanted}
-        return wanted
+        has_map = any(_ORIGINAL_INDEX_ATTR in data or _STYLE_SOURCE in data for _, data in graph.nodes(data=True))
+        if has_map:
+            by_orig = nodes_by_original_index(graph)
+            out: set[int] = set()
+            for orig in wanted:
+                out.update(by_orig.get(orig, ()))
+            return out
+        # Unfiltered graph: exclude dummy '*' and ghost 'image' nodes while preserving
+        # out-of-range IDs so callers like only/exclude and surf/void validate loudly.
+        return {
+            nid
+            for nid in wanted
+            if nid not in graph or (graph.nodes[nid].get("symbol") != "*" and not graph.nodes[nid].get("image"))
+        }
     # Category / element
     norm = normalize_token(spec)
     symbols = resolve_element_set(norm)
