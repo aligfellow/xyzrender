@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import StringIO
 
 import numpy as np
 import pytest
 from numpy.lib.stride_tricks import sliding_window_view
 
-from tests.conftest import make_cube, make_graph
+from tests.conftest import STRUCTURES, make_cube, make_graph
 from xyzrender.api import render
 from xyzrender.contours import (
     CropWindow,
@@ -29,7 +30,20 @@ from xyzrender.contours import (
     simplify_loop,
     voxel_positions_ang,
 )
-from xyzrender.cube import BOHR_TO_ANG, edt_3d, is_binary_grid, parse_cube, refine_coarse_cube, smooth_binary_cube
+from xyzrender.cube import (
+    BOHR_TO_ANG,
+    _read_cube_values,
+    active_box_3d,
+    active_box_from_field,
+    crop_cube_to_world_box,
+    edt_3d,
+    is_binary_grid,
+    parse_cube,
+    prepare_cube,
+    refine_coarse_cube,
+    slice_cube,
+    smooth_binary_cube,
+)
 from xyzrender.cube_surfaces import find_3d_lobes
 from xyzrender.raycast import _get_isosurface_active_cells
 from xyzrender.types import Molecule, SurfaceCache
@@ -401,3 +415,54 @@ def test_isosurface_active_cells_and_inplace_cube_mutation():
         cube.grid_data[:] = _sphere_field(1.2, binary=binary)
         svg2 = str(render(mol, cube=True, iso=0.5, orient=False))
         assert svg1 != svg2
+
+
+def test_parse_cube_streaming_chunk_boundaries_and_overflow():
+    ref = parse_cube(STRUCTURES / "caffeine_dens.cube")
+    body = "   \n  " + " ".join(f"{v:.6E}" for v in ref.grid_data.ravel()[:500]) + "\r\n   \t  "
+    for chunk_sz in (3, 7, 13, 37):
+        parsed = _read_cube_values(StringIO(body.replace(" ", "\r\n\t   ", 25)), 500, chunk_bytes=chunk_sz)
+        np.testing.assert_allclose(parsed, ref.grid_data.ravel()[:500], rtol=1e-6, atol=1e-7)
+
+    with pytest.raises(ValueError, match="Cube data count mismatch"):
+        _read_cube_values(StringIO("1.0 2.0 3.0 4.0 5.0"), 4, chunk_bytes=5)
+    with pytest.raises(ValueError, match=r"unmatched data|Cube data count mismatch"):
+        _read_cube_values(StringIO("1.0 2.0 bad 4.0"), 4, chunk_bytes=5)
+
+
+def test_active_box_cropping_spikes_oblique_and_bipolar():
+    arr = np.zeros((40, 40, 40), dtype=np.float32)
+    arr[2, 3, 4] = 1.0
+    arr[37, 36, 35] = np.nan
+    arr[18, 19, 20] = arr[19, 20, 21] = 0.8
+
+    assert active_box_3d(np.zeros((5, 5, 5), dtype=bool)) is None
+    assert active_box_from_field(arr, isovalue=0.5, pad=2, ignore_isolated=False) == (0, 22, 1, 23, 2, 24)
+    box = active_box_from_field(arr, isovalue=0.5, pad=2, ignore_isolated=True)
+    assert box == (16, 22, 17, 23, 18, 24)
+
+    ob_steps = np.array([[0.35, 0.08, 0.0], [0.0, 0.35, 0.06], [0.05, 0.0, 0.35]])
+    c_ob = make_cube(arr, origin=(-6.0, -5.0, -4.0), steps=ob_steps, atoms=())
+    cropped = slice_cube(c_ob, box)
+    assert cropped.grid_shape == (6, 6, 6)
+    np.testing.assert_allclose(
+        cropped.origin + np.array([2, 2, 2], dtype=float) @ cropped.steps,
+        c_ob.origin + np.array([18, 19, 20], dtype=float) @ c_ob.steps,
+        atol=1e-12,
+    )
+
+    aux_cropped = crop_cube_to_world_box(
+        make_cube(arr + 1.0, origin=(-6.0, -5.0, -4.0), steps=ob_steps, atoms=()), cropped
+    )
+    assert aux_cropped.grid_shape == cropped.grid_shape
+    np.testing.assert_allclose(aux_cropped.origin, cropped.origin, atol=1e-12)
+
+    aux_far = make_cube(np.ones((8, 8, 8), dtype=np.float32), origin=(500.0, 500.0, 500.0), step=0.3, atoms=())
+    assert crop_cube_to_world_box(aux_far, cropped) is aux_far
+
+    neg_mo = np.zeros((40, 40, 40), dtype=np.float32)
+    neg_mo[18:22, 18:22, 18:22] = -0.2
+    neg_mo[1, 1, 1] = -0.5
+    prep_neg = prepare_cube(make_cube(neg_mo, step=0.3, atoms=()), 0.05, bipolar=True)
+    assert prep_neg.grid_shape == (12, 12, 12)
+    assert float(prep_neg.grid_data.min()) <= -0.19

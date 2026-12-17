@@ -7,7 +7,7 @@ import logging
 import pickle
 import sys
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from html import escape
 from io import BytesIO
@@ -48,6 +48,98 @@ logger = logging.getLogger(__name__)
 _MIN_BONDED_DISTANCE_ANGSTROM = 0.05
 _TARGET_ACTIVE_RMS_DISPLACEMENT_ANGSTROM = 0.25
 _ACTIVE_DISPLACEMENT_FRACTION = 0.10
+_MMAP_THRESHOLD_BYTES = 1024 * 1024
+
+_SURFACE_ARRAY_FIELDS: dict[str, tuple[str, ...]] = {
+    "BoundSurface": ("cube", "aux_cube"),
+    "SurfaceCache": (
+        "prepared_cubes",
+        "refined_cubes",
+        "binary_cubes",
+        "active_cells",
+        "mo_lobe_batches",
+        "nci_worker_data",
+        "cavity_vol",
+    ),
+    "CubeData": ("grid_data",),
+    "MOLobeBatch": ("abs_g", "halos", "lobe_id_flat", "cell_owner_flat", "surf_centers_ang"),
+    "_ActiveIsosurfaceCells": ("active_flat", "surf_centers"),
+    "CavityVolume3D": ("voxels_3d", "cube"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _MmapArrayRef:
+    path: str
+
+
+def _map_shared_surfaces(
+    surfaces: tuple[BoundSurface, ...],
+    caches: tuple[SurfaceCache, ...],
+    fn: Callable[[Any], Any],
+) -> tuple[tuple[BoundSurface, ...], tuple[SurfaceCache, ...]]:
+    memo: dict[int, Any] = {}
+
+    def _walk(obj: Any) -> Any:
+        if isinstance(obj, (np.ndarray, _MmapArrayRef)):
+            return fn(obj)
+        if obj is None or isinstance(obj, (int, float, str, bool, bytes)):
+            return obj
+        key = id(obj)
+        if key in memo:
+            return memo[key]
+        if isinstance(obj, tuple):
+            out: Any = tuple(_walk(v) for v in obj)
+        elif isinstance(obj, dict):
+            out = {k: _walk(v) for k, v in obj.items()}
+        elif (attr_names := _SURFACE_ARRAY_FIELDS.get(type(obj).__name__)) is not None:
+            out = replace(obj, **{name: _walk(getattr(obj, name)) for name in attr_names})
+        else:
+            return obj
+        memo[key] = out
+        return out
+
+    return _walk(surfaces), _walk(caches)
+
+
+def _spill_shared_surfaces(
+    surfaces: tuple[BoundSurface, ...],
+    caches: tuple[SurfaceCache, ...],
+    spool_dir: Path,
+    *,
+    threshold: int | None = None,
+) -> tuple[tuple[BoundSurface, ...], tuple[SurfaceCache, ...]]:
+    eff_threshold = _MMAP_THRESHOLD_BYTES if threshold is None else threshold
+    seen: dict[int, _MmapArrayRef] = {}
+
+    def _spill(val: Any) -> Any:
+        if not isinstance(val, np.ndarray) or val.nbytes < eff_threshold:
+            return val
+        if (ref := seen.get(id(val))) is not None:
+            return ref
+        out_path = spool_dir / f"shared_{len(seen)}.npy"
+        np.save(out_path, val if val.flags.c_contiguous else np.ascontiguousarray(val), allow_pickle=False)
+        ref = _MmapArrayRef(str(out_path))
+        seen[id(val)] = ref
+        return ref
+
+    return _map_shared_surfaces(surfaces, caches, _spill)
+
+
+def _restore_shared_surfaces(
+    surfaces: tuple[BoundSurface, ...],
+    caches: tuple[SurfaceCache, ...],
+) -> tuple[tuple[BoundSurface, ...], tuple[SurfaceCache, ...]]:
+    loaded: dict[str, np.ndarray] = {}
+
+    def _restore(val: Any) -> Any:
+        if not isinstance(val, _MmapArrayRef):
+            return val
+        if val.path not in loaded:
+            loaded[val.path] = np.load(val.path, mmap_mode="r")
+        return loaded[val.path]
+
+    return _map_shared_surfaces(surfaces, caches, _restore)
 
 
 def _progress(current: int, total: int) -> None:
@@ -535,13 +627,22 @@ def _render_rotation_gif(
         logger.info("Rendering bounce GIF (%d frames, axis=%s, amplitude=%.2f°)", n_frames, axis, bounce_degrees)
     else:
         logger.info("Rendering rotation GIF (%d frames, axis=%s)", n_frames, axis)
-    # Cube-invariant work remains shared; each worker computes its contours once.
+    # Cube-invariant work remains shared; pre-build cropped cubes and DDA tables once in the parent.
     surface_caches = tuple(SurfaceCache() for _ in surfaces)
     for surface, cache in zip(surfaces, surface_caches, strict=True):
         recompute_surface(surface, graph, config, cache, state=state, prime_only=True, legend=scene.legend)
     extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches, clip_radius=focus_clip_r)
     if focused_protein:
         extra_bounds = None
+    worker_surfaces = surfaces
+    if any(s.cube is not None for s in surfaces):
+        from xyzrender.cube_surfaces import prepare_gif_cube_surface
+
+        worker_surfaces = tuple(
+            prepare_gif_cube_surface(s, c) if s.cube is not None else s
+            for s, c in zip(surfaces, surface_caches, strict=True)
+        )
+    shared_surfaces = (worker_surfaces, surface_caches) if worker_surfaces else None
     shared_proteins: tuple[Any, tuple[Any, ...]] | None = None
     template_overlay_meta: list[tuple[Any, Any]] = []
     template_state = state
@@ -558,13 +659,17 @@ def _render_rotation_gif(
         scene=drawing_scene(graph, config, scene.legend, template_state),
         rotation_axis=axis_vec,
         rotation_center=pivot,
-        surfaces=surfaces,
-        surface_caches=surface_caches,
         overlay_meta=template_overlay_meta,
     )
     items = ((idx, float(angle)) for idx, angle in enumerate(angles))
     pngs = _parallel_render(
-        worker, items, n_frames, center=center, extra_bounds=extra_bounds, shared_proteins=shared_proteins
+        worker,
+        items,
+        n_frames,
+        center=center,
+        extra_bounds=extra_bounds,
+        shared_proteins=shared_proteins,
+        shared_surfaces=shared_surfaces,
     )
     _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
@@ -828,14 +933,17 @@ def _render_rot_frame(
     scene: DrawingScene,
     rotation_axis: np.ndarray,
     rotation_center: np.ndarray,
-    surfaces: tuple[BoundSurface, ...],
-    surface_caches: tuple[SurfaceCache, ...],
+    surfaces: tuple[BoundSurface, ...] = (),
+    surface_caches: tuple[SurfaceCache, ...] = (),
     spool_dir: str,
     overlay_meta: list[tuple[Any, Any]] = [],  # noqa: B006
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
     """Prepare one owned rotation task; worker-shared inputs are never mutated."""
     idx, angle = idx_angle
     frame_scene = copy.deepcopy(scene)
+    shared_surfaces = _POOL_SHARED_SURFACES.get()
+    if shared_surfaces is not None:
+        surfaces, surface_caches = shared_surfaces
     shared_proteins = _POOL_SHARED_PROTEINS.get()
     if shared_proteins is not None:
         shared_prot, shared_ov_prots = shared_proteins
@@ -878,15 +986,22 @@ _POOL_WORKER_FN: ContextVar[Callable | None] = ContextVar("_POOL_WORKER_FN", def
 _POOL_SHARED_PROTEINS: ContextVar[tuple[Any, tuple[Any, ...]] | None] = ContextVar(
     "_POOL_SHARED_PROTEINS", default=None
 )
+_POOL_SHARED_SURFACES: ContextVar[tuple[tuple[BoundSurface, ...], tuple[SurfaceCache, ...]] | None] = ContextVar(
+    "_POOL_SHARED_SURFACES", default=None
+)
 
 
 def _init_pool_worker(
     fn: Callable | None,
     shared_proteins: tuple[Any, tuple[Any, ...]] | None = None,
+    shared_surfaces: tuple[tuple[BoundSurface, ...], tuple[SurfaceCache, ...]] | None = None,
 ) -> None:
-    """Install the per-pool frame worker and immutable protein assets in worker context."""
+    """Install the per-pool frame worker and OS-shared read-only protein/surface assets."""
     _POOL_WORKER_FN.set(fn)
     _POOL_SHARED_PROTEINS.set(shared_proteins)
+    _POOL_SHARED_SURFACES.set(
+        _restore_shared_surfaces(shared_surfaces[0], shared_surfaces[1]) if shared_surfaces is not None else None
+    )
 
 
 def _run_pool_worker(item):
@@ -904,14 +1019,16 @@ def _parallel_render(
     extra_bounds: tuple[np.ndarray, np.ndarray] | None = None,
     frame_label: str | None = None,
     shared_proteins: tuple[Any, tuple[Any, ...]] | None = None,
+    shared_surfaces: tuple[tuple[BoundSurface, ...], tuple[SurfaceCache, ...]] | None = None,
+    mmap_threshold: int | None = None,
 ) -> list[bytes]:
     """Spool prepared scenes, fit their footprints, then paint with one pool.
 
     Preparation returns only bounds; graph/contour payloads stay in temporary
-    files until their paint task consumes them. Installing *worker* and
-    *shared_proteins* via the pool initializer avoids re-pickling cube grids and
-    immutable protein coordinates on every frame and keeps per-worker surface
-    caches warm across frames on both ``fork`` and ``spawn``.
+    files until their paint task consumes them. Installing *worker*,
+    *shared_proteins*, and memory-mapped *shared_surfaces* via the pool
+    initializer shares one OS page-cache copy of large volumetric arrays across
+    all workers identically on ``fork``, ``forkserver``, and ``spawn``.
     """
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
@@ -922,18 +1039,24 @@ def _parallel_render(
     n_workers = min(total, multiprocessing.cpu_count()) or 1
     with TemporaryDirectory(prefix="xyzrender-frames-") as spool_dir:
         bound_worker = partial(worker, spool_dir=spool_dir)
+        pool_surfaces = (
+            _spill_shared_surfaces(shared_surfaces[0], shared_surfaces[1], Path(spool_dir), threshold=mmap_threshold)
+            if (not inline and shared_surfaces is not None)
+            else shared_surfaces
+        )
         pool = (
             None
             if inline
             else ProcessPoolExecutor(
                 max_workers=n_workers,
                 initializer=_init_pool_worker,
-                initargs=(bound_worker, shared_proteins),
+                initargs=(bound_worker, shared_proteins, pool_surfaces),
             )
         )
         # Context-local bindings keep inline/hooked execution thread-safe and release references on exit.
         tok_worker = _POOL_WORKER_FN.set(bound_worker)
         tok_proteins = _POOL_SHARED_PROTEINS.set(shared_proteins)
+        tok_surfaces = _POOL_SHARED_SURFACES.set(shared_surfaces)
         try:
             bounds = _collect_jobs(pool, bound_worker if pool is None else _run_pool_worker, items, total)
             span, center_xy = animation_viewport(bounds, center, extra_bounds=extra_bounds)
@@ -942,6 +1065,7 @@ def _parallel_render(
         finally:
             _POOL_WORKER_FN.reset(tok_worker)
             _POOL_SHARED_PROTEINS.reset(tok_proteins)
+            _POOL_SHARED_SURFACES.reset(tok_surfaces)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
 

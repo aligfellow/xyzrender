@@ -65,10 +65,18 @@ from xyzrender.contours import (
     tight_loop_bounds,
     voxel_positions_ang,
 )
-from xyzrender.cube import CubeData, prepare_cube, refine_coarse_cube
+from xyzrender.cube import (
+    CubeData,
+    active_box_from_field,
+    crop_cube_to_world_box,
+    prepare_cube,
+    refine_coarse_cube,
+    slice_cube,
+)
 from xyzrender.raycast import (
     CubeRaycast2D,
     MOLobeBatch,
+    _get_isosurface_active_cells,
     prepare_mo_lobe_batch,
     raycast_cube_isosurface,
     raycast_cube_lobes,
@@ -88,9 +96,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _N_LAYERS = 6  # default contour ring count for schematic density / ESP modes
-_MO_OUTER_BLUR = 0.7
 _NCI_MIN_REGION_VOLUME_BOHR3 = 0.1
-_NCI_OUTER_BLUR = 0.65
 _NCI_MIN_PERIMETER = 3.5
 
 
@@ -156,7 +162,6 @@ def _attach_lobe_wireframe(
     surface_style: str,
     surface_bands: int | None,
     *,
-    outer_blur: float,
     min_perimeter: float,
     dot_default: int,
     contour_default: int,
@@ -165,7 +170,7 @@ def _attach_lobe_wireframe(
 ) -> None:
     """Populate wireframe ``mesh_iso_loops`` / ``mesh_grid_lines`` on one ray-cast lobe."""
     rc_crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, rc.resolution, 0, rc.resolution, rc.resolution)
-    mv_sm = gaussian_blur_2d(rc_crop.slice_of(rc.max_val), outer_blur)
+    mv_c = rc_crop.slice_of(rc.max_val)
     n_iso = (
         0
         if surface_style == "mesh"
@@ -181,7 +186,7 @@ def _attach_lobe_wireframe(
         else mesh_default
     )
     iso_loops, grid_lines = extract_mesh_geometry(
-        mv_sm,
+        mv_c,
         isovalue,
         np.array([rc_crop.r0, rc_crop.c0], dtype=float),
         n_iso_levels=n_iso,
@@ -252,7 +257,6 @@ def _raycast_and_contour_lobes(
     surface_style: str,
     surface_bands: int | None,
     surface_gradient_strength: float,
-    outer_blur: float,
     min_perimeter: float,
     outer_spacing: float,
     band_min_perimeter: float,
@@ -292,7 +296,6 @@ def _raycast_and_contour_lobes(
             phase=lobe.phase,
             surface_style=surface_style,
             surface_bands=surface_bands,
-            outer_blur=outer_blur,
             min_perimeter=min_perimeter,
             outer_spacing=outer_spacing,
             outer_tol=None if is_wire else 0.20,
@@ -313,7 +316,6 @@ def _raycast_and_contour_lobes(
                 isovalue,
                 surface_style,
                 surface_bands,
-                outer_blur=outer_blur,
                 min_perimeter=band_min_perimeter,
                 dot_default=dot_d,
                 contour_default=cont_d,
@@ -484,10 +486,10 @@ def build_density_contours(
         res = rc.resolution
         crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, res, 0, res, res)
         hit_c = crop.slice_of(rc.hit)
-        dens_max_sm = gaussian_blur_2d(crop.slice_of(rc.max_val), 1.0)
+        mv_c = crop.slice_of(rc.max_val)
         is_wire = surface_style in WIREFRAME_STYLES
         outer_loops = pad_and_contour(
-            dens_max_sm,
+            mv_c,
             isovalue,
             crop,
             min_perimeter=8.0,
@@ -501,19 +503,18 @@ def build_density_contours(
                 if surface_style == "mesh":
                     logger.info("Density: mesh style not supported, using contour instead")
                 zf_c = crop.slice_of(rc.z_front)
-                outer_mask = hit_c & (dens_max_sm >= isovalue)
                 n_iso = (
                     max(2, int(surface_bands)) if surface_bands is not None else (12 if surface_style == "dot" else 10)
                 )
                 for lps in extract_elevation_contours(
-                    zf_c, outer_mask, crop, n_levels=n_iso, min_perimeter=6.0, spacing=2.4
+                    zf_c, hit_c, crop, n_levels=n_iso, min_perimeter=6.0, spacing=2.4
                 ):
                     lc.mesh_iso_loops.extend(lps)
                 layers.append(lc)
             else:
                 n_rings = max(2, int(surface_bands)) if surface_bands is not None else n_layers
                 layers = extract_schematic_rings(
-                    cube, dens_max_sm, outer_loops, isovalue, crop, n_rings, z_depth=z_depth, upper_dens=upper_dens
+                    cube, mv_c, outer_loops, isovalue, crop, n_rings, z_depth=z_depth, upper_dens=upper_dens
                 )
 
     total_loops = sum(len(lc.loops) for lc in layers)
@@ -739,6 +740,15 @@ def _sample_esp_seg_bins(
     return np.clip(np.floor(val * n_bins).astype(np.int32), 0, n_bins - 1)
 
 
+def _prepare_aux_cube(aux_cube: CubeData, ref_cube: CubeData, cache: SurfaceCache | None) -> CubeData:
+    sub = (
+        aux_cube
+        if (cache is not None and ("aux", None, False) in cache.prepared_cubes)
+        else crop_cube_to_world_box(aux_cube, ref_cube, pad=4)
+    )
+    return prepare_cube(sub, cache=cache, cache_key="aux")
+
+
 def build_esp_surface(
     dens_cube: CubeData,
     esp_cube: CubeData,
@@ -764,7 +774,7 @@ def build_esp_surface(
 ) -> ESPSurface:
     """Build a pure-vector scalar-mapped surface via exact 3D cube ray-casting."""
     dens_cube = prepare_cube(dens_cube, params.isovalue, cache=cache, cache_key="primary")
-    esp_cube = prepare_cube(esp_cube, cache=cache, cache_key="aux")
+    esp_cube = _prepare_aux_cube(esp_cube, dens_cube, cache)
     isovalue = params.isovalue
 
     rc = raycast_cube_isosurface(
@@ -809,9 +819,8 @@ def build_esp_surface(
         esp_vmin, esp_vmax = map(float, np.percentile(esp_above, [4, 96]))
 
     is_wireframe = surface_style in WIREFRAME_STYLES
-    dens_max_sm = gaussian_blur_2d(mv_c, 1.0)
     outer_loops = pad_and_contour(
-        dens_max_sm,
+        mv_c,
         isovalue,
         crop,
         min_perimeter=MIN_LOOP_PERIMETER,
@@ -904,7 +913,7 @@ def build_esp_surface(
             z_lo, z_hi = map(float, np.percentile(z_above, [2, 98])) if z_above.size else (0.0, 1.0)
             zf_sm = gaussian_blur_2d(extrapolate_outside_mask(zf_c, hit_c, 1.4, outside_value=z_lo), 0.9)
             z_norm = np.clip((zf_sm - z_lo) / max(z_hi - z_lo, 1e-6), 0.0, 1.0)
-            d_ratio = dens_max_sm / max(isovalue, 1e-12)
+            d_ratio = mv_c / max(isovalue, 1e-12)
             dome = np.where(
                 d_ratio >= 1.0,
                 np.minimum(1.0, (d_ratio - 1.0) * 0.6) * (0.18 + 0.82 * z_norm),
@@ -935,9 +944,7 @@ def build_esp_surface(
                     )
     else:
         n_rings = max(2, int(surface_bands)) if surface_bands is not None else n_layers
-        layers = extract_schematic_rings(
-            dens_cube, dens_max_sm, outer_loops, isovalue, crop, n_rings, upper_dens=upper_dens
-        )
+        layers = extract_schematic_rings(dens_cube, mv_c, outer_loops, isovalue, crop, n_rings, upper_dens=upper_dens)
 
     logger.debug(
         "Pure-SVG Ray-Cast ESP (%s): %d ESP bands, %d layers, %d mesh lines, ESP [%.4g, %.4g]",
@@ -991,7 +998,7 @@ def prime_esp_cache(
     if need_upper:
         cache.upper_dens = schematic_upper_density(dens_r, params.isovalue)
     if need_range:
-        esp_r = prepare_cube(esp_cube, cache=cache, cache_key="aux")
+        esp_r = _prepare_aux_cube(esp_cube, dens_r, cache)
         iso_range = esp_isosurface_range(dens_r, esp_r, params.isovalue, symm=config.cmap_symm)
         if iso_range is not None:
             cache.esp_range = iso_range
@@ -1237,7 +1244,7 @@ def build_mo_contours(
     """Build bipolar MO contours via single-pass batched 3D DDA ray-casting."""
     isovalue = params.isovalue
     if lobes_3d is None and lobe_batch is None:
-        cube = prepare_cube(cube, isovalue)
+        cube = prepare_cube(cube, isovalue, bipolar=True)
     pos_color = resolve_color(params.pos_color)
     neg_color = resolve_color(params.neg_color)
 
@@ -1282,7 +1289,6 @@ def build_mo_contours(
         surface_style=surface_style,
         surface_bands=surface_bands,
         surface_gradient_strength=surface_gradient_strength,
-        outer_blur=_MO_OUTER_BLUR,
         min_perimeter=8.0,
         outer_spacing=2.2,
         band_min_perimeter=5.0,
@@ -1365,7 +1371,7 @@ def _get_mo_lobe_batch(
     cache: SurfaceCache | None = None,
 ) -> MOLobeBatch:
     """Lazily build and cache multi-lobe ownership/halo tables within an operation cache."""
-    key = (id(cube), id(cube.grid_data), float(isovalue))
+    key = (cube.grid_shape, float(isovalue))
     if cache is not None and key in cache.mo_lobe_batches:
         return cache.mo_lobe_batches[key]
     batch = prepare_mo_lobe_batch(cube, isovalue, [lb.flat_indices for lb in lobes_3d], [lb.phase for lb in lobes_3d])
@@ -1377,7 +1383,7 @@ def _get_mo_lobe_batch(
 def prime_mo_cache(cube: CubeData, isovalue: float, cache: SurfaceCache) -> None:
     """Populate compact 3D lobe indices and voxel coordinates once per cube."""
     if cache.mo_lobes_3d is None:
-        cube_r = prepare_cube(cube, isovalue, cache=cache, cache_key="primary")
+        cube_r = prepare_cube(cube, isovalue, bipolar=True, cache=cache, cache_key="primary")
         lobes = find_3d_lobes(cube_r.grid_data, isovalue, steps=cube_r.steps)
         cache.mo_lobes_3d = lobes
         cache.mo_lobe_pos = [voxel_positions_ang(cube_r, lb.flat_indices) for lb in lobes]
@@ -1434,9 +1440,18 @@ def _validate_surface_cube_compatibility(color_cube: CubeData, surface_cube: Cub
 
 def classify_surface_field(surface_data: np.ndarray) -> str:
     """Classify a surface cube as ``"low_field"`` (NCIPLOT RDG) or ``"high_field"`` (IGMH δg)."""
-    finite = surface_data[np.isfinite(surface_data)]
+    flat = surface_data.ravel()
+    stride = max(1, flat.size // 200_000)
+    sample = flat[::stride]
+    finite = sample[np.isfinite(sample)]
     if finite.size == 0 or np.isclose(float(np.max(finite)), 0.0):
-        return _SURFACE_MODE_LOW
+        if stride == 1 or not any(
+            (fin := sl[np.isfinite(sl)]).size and not np.isclose(float(fin.max()), 0.0) for sl in surface_data
+        ):
+            return _SURFACE_MODE_LOW
+        if finite.size > 0:
+            return _SURFACE_MODE_HIGH
+        finite = flat[np.isfinite(flat)]
     return _SURFACE_MODE_LOW if float(np.percentile(finite, 5)) >= _NEAR_ZERO_FLOOR else _SURFACE_MODE_HIGH
 
 
@@ -1500,11 +1515,35 @@ def _prepare_nci_cubes(
     surface_mode: str,
     dens_cutoff: float | None = None,
 ) -> tuple[CubeData, CubeData]:
-    """Build normalized positive-inside NCI field cube and refine both cubes along the exact same axes."""
-    raw_field = build_nci_field_cube(grad_cube, dens_cube, isovalue, surface_mode=surface_mode, dens_cutoff=dens_cutoff)
+    """Crop paired NCI cubes to their active AABB, build normalized field, and refine along matching axes."""
+    if surface_mode not in (_SURFACE_MODE_LOW, _SURFACE_MODE_HIGH):
+        raise ValueError(f"Unknown surface mode: {surface_mode!r}")
+    box = active_box_from_field(
+        grad_cube.grid_data,
+        isovalue=isovalue,
+        mode="lt" if surface_mode == _SURFACE_MODE_LOW else "gt",
+        aux_grid=dens_cube.grid_data if dens_cutoff is not None else None,
+        aux_abs_max=dens_cutoff,
+        pad=4,
+        ignore_isolated=True,
+    )
+    if box is None:
+        tiny = tuple(min(2, n) for n in grad_cube.grid_shape)
+        t0, t1, t2 = tiny
+        return (
+            replace(grad_cube, grid_shape=tiny, grid_data=np.zeros(tiny, dtype=np.float32), mo_index=None),
+            replace(
+                dens_cube,
+                grid_shape=tiny,
+                grid_data=np.ascontiguousarray(dens_cube.grid_data[:t0, :t1, :t2], dtype=np.float32),
+            ),
+        )
+    grad_sub = slice_cube(grad_cube, box)
+    dens_sub = slice_cube(dens_cube, box)
+    raw_field = build_nci_field_cube(grad_sub, dens_sub, isovalue, surface_mode=surface_mode, dens_cutoff=dens_cutoff)
     field_cube = refine_coarse_cube(raw_field)
-    refined_axes = tuple(ax for ax in range(3) if field_cube.grid_shape[ax] != grad_cube.grid_shape[ax])
-    dens_r = refine_coarse_cube(dens_cube, axes=refined_axes) if refined_axes else dens_cube
+    refined_axes = tuple(ax for ax in range(3) if field_cube.grid_shape[ax] != grad_sub.grid_shape[ax])
+    dens_r = refine_coarse_cube(dens_sub, axes=refined_axes) if refined_axes else dens_sub
     return field_cube, dens_r
 
 
@@ -1658,7 +1697,6 @@ def build_nci_contours(
         surface_style=surface_style,
         surface_bands=surface_bands,
         surface_gradient_strength=surface_gradient_strength,
-        outer_blur=_NCI_OUTER_BLUR,
         min_perimeter=_NCI_MIN_PERIMETER,
         outer_spacing=1.6,
         band_min_perimeter=_NCI_MIN_PERIMETER,
@@ -1695,15 +1733,7 @@ def _get_nci_worker_data(
     cache: SurfaceCache | None = None,
 ) -> tuple[CubeData, CubeData, MOLobeBatch | None]:
     """Lazily build and cache refined NCI cubes + DDA batch within an operation cache."""
-    key = (
-        id(grad_cube),
-        id(grad_cube.grid_data),
-        id(dens_cube),
-        id(dens_cube.grid_data),
-        surface_mode,
-        float(isovalue),
-        dens_cutoff,
-    )
+    key = (surface_mode, float(isovalue), dens_cutoff)
     if cache is not None and key in cache.nci_worker_data:
         return cache.nci_worker_data[key]
     field_cube, dens_r = _prepare_nci_cubes(
@@ -1841,6 +1871,44 @@ def prime_cube_surface(graph: nx.Graph, cfg: RenderConfig, surface: BoundSurface
     cube_frame_bounds(surface.cube, graph, cache, surface.pose)
 
 
+def prepare_gif_cube_surface(surface: BoundSurface, cache: SurfaceCache) -> BoundSurface:
+    """Pre-build cropped cubes and DDA lookup tables once in the parent for shared GIF workers."""
+    from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
+
+    if surface.cube is None:
+        return surface
+    params = surface.params
+    if isinstance(params, MOParams):
+        prime_mo_cache(surface.cube, params.isovalue, cache)
+        cube_r = prepare_cube(surface.cube, params.isovalue, bipolar=True, cache=cache, cache_key="primary")
+        if cache.mo_lobes_3d:
+            _get_mo_lobe_batch(cube_r, params.isovalue, cache.mo_lobes_3d, cache=cache)
+        return replace(surface, cube=cube_r)
+    if isinstance(params, NCIParams) and surface.aux_cube is not None:
+        prime_nci_cache(surface.cube, surface.aux_cube, params, cache, iso_was_explicit=surface.iso_was_explicit)
+        if cache.nci_iso is not None and cache.nci_mode is not None:
+            field_cube, dens_r, _ = _get_nci_worker_data(
+                surface.aux_cube,
+                surface.cube,
+                cache.nci_iso,
+                surface_mode=cache.nci_mode,
+                dens_cutoff=params.dens_cutoff,
+                regions=cache.nci_regions or [],
+                cache=cache,
+            )
+            return replace(surface, cube=dens_r, aux_cube=field_cube)
+    elif isinstance(params, (DensParams, ESPParams)):
+        dens_r = prepare_cube(surface.cube, params.isovalue, cache=cache, cache_key="primary")
+        _get_isosurface_active_cells(dens_r, params.isovalue, cache=cache)
+        aux_r = (
+            _prepare_aux_cube(surface.aux_cube, dens_r, cache)
+            if (isinstance(params, ESPParams) and surface.aux_cube is not None)
+            else surface.aux_cube
+        )
+        return replace(surface, cube=dens_r, aux_cube=aux_r)
+    return surface
+
+
 def project_cube_surface(
     graph: nx.Graph,
     cfg: RenderConfig,
@@ -1863,7 +1931,7 @@ def project_cube_surface(
     if isinstance(params, MOParams):
         if cache is not None:
             prime_mo_cache(surface.cube, params.isovalue, cache)
-            cube_in = prepare_cube(surface.cube, params.isovalue, cache=cache, cache_key="primary")
+            cube_in = prepare_cube(surface.cube, params.isovalue, bipolar=True, cache=cache, cache_key="primary")
             lobes_3d = cache.mo_lobes_3d
             assert lobes_3d is not None
             lobe_pos_list = cache.mo_lobe_pos

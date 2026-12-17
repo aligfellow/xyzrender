@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d
+from xyzrender.cube import BOHR_TO_ANG, CubeData, active_box_3d, unravel_flat_3d
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -303,13 +303,17 @@ def boundary_mask_3d(mask: np.ndarray, *, pad_value: bool = False) -> np.ndarray
 
 def connected_components_3d_flat(mask: np.ndarray, *, min_cells: int = 1, connectivity: int = 6) -> list[np.ndarray]:
     """Return 6- or 26-connected 3D foreground components of *mask* as flat C-order index arrays."""
-    m = np.asarray(mask) != 0
-    if not m.any():
+    m = np.asarray(mask, dtype=bool)
+    box = active_box_3d(m, pad=0)
+    if box is None:
         return []
-    n1, n2, n3 = m.shape
+    i0, i1, j0, j1, k0, k1 = box
+    _, n2, n3 = m.shape
     s1, s2 = n2 * n3, n3
-    ps2 = n3 + 2
-    ps1 = (n2 + 2) * ps2
+    sub = m[i0:i1, j0:j1, k0:k1]
+    l1, l2, l3 = sub.shape
+    ps2 = l3 + 2
+    ps1 = (l2 + 2) * ps2
     if connectivity == 26:
         offsets = tuple(
             di * ps1 + dj * ps2 + dk
@@ -320,10 +324,10 @@ def connected_components_3d_flat(mask: np.ndarray, *, min_cells: int = 1, connec
         )
     else:
         offsets = (-ps1, ps1, -ps2, ps2, -1, 1)
-    padded = np.zeros((n1 + 2, n2 + 2, n3 + 2), dtype=np.uint8)
-    padded[1:-1, 1:-1, 1:-1] = m
+    padded = np.zeros((l1 + 2, l2 + 2, l3 + 2), dtype=np.uint8)
+    padded[1:-1, 1:-1, 1:-1] = sub
     seeds = np.flatnonzero(padded).tolist()
-    buf = bytearray(padded.tobytes())
+    buf = bytearray(padded.ravel())
     comps: list[np.ndarray] = []
     for seed in seeds:
         if not buf[seed]:
@@ -341,8 +345,8 @@ def connected_components_3d_flat(mask: np.ndarray, *, min_cells: int = 1, connec
                     stack.append(nb)
         if len(comp_p) >= min_cells:
             cp = np.array(comp_p, dtype=np.intp)
-            pi, pj, pk = unravel_flat_3d(cp, (n1 + 2, n2 + 2, n3 + 2))
-            comps.append((pi - 1) * s1 + (pj - 1) * s2 + (pk - 1))
+            pi, pj, pk = unravel_flat_3d(cp, (l1 + 2, l2 + 2, l3 + 2))
+            comps.append((pi - 1 + i0) * s1 + (pj - 1 + j0) * s2 + (pk - 1 + k0))
     return comps
 
 
@@ -1669,7 +1673,6 @@ def raycast_to_shaded_lobe(
     surface_style: str = "banded",
     surface_bands: int | None = None,
     pad: int = 6,
-    outer_blur: float = 1.0,
     min_perimeter: float = 8.0,
     outer_spacing: float = 1.8,
     outer_tol: float | None = 0.20,
@@ -1689,7 +1692,7 @@ def raycast_to_shaded_lobe(
     mv_c = rc_crop.slice_of(rc.max_val)
     nrm_c = rc_crop.slice_of(rc.normals)
     outer_loops = pad_and_contour(
-        gaussian_blur_2d(mv_c, outer_blur),
+        mv_c,
         isovalue,
         rc_crop,
         min_perimeter=min_perimeter,

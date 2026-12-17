@@ -13,12 +13,15 @@ from xyzgraph import DATA
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import TextIO
 
     from xyzrender.types import SurfaceCache
 
 logger = logging.getLogger(__name__)
 
 BOHR_TO_ANG = 0.52918
+_PARSE_CHUNK_BYTES = 256 * 1024
+_CROP_MIN_SAVINGS_RATIO = 0.75
 
 
 # ---------------------------------------------------------------------------
@@ -41,6 +44,38 @@ class CubeData:
 # ---------------------------------------------------------------------------
 # Cube file parser
 # ---------------------------------------------------------------------------
+
+
+def _read_cube_values(f: TextIO, expected: int, *, chunk_bytes: int = _PARSE_CHUNK_BYTES) -> np.ndarray:
+    out = np.empty(expected, dtype=np.float32)
+    filled = 0
+    leftover = ""
+    while True:
+        raw = f.read(chunk_bytes)
+        if not raw:
+            text, leftover = leftover, ""
+        else:
+            buf = leftover + raw
+            if buf[-1].isspace():
+                text, leftover = buf, ""
+            else:
+                cut = next((i for i in range(len(buf) - 1, -1, -1) if buf[i].isspace()), -1)
+                if cut < 0:
+                    leftover = buf
+                    continue
+                text, leftover = buf[: cut + 1], buf[cut + 1 :]
+        if text and not text.isspace():
+            vals = np.fromstring(text, dtype=np.float32, sep=" ")
+            end = filled + vals.size
+            if end > expected:
+                raise ValueError(f"Cube data count mismatch: got at least {end}, expected {expected}")
+            out[filled:end] = vals
+            filled = end
+        if not raw:
+            break
+    if filled != expected:
+        raise ValueError(f"Cube data count mismatch: got {filled}, expected {expected}")
+    return out
 
 
 def parse_cube(path: str | Path) -> CubeData:
@@ -94,13 +129,9 @@ def parse_cube(path: str | Path) -> CubeData:
             if len(mo_parts) >= 2:
                 mo_index = int(mo_parts[1])
 
-        # Volumetric data — parse all remaining floats directly as float32 (halves RAM & avoids copies)
-        grid_data = np.fromstring(f.read(), dtype=np.float32, sep=" ")
+        expected = grid_shape[0] * grid_shape[1] * grid_shape[2]
+        grid_data = _read_cube_values(f, expected)
 
-    expected = grid_shape[0] * grid_shape[1] * grid_shape[2]
-    if grid_data.size != expected:
-        msg = f"Cube data count mismatch: got {grid_data.size}, expected {expected}"
-        raise ValueError(msg)
     grid_data = grid_data.reshape(grid_shape)
 
     logger.debug(
@@ -127,6 +158,152 @@ def parse_cube(path: str | Path) -> CubeData:
 
 _COARSE_STEP_BOHR = 0.40  # physical threshold: refine only coarse grids (> 0.40 Bohr / ~0.21 A)
 _MAX_REFINED_VOXELS = 1_500_000  # hard 6 MB float32 ceiling so large coarse grids stay lightweight
+
+
+def _pad_box(
+    i0: int, i1: int, j0: int, j1: int, k0: int, k1: int, shape: tuple[int, int, int], pad: int
+) -> tuple[int, int, int, int, int, int]:
+    nx, ny, nz = shape
+    return max(0, i0 - pad), min(nx, i1 + pad), max(0, j0 - pad), min(ny, j1 + pad), max(0, k0 - pad), min(nz, k1 + pad)
+
+
+def active_box_3d(mask: np.ndarray, pad: int = 0) -> tuple[int, int, int, int, int, int] | None:
+    """Tight padded ``(i0, i1, j0, j1, k0, k1)`` bounds of True voxels."""
+    if mask.size == 0:
+        return None
+    xy = np.any(mask, axis=2)
+    if not xy.any():
+        return None
+    xs = np.flatnonzero(np.any(xy, axis=1))
+    ys = np.flatnonzero(np.any(xy, axis=0))
+    i0, i1 = int(xs[0]), int(xs[-1]) + 1
+    j0, j1 = int(ys[0]), int(ys[-1]) + 1
+    zs = np.flatnonzero(np.any(mask[i0:i1, j0:j1, :], axis=(0, 1)))
+    return _pad_box(i0, i1, j0, j1, int(zs[0]), int(zs[-1]) + 1, mask.shape, pad)
+
+
+def _neighbors_2d(m: np.ndarray, *, include_self: bool = True) -> np.ndarray:
+    p = np.pad(m, 1)
+    h = p[:, :-2] | p[:, 1:-1] | p[:, 2:]
+    if include_self:
+        return h[:-2] | h[1:-1] | h[2:]
+    return h[:-2] | p[1:-1, :-2] | p[1:-1, 2:] | h[2:]
+
+
+def active_box_from_field(
+    grid: np.ndarray,
+    *,
+    isovalue: float,
+    mode: str = "ge",
+    aux_grid: np.ndarray | None = None,
+    aux_abs_max: float | None = None,
+    pad: int = 4,
+    ignore_isolated: bool = False,
+) -> tuple[int, int, int, int, int, int] | None:
+    """Slice-by-slice active bounds in O(ny * nz) RAM; optionally skips isolated 1-voxel spikes."""
+    nx, ny, nz = grid.shape
+    if grid.size == 0:
+        return None
+    scalar = grid.dtype.type if np.issubdtype(grid.dtype, np.floating) else np.float32
+    iso_v, neg_iso_v = scalar(isovalue), scalar(-isovalue)
+    cut_v = (
+        None
+        if aux_abs_max is None
+        else (
+            aux_grid.dtype.type(aux_abs_max)
+            if aux_grid is not None and np.issubdtype(aux_grid.dtype, np.floating)
+            else np.float32(aux_abs_max)
+        )
+    )
+    neg_cut_v = None if cut_v is None else -cut_v
+
+    def _slice_mask(i: int) -> np.ndarray:
+        sl = grid[i]
+        if mode == "ge":
+            m = sl >= iso_v
+        elif mode == "abs_ge":
+            m = (sl >= iso_v) | (sl <= neg_iso_v)
+        elif mode == "lt":
+            m = sl < iso_v
+        elif mode == "gt":
+            m = sl > iso_v
+        else:
+            raise ValueError(f"Unknown active-box mode: {mode!r}")
+        if aux_grid is not None and cut_v is not None and neg_cut_v is not None:
+            asl = aux_grid[i]
+            m &= (asl >= neg_cut_v) & (asl <= cut_v)
+        return m
+
+    yz = np.zeros((ny, nz), dtype=bool)
+    i0, i1 = nx, -1
+    m_prev: np.ndarray | None = None
+    m_cur: np.ndarray | None = _slice_mask(0) if ignore_isolated else None
+    for i in range(nx):
+        if ignore_isolated:
+            assert m_cur is not None
+            m_next = _slice_mask(i + 1) if i + 1 < nx else None
+            if m_cur.any():
+                nb = _neighbors_2d(m_cur, include_self=False)
+                if m_prev is not None and m_prev.any():
+                    nb |= _neighbors_2d(m_prev)
+                if m_next is not None and m_next.any():
+                    nb |= _neighbors_2d(m_next)
+                kept = m_cur & nb
+            else:
+                kept = m_cur
+            m_prev, m_cur = m_cur, m_next
+        else:
+            kept = _slice_mask(i)
+        if kept.any():
+            if i0 == nx:
+                i0 = i
+            i1 = i
+            yz |= kept
+    if i1 < 0:
+        return None
+    ys = np.flatnonzero(np.any(yz, axis=1))
+    zs = np.flatnonzero(np.any(yz, axis=0))
+    return _pad_box(i0, i1 + 1, int(ys[0]), int(ys[-1]) + 1, int(zs[0]), int(zs[-1]) + 1, (nx, ny, nz), pad)
+
+
+def slice_cube(
+    cube: CubeData,
+    box: tuple[int, int, int, int, int, int],
+    *,
+    min_savings_ratio: float = _CROP_MIN_SAVINGS_RATIO,
+) -> CubeData:
+    """Crop *cube* to ``(i0, i1, j0, j1, k0, k1)`` with an exact origin shift."""
+    i0, i1, j0, j1, k0, k1 = box
+    ni, nj, nk = i1 - i0, j1 - j0, k1 - k0
+    if ni <= 0 or nj <= 0 or nk <= 0 or ni * nj * nk >= min_savings_ratio * cube.grid_data.size:
+        return cube
+    return CubeData(
+        atoms=cube.atoms,
+        origin=cube.origin + np.array([i0, j0, k0], dtype=float) @ cube.steps,
+        steps=cube.steps,
+        grid_shape=(ni, nj, nk),
+        grid_data=np.ascontiguousarray(cube.grid_data[i0:i1, j0:j1, k0:k1]),
+        mo_index=cube.mo_index,
+    )
+
+
+def crop_cube_to_world_box(cube: CubeData, ref_cube: CubeData, *, pad: int = 4) -> CubeData:
+    """Crop *cube* to the index box covering *ref_cube* (+ *pad* when unaligned)."""
+    if min(cube.grid_shape) < 2 or min(ref_cube.grid_shape) < 1:
+        return cube
+    r0, r1, r2 = ref_cube.grid_shape
+    corners = np.array([[i, j, k] for i in (0, r0 - 1) for j in (0, r1 - 1) for k in (0, r2 - 1)], dtype=float)
+    mapped = (ref_cube.origin + corners @ ref_cube.steps - cube.origin) @ np.linalg.inv(cube.steps)
+    aligned = bool(np.allclose(mapped, np.rint(mapped), atol=1e-4))
+    eff_pad = 0 if aligned else pad
+    lo = np.maximum(0, (np.rint(mapped.min(axis=0)) if aligned else np.floor(mapped.min(axis=0))).astype(int) - eff_pad)
+    hi = np.minimum(
+        cube.grid_shape,
+        (np.rint(mapped.max(axis=0)) if aligned else np.ceil(mapped.max(axis=0))).astype(int) + 1 + eff_pad,
+    )
+    if np.any(lo >= hi):
+        return cube
+    return slice_cube(cube, (int(lo[0]), int(hi[0]), int(lo[1]), int(hi[1]), int(lo[2]), int(hi[2])))
 
 
 def unravel_flat_3d(
@@ -374,12 +551,10 @@ def smooth_binary_cube(cube: CubeData, isovalue: float, *, cache: SurfaceCache |
     mask = arr >= np.float32(isovalue)
     if not mask.any() or mask.all():
         return cube
-    idx = np.argwhere(mask)
-    pad = 4
-    nx, ny, nz = arr.shape
-    i0, i1 = max(0, int(idx[:, 0].min()) - pad), min(nx, int(idx[:, 0].max()) + pad + 1)
-    j0, j1 = max(0, int(idx[:, 1].min()) - pad), min(ny, int(idx[:, 1].max()) + pad + 1)
-    k0, k1 = max(0, int(idx[:, 2].min()) - pad), min(nz, int(idx[:, 2].max()) + pad + 1)
+    box = active_box_3d(mask, pad=4)
+    if box is None:
+        return cube
+    i0, i1, j0, j1, k0, k1 = box
     step_xyz = tuple(float(v) for v in (np.linalg.norm(cube.steps, axis=1) * BOHR_TO_ANG))
     step_mean = sum(step_xyz) / 3.0
     m_loc = mask[i0:i1, j0:j1, k0:k1]
@@ -409,16 +584,30 @@ def prepare_cube(
     cube: CubeData,
     isovalue: float | None = None,
     *,
+    bipolar: bool = False,
     cache: SurfaceCache | None = None,
     cache_key: str | None = None,
 ) -> CubeData:
-    """Prepare a volumetric cube for smooth 3D ray-casting (binary EDT smooth + Catmull-Rom 2x)."""
-    key = (cache_key, None if isovalue is None else float(isovalue)) if cache_key else None
+    """Prepare a volumetric cube for smooth 3D ray-casting (active crop + binary EDT + Catmull-Rom 2x)."""
+    key = (cache_key, None if isovalue is None else float(isovalue), bipolar) if cache_key else None
     if cache is not None and key is not None and key in cache.prepared_cubes:
         return cache.prepared_cubes[key]
+    out = cube
     if isovalue is not None:
-        cube = smooth_binary_cube(cube, isovalue, cache=cache if key is None else None)
-    out = refine_coarse_cube(cube, cache=cache if key is None else None)
+        box = active_box_from_field(
+            out.grid_data,
+            isovalue=isovalue,
+            mode="abs_ge" if bipolar else "ge",
+            pad=4,
+            ignore_isolated=bipolar,
+        )
+        if box is None:
+            if cache is not None and key is not None:
+                cache.prepared_cubes[key] = out
+            return out
+        out = slice_cube(out, box)
+        out = smooth_binary_cube(out, isovalue, cache=cache if key is None else None)
+    out = refine_coarse_cube(out, cache=cache if key is None else None)
     if cache is not None and key is not None:
         cache.prepared_cubes[key] = out
     return out

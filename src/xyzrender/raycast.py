@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d
+from xyzrender.cube import BOHR_TO_ANG, CubeData, active_box_3d, unravel_flat_3d
 from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
@@ -368,27 +368,51 @@ def _cell_bounding_radius(steps: np.ndarray) -> float:
     return float(np.linalg.norm(_UNIT_CELL_OFFSETS @ steps, axis=1).max()) * BOHR_TO_ANG
 
 
-def _surface_shell_mask(above: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(any_above, surf_shell)`` 3D cell masks for a boolean vertex grid."""
-    a000 = above[:-1, :-1, :-1]
-    a100 = above[1:, :-1, :-1]
-    a010 = above[:-1, 1:, :-1]
-    a110 = above[1:, 1:, :-1]
-    a001 = above[:-1, :-1, 1:]
-    a101 = above[1:, :-1, 1:]
-    a011 = above[:-1, 1:, 1:]
-    a111 = above[1:, 1:, 1:]
-    any_ab = a000 | a100 | a010 | a110 | a001 | a101 | a011 | a111
-    all_ab = a000 & a100 & a010 & a110 & a001 & a101 & a011 & a111
-    surf = any_ab & ~all_ab
-    # Include active cells on the 6 cube faces so surfaces clipped by box borders stay exact.
-    surf[0, :, :] |= any_ab[0, :, :]
-    surf[-1, :, :] |= any_ab[-1, :, :]
-    surf[:, 0, :] |= any_ab[:, 0, :]
-    surf[:, -1, :] |= any_ab[:, -1, :]
-    surf[:, :, 0] |= any_ab[:, :, 0]
-    surf[:, :, -1] |= any_ab[:, :, -1]
-    return any_ab, surf
+def _any_corner_mask(above: np.ndarray) -> np.ndarray:
+    """Return 3D cell mask where at least one of the 8 cell corners is True."""
+    return (
+        above[:-1, :-1, :-1]
+        | above[1:, :-1, :-1]
+        | above[:-1, 1:, :-1]
+        | above[1:, 1:, :-1]
+        | above[:-1, :-1, 1:]
+        | above[1:, :-1, 1:]
+        | above[:-1, 1:, 1:]
+        | above[1:, 1:, 1:]
+    )
+
+
+def _dilate_3d_26_inplace(m: np.ndarray) -> np.ndarray:
+    """26-connected 1-voxel 3D dilation via ping-pong over *m* and one scratch buffer.
+
+    Mutates *m* (leaving it safe to reuse as scratch) and returns the dilated mask.
+    """
+    buf = np.empty_like(m)
+    np.copyto(buf, m)
+    buf[1:] |= m[:-1]
+    buf[:-1] |= m[1:]
+    np.copyto(m, buf)
+    m[:, 1:] |= buf[:, :-1]
+    m[:, :-1] |= buf[:, 1:]
+    np.copyto(buf, m)
+    buf[:, :, 1:] |= m[:, :, :-1]
+    buf[:, :, :-1] |= m[:, :, 1:]
+    return buf
+
+
+def _outer_shell_3d_buf(m: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """Write 6-connected outer boundary cells of *m* into pre-allocated *out*."""
+    np.copyto(out, m)
+    if min(m.shape) >= 3:
+        out[1:-1, 1:-1, 1:-1] &= ~(
+            m[:-2, 1:-1, 1:-1]
+            & m[2:, 1:-1, 1:-1]
+            & m[1:-1, :-2, 1:-1]
+            & m[1:-1, 2:, 1:-1]
+            & m[1:-1, 1:-1, :-2]
+            & m[1:-1, 1:-1, 2:]
+        )
+    return out
 
 
 def _project_surface_z_envelope(
@@ -684,7 +708,7 @@ def _get_isosurface_active_cells(
     cache: SurfaceCache | None = None,
 ) -> _ActiveIsosurfaceCells | None:
     """Return active-cell mask, AABB corners, and surface-shell centers for ``cube >= isovalue``."""
-    key = (id(cube), id(cube.grid_data), float(isovalue))
+    key = (cube.grid_shape, float(isovalue))
     if cache is not None and key in cache.active_cells:
         return cache.active_cells[key]
 
@@ -693,31 +717,43 @@ def _get_isosurface_active_cells(
         return None
     vol32 = vflat.reshape(vshape)
     above_v = vol32 >= np.float32(isovalue)
-    full_act, surf_act = _surface_shell_mask(above_v)
-    ca_idx = np.argwhere(full_act)
+    full_act = _any_corner_mask(above_v)
+    del above_v
     result: _ActiveIsosurfaceCells | None = None
-    if ca_idx.size > 0:
-        lo_i = ca_idx.min(axis=0)
-        hi_i = ca_idx.max(axis=0) + 1
-        li0, li1, li2 = int(lo_i[0]), int(lo_i[1]), int(lo_i[2])
-        hi0, hi1, hi2 = int(hi_i[0]), int(hi_i[1]), int(hi_i[2])
-        if li0 < hi0 and li1 < hi1 and li2 < hi2:
-            ca_flat = np.ascontiguousarray(full_act[li0:hi0, li1:hi1, li2:hi2]).ravel()
-            corners_ijk = np.array([[i, j, k] for i in (li0, hi0) for j in (li1, hi1) for k in (li2, hi2)], dtype=float)
-            corners_ang = (cube.origin + corners_ijk @ cube.steps) * BOHR_TO_ANG
-            corners_ang.flags.writeable = False
-            s_ijk = np.argwhere(surf_act)
-            surf_centers = ((cube.origin + (s_ijk + 0.5) @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
-            surf_centers.flags.writeable = False
-            r_cell = _cell_bounding_radius(cube.steps)
-            result = _ActiveIsosurfaceCells(
-                active_flat=ca_flat,
-                lo=(li0, li1, li2),
-                hi=(hi0, hi1, hi2),
-                corners_ang=corners_ang,
-                surf_centers=surf_centers,
-                cell_radius=r_cell,
-            )
+    if full_act.any():
+        # Include 1-voxel 26-connected halo so max_val stays continuous across isovalue.
+        dil_act = _dilate_3d_26_inplace(full_act)
+        box = active_box_3d(dil_act, pad=0)
+        if box is not None:
+            li0, hi0, li1, hi1, li2, hi2 = box
+            if li0 < hi0 and li1 < hi1 and li2 < hi2:
+                sub = dil_act[li0:hi0, li1:hi1, li2:hi2]
+                ca_flat = np.ascontiguousarray(sub).ravel()
+                corners_ijk = np.array(
+                    [[i, j, k] for i in (li0, hi0) for j in (li1, hi1) for k in (li2, hi2)], dtype=float
+                )
+                corners_ang = (cube.origin + corners_ijk @ cube.steps) * BOHR_TO_ANG
+                corners_ang.flags.writeable = False
+                shell = _outer_shell_3d_buf(sub, full_act[li0:hi0, li1:hi1, li2:hi2])
+                s_ijk = np.argwhere(shell)
+                del dil_act, full_act
+                if s_ijk.size > 0:
+                    s_ijk[:, 0] += li0
+                    s_ijk[:, 1] += li1
+                    s_ijk[:, 2] += li2
+                    surf_centers = ((cube.origin + (s_ijk + 0.5) @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
+                else:
+                    surf_centers = np.empty((0, 3), dtype=np.float32)
+                surf_centers.flags.writeable = False
+                r_cell = _cell_bounding_radius(cube.steps)
+                result = _ActiveIsosurfaceCells(
+                    active_flat=ca_flat,
+                    lo=(li0, li1, li2),
+                    hi=(hi0, hi1, hi2),
+                    corners_ang=corners_ang,
+                    surf_centers=surf_centers,
+                    cell_radius=r_cell,
+                )
     if cache is not None:
         cache.active_cells[key] = result
     return result
@@ -930,51 +966,38 @@ def prepare_mo_lobe_batch(
     valid_lobe = np.zeros(n_lobes, dtype=bool)
     corners_ijk = np.zeros((n_lobes, 8, 3), dtype=np.float64)
 
+    lobe_id_3d = lobe_id_flat.reshape(vshape)
+    surf_ijk_parts: list[np.ndarray] = []
+    surf_offsets = np.zeros(n_lobes + 1, dtype=np.int32)
+    off = 0
     for lid, fidx in enumerate(lobe_indices):
         if fidx.size == 0 or nx_c == 0 or ny_c == 0 or nz_c == 0:
+            surf_offsets[lid + 1] = off
             continue
         lobe_id_flat[fidx] = lid
         ai, aj, ak = unravel_flat_3d(fidx, vshape)
-        lo0, lo1, lo2 = max(0, int(ai.min()) - 1), max(0, int(aj.min()) - 1), max(0, int(ak.min()) - 1)
-        hi0, hi1, hi2 = min(nx_c, int(ai.max()) + 1), min(ny_c, int(aj.max()) + 1), min(nz_c, int(ak.max()) + 1)
+        # Expand cell box by 1 voxel for the 26-connected continuous silhouette halo.
+        lo0, lo1, lo2 = max(0, int(ai.min()) - 2), max(0, int(aj.min()) - 2), max(0, int(ak.min()) - 2)
+        hi0, hi1, hi2 = min(nx_c, int(ai.max()) + 2), min(ny_c, int(aj.max()) + 2), min(nz_c, int(ak.max()) + 2)
         if lo0 >= hi0 or lo1 >= hi1 or lo2 >= hi2:
+            surf_offsets[lid + 1] = off
             continue
         valid_lobe[lid] = True
         lobe_lo[lid] = (lo0, lo1, lo2)
         lobe_hi[lid] = (hi0, hi1, hi2)
         corners_ijk[lid] = [[i, j, k] for i in (lo0, hi0) for j in (lo1, hi1) for k in (lo2, hi2)]
-        for di in (0, -1):
-            ii = ai + di
-            mi = (ii >= 0) & (ii < nx_c)
-            for dj in (0, -1):
-                jj = aj + dj
-                mij = mi & (jj >= 0) & (jj < ny_c)
-                for dk in (0, -1):
-                    kk = ak + dk
-                    mijk = mij & (kk >= 0) & (kk < nz_c)
-                    if mijk.any():
-                        ii_m, jj_m, kk_m = ii[mijk], jj[mijk], kk[mijk]
-                        cur = cell_owner[ii_m, jj_m, kk_m]
-                        cell_owner[ii_m, jj_m, kk_m] = np.where((cur == -1) | (cur == lid), lid, -2)
-
-    # Precompute compact per-lobe surface-shell cell centers for fast Z-envelope ray culling.
-    lobe_id_3d = lobe_id_flat.reshape(vshape)
-    surf_ijk_parts: list[np.ndarray] = []
-    surf_offsets = np.zeros(n_lobes + 1, dtype=np.int32)
-    off = 0
-    for lid in range(n_lobes):
-        if valid_lobe[lid]:
-            lo0, lo1, lo2 = int(lobe_lo[lid, 0]), int(lobe_lo[lid, 1]), int(lobe_lo[lid, 2])
-            hi0, hi1, hi2 = int(lobe_hi[lid, 0]), int(lobe_hi[lid, 1]), int(lobe_hi[lid, 2])
-            sub_v = lobe_id_3d[lo0 : hi0 + 1, lo1 : hi1 + 1, lo2 : hi2 + 1] == lid
-            _, surf_l = _surface_shell_mask(sub_v)
-            s_loc = np.argwhere(surf_l)
-            if s_loc.size > 0:
-                s_loc[:, 0] += lo0
-                s_loc[:, 1] += lo1
-                s_loc[:, 2] += lo2
-                surf_ijk_parts.append(s_loc)
-                off += s_loc.shape[0]
+        sub_v = lobe_id_3d[lo0 : hi0 + 1, lo1 : hi1 + 1, lo2 : hi2 + 1] == lid
+        any_ab = _any_corner_mask(sub_v)
+        any_dil = _dilate_3d_26_inplace(any_ab)
+        cur = cell_owner[lo0:hi0, lo1:hi1, lo2:hi2]
+        cell_owner[lo0:hi0, lo1:hi1, lo2:hi2] = np.where(any_dil, np.where((cur == -1) | (cur == lid), lid, -2), cur)
+        s_loc = np.argwhere(_outer_shell_3d_buf(any_dil, any_ab))
+        if s_loc.size > 0:
+            s_loc[:, 0] += lo0
+            s_loc[:, 1] += lo1
+            s_loc[:, 2] += lo2
+            surf_ijk_parts.append(s_loc)
+            off += s_loc.shape[0]
         surf_offsets[lid + 1] = off
     if surf_ijk_parts:
         all_s_ijk = np.vstack(surf_ijk_parts)
