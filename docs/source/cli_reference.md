@@ -6,16 +6,17 @@ Full flag reference for `xyzrender`. See also `xyzrender --help`.
 
 | Flag | Description |
 |------|-------------|
-| `INPUT` | Input file (`.xyz`, `.mol`, `.sdf`, `.mol2`, `.pdb`, `.smi`, `.cif`, `.cube`/`.cub`, `.com`, `.gjf`, `.inp`, `.nw`, `.vasp`, `POSCAR`, `.in`, `.fdf`, `.abi`, `.coord`, QM `.out` / `.log` …) — omit to read from stdin |
-| `-o`, `--output` | Static output path (`.svg`, `.png`, `.pdf`); defaults to `{basename}.svg` |
+| `INPUT` | Input file (`.xyz`, `.mol`, `.sdf`, `.mol2`, `.pdb`, `.mmcif`/`.cif`, `.cjson`, `.res`/`.ins`, `.smi`, `.cube`/`.cub`, `.com`, `.gjf`, `.inp`, `.nw`, `.vasp`, `POSCAR`, `.in`, `.fdf`, `.abi`, `.coord`, QM `.out` / `.log` …) — omit to read from stdin |
+| `-o`, `--output` | Static output path (`.svg`, `.png`, `.pdf`, `.tiff`); defaults to `{basename}.svg` |
 | `--smi SMILES` | Embed a SMILES string into 3D (requires rdkit: `pip install 'xyzrender[smi]'`) |
 | `--mol-frame N` | Record index in multi-molecule SDF (default: 0) |
 | `--rebuild` | Ignore file connectivity; re-detect bonds with xyzgraph |
 | `-c`, `--charge` | Molecular charge |
 | `-m`, `--multiplicity` | Spin multiplicity |
 | `--bohr` | Input coordinates are in Bohr (force conversion to Angstrom) |
-| `--config` | Config preset (`default`, `flat`, `paton`, `pmol`, `skeletal`, `bubble`, `vdw`, `tube`, `mtube`, `btube`, `wire`, `graph`) or path to JSON file |
+| `--config` | Config preset (`default`, `flat`, `paton`, `pmol`, `skeletal`, `bubble`, `cartoon`, `vdw`, `tube`, `mtube`, `btube`, `wire`, `graph`) or path to JSON file |
 | `-d`, `--debug` | Debug logging |
+| `-V`, `--version` | Print installed `xyzrender` version and exit |
 
 ## Styling
 
@@ -155,7 +156,7 @@ These flags draw graph-detected bond overlays (dashes / dots) on top of the mole
 | `--ring-max-size N` | Maximum ring size for `--hull faces` / `--pore` (default: 100) |
 | `--face-planarity FLOAT` | Planarity tolerance for 3D face detection: 0 = strict, 1 = permissive (default: 0.25) |
 | `--pore` | Detect pore cavities and draw inscribed sphere(s) |
-| `--pore-color` | Pore sphere colour (default: warm yellow) |
+| `--pore-color` | Pore sphere colour (default: `darkgoldenrod`) |
 | `--pore-opacity FLOAT` | Pore sphere opacity (default: 0.5) |
 
 ## Structural overlay / ensemble
@@ -263,8 +264,8 @@ and trajectory motion support Cartesian axes only, even when frames retain a cel
 | Flag | Description |
 |------|-------------|
 | `--cell` | Draw unit cell box from `Lattice=` in extXYZ (usually auto-detected) |
-| `--cell-color` | Cell edge color (hex or named, default: `#333333`) |
-| `--cell-width` | Unit cell box line width (default: 1.5) |
+| `--cell-color` | Cell edge color (hex or named, default: `gray`) |
+| `--cell-width` | Unit cell box line width (default: `10.0`) |
 | `--no-cell` | Hide the unit cell box |
 | `--ghosts` / `--no-ghosts` | Show/hide ghost (periodic image) atoms outside the cell |
 | `--ghost-opacity` | Opacity of ghost atoms/bonds (default: 0.5) |

@@ -120,7 +120,7 @@ xyzrender NV63_cell.xyz --axis 111 --gif-rot 111 -o NV63_111.svg -go NV63_111.gi
 | `--ghost-opacity` | Opacity of ghost atoms/bonds (default: 0.5) |
 | `--axes` / `--no-axes` | Show/hide the a/b/c axis arrows |
 | `--cell-color` | Unit cell box color (hex or named, default: `gray`) |
-| `--cell-width` | Unit cell box line width (default: 2.0) |
+| `--cell-width` | Unit cell box line width (default: `10.0`) |
 | `--axis HKL` | Orient looking down a crystallographic direction (e.g. `111`, `001`) |
 | `--supercell M N L` | Repeat the unit cell `M×N×L` times along a/b/c (requires lattice/unit-cell data; default: `1 1 1`) |
 | `--unwrap` | Reassemble molecules split across periodic boundaries so each is drawn whole (disables ghost atoms; frameworks left unchanged) |
