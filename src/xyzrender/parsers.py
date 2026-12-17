@@ -322,6 +322,13 @@ def parse_mol(path: str | Path) -> MolData:
     return _parse_mol_block(lines)
 
 
+def parse_sdf_all(path: str | Path) -> list[MolData]:
+    """Parse all molecule records from a single- or multi-record SDF file."""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    records = [r for r in re.split(r"^\$\$\$\$$", text, flags=re.MULTILINE) if r.strip()]
+    return [_parse_mol_block(rec.splitlines()) for rec in records]
+
+
 def parse_sdf(path: str | Path, frame: int = 0) -> MolData:
     """Parse one molecule from a multi-record SDF file.
 
@@ -504,7 +511,7 @@ def _abc_angles_to_cell(a: float, b: float, c: float, alpha: float, beta: float,
     return np.array([[ax, 0.0, 0.0], [bx, by, 0.0], [cx, cy, cz]], dtype=float)
 
 
-def _pdb_element_from_name(raw_name: str, *, is_hetatm: bool) -> str:
+def pdb_element_from_name(raw_name: str, *, is_hetatm: bool) -> str:
     """Infer element symbol from PDB columns 13-16 when columns 77-78 are absent."""
     from xyzgraph import DATA
 
@@ -525,6 +532,18 @@ def _pdb_element_from_name(raw_name: str, *, is_hetatm: bool) -> str:
         return letters[0].upper()
     fallback = re.sub(r"[^A-Za-z]", "", raw_name)
     return fallback[0].upper() if fallback else ""
+
+
+PREFERRED_PDB_ALTLOCS: tuple[str, ...] = ("", "A", "1")
+
+
+def choose_pdb_altloc(current: str | None, candidate: str) -> str:
+    """Choose one PDB/mmCIF alternate-location code, preferring blank / ``'A'`` / ``'1'``."""
+    if current is None:
+        return candidate
+    if current not in PREFERRED_PDB_ALTLOCS and candidate in PREFERRED_PDB_ALTLOCS:
+        return candidate
+    return current
 
 
 def parse_pdb(path: str | Path) -> MolData:
@@ -570,11 +589,9 @@ def parse_pdb(path: str | Path) -> MolData:
             break
         if rec in ("ATOM", "HETATM"):
             seen_atom = True
-            altloc = ln[16] if len(ln) > 16 else " "
+            altloc = ln[16].strip() if len(ln) > 16 else ""
             site = (ln[21:22], ln[22:26], ln[26:27], ln[12:16])
-            cur = site_altloc.get(site)
-            if cur is None or (cur not in (" ", "A", "1") and altloc in (" ", "A", "1")):
-                site_altloc[site] = altloc
+            site_altloc[site] = choose_pdb_altloc(site_altloc.get(site), altloc)
 
     for ln in lines:
         rec = ln[:6].strip().upper()
@@ -586,7 +603,7 @@ def parse_pdb(path: str | Path) -> MolData:
         if rec in ("ATOM", "HETATM"):
             if model_done:
                 continue
-            altloc = ln[16] if len(ln) > 16 else " "
+            altloc = ln[16].strip() if len(ln) > 16 else ""
             site = (ln[21:22], ln[22:26], ln[26:27], ln[12:16])
             if altloc != site_altloc.get(site):
                 continue
@@ -603,7 +620,7 @@ def parse_pdb(path: str | Path) -> MolData:
             if elem:
                 sym = elem.capitalize()
             else:
-                sym = _pdb_element_from_name(ln[12:16] if len(ln) > 12 else "", is_hetatm=(rec == "HETATM"))
+                sym = pdb_element_from_name(ln[12:16] if len(ln) > 12 else "", is_hetatm=(rec == "HETATM"))
             idx = len(atoms)
             serial_to_idx[serial] = idx
             atoms.append((sym, (x, y, z)))

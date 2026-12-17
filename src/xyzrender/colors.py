@@ -442,6 +442,14 @@ CATEGORICAL_PALETTE: tuple[str, ...] = (
     "#6d8f4a",  # olive moss
 )
 
+# Standard published AlphaFold pLDDT confidence tiers (>90, >70, >50, <=50).
+PLDDT_COLORS: tuple[tuple[float, str], ...] = (
+    (90.0, "#0053d6"),  # very high (deep blue)
+    (70.0, "#65cbf3"),  # confident (cyan)
+    (50.0, "#ffdb13"),  # low (yellow)
+    (-1.0, "#ff7d45"),  # very low (orange)
+)
+
 
 def discrete_palette(
     palette: str | Sequence[str] | None,

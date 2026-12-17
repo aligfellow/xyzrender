@@ -625,6 +625,19 @@ def prepare_view(
     """
     requested = cfg.auto_orient
     cfg.auto_orient = False
+    if cfg.protein_data is not None:
+        if not requested:
+            return None
+        pose = cfg.protein_data.pca_pose(
+            mol.graph,
+            cfg.protein_pose,
+            use_focus=bool(cfg.protein_focus),
+            tilt_degrees=tilt_degrees,
+        )
+        if pose is None:
+            return None
+        apply_view(mol, cfg, pose)
+        return pose
     if not requested or len(mol.graph) < policy.min_nodes:
         return None
 
@@ -742,6 +755,13 @@ def apply_companion_pose(cfg: RenderConfig, pose: RigidTransform) -> None:
     if cfg.hull_vertex_sets:
         cfg.hull_vertex_sets = [
             [tuple(point) for point in pose.points(np.array(verts, dtype=float))] for verts in cfg.hull_vertex_sets
+        ]
+    if cfg.protein_data is not None:
+        cfg.protein_pose = pose if cfg.protein_pose is None else cfg.protein_pose.then(pose)
+    if cfg.overlay_proteins:
+        cfg.overlay_proteins = [
+            (prot, pose if ov_pose is None else ov_pose.then(pose), ov_cfg)
+            for prot, ov_pose, ov_cfg in cfg.overlay_proteins
         ]
 
 

@@ -214,6 +214,9 @@ def merge_graphs(
     mol2_graph: nx.Graph,
     aligned_pos2: np.ndarray,
     cfg: RenderConfig,
+    *,
+    molecule_index: int = 1,
+    carbon_only_color: bool = False,
 ) -> nx.Graph:
     """Build a merged NetworkX graph containing both molecules.
 
@@ -228,8 +231,8 @@ def merge_graphs(
     consumers (e.g. ``apply_bond_rules`` for haptic detection) see rings
     from both molecules.
 
-    mol2 z-positions are nudged back by :data:`_Z_NUDGE` so mol1 atoms render
-    on top when projected depths coincide.
+    mol2 z-positions are nudged back by ``molecule_index * _Z_NUDGE`` so
+    earlier structures render on top when projected depths coincide.
     """
     import networkx as nx
 
@@ -240,9 +243,13 @@ def merge_graphs(
 
     mol1_ids = list(mol1_graph.nodes())
     mol1_map = {nid: nid for nid in mol1_ids}
-    mol1_positions = np.array([mol1_graph.nodes[n]["position"] for n in mol1_ids], dtype=float)
-    stamp_structure_nodes(merged, mol1_graph, mol1_map, mol1_positions, molecule_index=0)
-    stamp_structure_edges(merged, mol1_graph, mol1_map, molecule_index=0)
+    mol1_positions = (
+        np.array([mol1_graph.nodes[n]["position"] for n in mol1_ids], dtype=float)
+        if mol1_ids
+        else np.zeros((0, 3), dtype=float)
+    )
+    stamp_structure_nodes(merged, mol1_graph, mol1_map, mol1_positions, molecule_index=0, preserve_index=True)
+    stamp_structure_edges(merged, mol1_graph, mol1_map, molecule_index=0, preserve_index=True)
 
     next_id = max(mol1_ids) + 1 if mol1_ids else 0
     mol2_ids = list(mol2_graph.nodes())
@@ -252,20 +259,23 @@ def merge_graphs(
         mol2_graph,
         mol2_map,
         aligned_pos2,
-        molecule_index=1,
+        molecule_index=molecule_index,
         color=ov.color,
         opacity=ov.opacity,
         atom_scale=ov.atom_scale,
         stroke_width=ov.atom_stroke_width,
         stroke_color=ov.atom_stroke_color,
-        z_offset=_Z_NUDGE,
+        z_offset=molecule_index * _Z_NUDGE,
+        carbon_only_color=carbon_only_color,
     )
+    eff_by_element = ov.config.bond_color_by_element if ov.config is not None else cfg.bond_color_by_element
+    edge_color = None if (carbon_only_color and eff_by_element and ov.bond_color is None) else ov.color
     stamp_structure_edges(
         merged,
         mol2_graph,
         mol2_map,
-        molecule_index=1,
-        color=ov.color,
+        molecule_index=molecule_index,
+        color=edge_color,
         bond_color=ov.bond_color,
         bond_width=ov.bond_width,
         outline_width=ov.bond_outline_width,
@@ -288,7 +298,7 @@ def merge_graphs(
             if merged.has_edge(u, v):
                 merged[u][v]["TS"] = True
             else:
-                extras: dict = {"molecule_index": 1, "TS": True, "bond_order": 1.0}
+                extras: dict = {"molecule_index": molecule_index, "TS": True, "bond_order": 1.0}
                 if ov_bond_color is not None:
                     extras["bond_color_override"] = ov_bond_color
                 merged.add_edge(u, v, **extras)

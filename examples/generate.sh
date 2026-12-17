@@ -225,4 +225,11 @@ xyzrender "$DIR/phenol_di-dens.cube" --nci-surf "$DIR/phenol_di-grad.cube" -o "$
 xyzrender "$DIR/phenol_di-sl2r.cub" --nci-surf "$DIR/phenol_di-dg_inter.cub" --iso 0.005 -o "$IMG/phenol_di_igmh_inter.svg"
 xyzrender "$DIR/phenol_di-sl2r.cub" --nci-surf "$DIR/phenol_di-dg_intra.cub" --iso 0.2 -o "$IMG/phenol_di_igmh_intra.svg"
 
+echo "=== Proteins ==="
+xyzrender "$DIR/7rpz.pdb" -o "$IMG/7rpz_cartoon.svg"
+xyzrender "$DIR/7rpz.pdb" --surf -o "$IMG/7rpz_surf.svg"
+xyzrender "$DIR/7rpz.pdb" --protein-color batlow --surf --surf-color hydrophobicity -o "$IMG/7rpz_hydro.svg"
+xyzrender "$DIR/7rpz.pdb" --focus 6IC --pocket --nci --pocket-labels --ligand-color teal --surf -o "$IMG/7rpz_pocket.svg"
+xyzrender "$DIR/7rpz.pdb" --overlay "$DIR/af_kras.pdb" --protein-color goldenrod --overlay-color plddt --surf -o "$IMG/7rpz_overlay_af.svg"
+
 echo "Done! Outputs written to $IMG/"

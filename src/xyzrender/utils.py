@@ -133,6 +133,8 @@ class RigidTransform:
     def apply_positions(self, graph: nx.Graph, *, positions: np.ndarray | None = None) -> None:
         """Transform owned atom positions without introducing cell metadata."""
         nodes = list(graph.nodes())
+        if not nodes:
+            return
         if positions is None:
             positions = np.array([graph.nodes[n]["position"] for n in nodes])
         for node, position in zip(nodes, self.points(positions), strict=True):

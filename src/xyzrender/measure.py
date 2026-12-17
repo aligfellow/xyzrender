@@ -116,11 +116,14 @@ def _measurement_modes(modes: str | list[str]) -> list[str]:
 
 
 def _print_measurement_results(graph, results: dict) -> None:
-    """Print measured rows with one-based graph labels; perform no calculation."""
+    """Print measured rows with one-based source labels; perform no calculation."""
+    from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
+
     symbols = {i: graph.nodes[i]["symbol"] for i in graph.nodes()}
 
     def lbl(i: int) -> str:
-        return f"{symbols[i]}{i + 1}"
+        orig = int(graph.nodes[i].get(_ORIGINAL_INDEX_ATTR, i))
+        return f"{symbols[i]}{orig + 1}"
 
     rows = results.get("distances", [])
     if rows:

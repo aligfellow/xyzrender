@@ -288,6 +288,32 @@ specs use MCS + K-subset Kabsch and pick the lowest-RMSD candidate.
 
 See [Structural Overlay](examples/overlay.md) and [Conformer Ensemble](examples/ensemble.md) for more.
 
+### Protein rendering (PDB / mmCIF)
+
+PDB and mmCIF structures with ≥12 amino-acid residues are auto-detected on `load()` (override with `load(..., protein=True|False)`):
+
+```python
+prot = load("7rpz.pdb", nci_detect=True)
+render(prot, surf=True)                                               # default SS cartoon + back lightgray @ 0.35 SES
+render(prot, protein_color="batlow", surf=True, surf_color="hydrophobicity")
+render(prot, protein_color="lightgray", highlight=[("A:12,A:61", "crimson")])  # residue ribbon + sidechain highlight
+render("dimer.pdb", surf=True, surf_color="chain", surface_style="creased", protein_opacity=0.0, surf_opacity=0.95)
+render(
+    prot,
+    focus="6IC",
+    pocket=4.0,
+    pocket_labels=True,
+    ligand_color="teal",
+    surf=True,
+    sidechain_blend=True,                                             # False restores full-CPK pocket heteroatoms
+)
+render(prot, overlay="af_kras.pdb", protein_color="goldenrod", overlay_color="plddt", surf=True)
+render(prot, focus="GDP", pocket=4.0, surf=True, nci=("kras_dens.cube", "kras_grad.cube"))
+render_gif(prot, focus="6IC", pocket=4.0, ligand_color="teal", surf=True, gif_rot="y", output="pocket.gif")
+```
+
+See [Protein Rendering](examples/protein.md) for the full flag and selector reference.
+
 ### Annotations
 
 ```python

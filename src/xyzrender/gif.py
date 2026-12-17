@@ -6,6 +6,7 @@ import copy
 import logging
 import pickle
 import sys
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import lru_cache, partial
 from html import escape
@@ -13,7 +14,7 @@ from io import BytesIO
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -502,13 +503,21 @@ def _render_rotation_gif(
 ) -> None:
     """Prepare each rotated scene once, then fit and paint the shared viewport."""
     graph, config = scene.model.graph, scene.config
-    positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
-    # Rotation retains all prepared sites in its pivot, including generated centroids.
-    pivot = positions.mean(axis=0)
     lattice = config.cell_data.lattice if config.cell_data is not None else None
     axis_vec, axis_sign = _rotation_axis(axis, lattice=lattice)
-    frame = {"positions": positions, "symbols": [data["symbol"] for _, data in graph.nodes(data=True)]}
-    center = _frame_center([frame], config, rotation_axis=axis_vec)
+    focused_protein = False
+    focus_clip_r: float | None = None
+    if config.protein_data is not None:
+        from xyzrender.protein_scene import protein_gif_pivot_and_clip
+
+        pivot, focused_protein, focus_clip_r = protein_gif_pivot_and_clip(graph, config)
+        center = (float(pivot[0]), float(pivot[1]))
+    else:
+        positions = np.array([data["position"] for _, data in graph.nodes(data=True)], dtype=float)
+        # Rotation retains all prepared sites in its pivot, including generated centroids.
+        pivot = positions.mean(axis=0)
+        frame = {"positions": positions, "symbols": [data["symbol"] for _, data in graph.nodes(data=True)]}
+        center = _frame_center([frame], config, rotation_axis=axis_vec)
 
     angles = _rotation_angles(n_frames, sign=axis_sign, bounce_degrees=bounce_degrees)
     if bounce_degrees is not None:
@@ -519,17 +528,38 @@ def _render_rotation_gif(
     surface_caches = tuple({} for _ in surfaces)
     for surface, cache in zip(surfaces, surface_caches, strict=True):
         recompute_surface(surface, graph, config, cache, prime_only=True, legend=scene.legend)
-    extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches)
-    worker = partial(
-        _render_rot_frame,
-        scene=drawing_scene(graph, config, scene.legend),
-        rotation_axis=axis_vec,
-        rotation_center=pivot,
-        surfaces=surfaces,
-        surface_caches=surface_caches,
-    )
-    items = ((idx, float(angle)) for idx, angle in enumerate(angles))
-    pngs = _parallel_render(worker, items, n_frames, center=center, extra_bounds=extra_bounds)
+    extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches, clip_radius=focus_clip_r)
+    if focused_protein:
+        extra_bounds = None
+    shared_proteins: tuple[Any, tuple[Any, ...]] | None = None
+    template_overlay_meta: list[tuple[Any, Any]] = []
+    saved_protein_data = config.protein_data
+    saved_overlay_proteins = config.overlay_proteins
+    if saved_protein_data is not None or saved_overlay_proteins:
+        shared_proteins = (saved_protein_data, tuple(p for p, _, _ in saved_overlay_proteins))
+        template_overlay_meta = [(ov_pose, ov_cfg) for _, ov_pose, ov_cfg in saved_overlay_proteins]
+        # Strip immutable ProteinData from the shared RenderConfig before building the
+        # template DrawingScene so neither AtomAppearance.style references nor per-frame
+        # deepcopies/spool pickles serialize full macromolecular coordinates.
+        config.protein_data = None
+        config.overlay_proteins = []
+    try:
+        worker = partial(
+            _render_rot_frame,
+            scene=drawing_scene(graph, config, scene.legend),
+            rotation_axis=axis_vec,
+            rotation_center=pivot,
+            surfaces=surfaces,
+            surface_caches=surface_caches,
+            overlay_meta=template_overlay_meta,
+        )
+        items = ((idx, float(angle)) for idx, angle in enumerate(angles))
+        pngs = _parallel_render(
+            worker, items, n_frames, center=center, extra_bounds=extra_bounds, shared_proteins=shared_proteins
+        )
+    finally:
+        config.protein_data = saved_protein_data
+        config.overlay_proteins = saved_overlay_proteins
     _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
 
@@ -786,12 +816,21 @@ def _render_rot_frame(
     surfaces: tuple[BoundSurface, ...],
     surface_caches: tuple[dict, ...],
     spool_dir: str,
+    overlay_meta: list[tuple[Any, Any]] = [],  # noqa: B006
 ) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
     """Prepare one owned rotation task; worker-shared inputs are never mutated."""
     idx, angle = idx_angle
+    frame_scene = copy.deepcopy(scene)
+    shared_proteins = _POOL_SHARED_PROTEINS.get()
+    if shared_proteins is not None:
+        shared_prot, shared_ov_prots = shared_proteins
+        frame_scene.config.protein_data = shared_prot
+        frame_scene.config.overlay_proteins = [
+            (ov_prot, ov_pose, ov_cfg) for ov_prot, (ov_pose, ov_cfg) in zip(shared_ov_prots, overlay_meta, strict=True)
+        ]
     return _prepare_frame(
         idx,
-        copy.deepcopy(scene),
+        frame_scene,
         spool_dir=spool_dir,
         rotation_axis=rotation_axis,
         angle=angle,
@@ -820,18 +859,25 @@ def _collect_jobs(pool, worker, items, total: int):
     return results
 
 
-_POOL_WORKER_FN: Callable | None = None
+_POOL_WORKER_FN: ContextVar[Callable | None] = ContextVar("_POOL_WORKER_FN", default=None)
+_POOL_SHARED_PROTEINS: ContextVar[tuple[Any, tuple[Any, ...]] | None] = ContextVar(
+    "_POOL_SHARED_PROTEINS", default=None
+)
 
 
-def _init_pool_worker(fn: Callable | None) -> None:
-    """Install the per-pool phase-1 frame worker once so per-worker surface caches persist across frames."""
-    global _POOL_WORKER_FN  # noqa: PLW0603
-    _POOL_WORKER_FN = fn
+def _init_pool_worker(
+    fn: Callable | None,
+    shared_proteins: tuple[Any, tuple[Any, ...]] | None = None,
+) -> None:
+    """Install the per-pool frame worker and immutable protein assets in worker context."""
+    _POOL_WORKER_FN.set(fn)
+    _POOL_SHARED_PROTEINS.set(shared_proteins)
 
 
 def _run_pool_worker(item):
-    assert _POOL_WORKER_FN is not None
-    return _POOL_WORKER_FN(item)
+    worker_fn = _POOL_WORKER_FN.get()
+    assert worker_fn is not None
+    return worker_fn(item)
 
 
 def _parallel_render(
@@ -842,13 +888,15 @@ def _parallel_render(
     center: tuple[float, float],
     extra_bounds: tuple[np.ndarray, np.ndarray] | None = None,
     frame_label: str | None = None,
+    shared_proteins: tuple[Any, tuple[Any, ...]] | None = None,
 ) -> list[bytes]:
     """Spool prepared scenes, fit their footprints, then paint with one pool.
 
     Preparation returns only bounds; graph/contour payloads stay in temporary
-    files until their paint task consumes them. Installing *worker* via the pool
-    initializer avoids re-pickling cube grids on every frame and keeps per-worker
-    surface caches warm across frames on both ``fork`` and ``spawn``.
+    files until their paint task consumes them. Installing *worker* and
+    *shared_proteins* via the pool initializer avoids re-pickling cube grids and
+    immutable protein coordinates on every frame and keeps per-worker surface
+    caches warm across frames on both ``fork`` and ``spawn``.
     """
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
@@ -865,19 +913,20 @@ def _parallel_render(
             else ProcessPoolExecutor(
                 max_workers=n_workers,
                 initializer=_init_pool_worker,
-                initargs=(bound_worker,),
+                initargs=(bound_worker, shared_proteins),
             )
         )
-        # Also install in parent so serial _collect_jobs test hooks can invoke _run_pool_worker.
-        prev_worker = _POOL_WORKER_FN
-        _init_pool_worker(bound_worker)
+        # Context-local bindings keep inline/hooked execution thread-safe and release references on exit.
+        tok_worker = _POOL_WORKER_FN.set(bound_worker)
+        tok_proteins = _POOL_SHARED_PROTEINS.set(shared_proteins)
         try:
             bounds = _collect_jobs(pool, bound_worker if pool is None else _run_pool_worker, items, total)
             span, center_xy = animation_viewport(bounds, center, extra_bounds=extra_bounds)
             painter = partial(_paint_frame, spool_dir=spool_dir, span=span, center=center_xy, frame_label=frame_label)
             return _collect_jobs(pool, painter, range(total), total)
         finally:
-            _init_pool_worker(prev_worker)
+            _POOL_WORKER_FN.reset(tok_worker)
+            _POOL_SHARED_PROTEINS.reset(tok_proteins)
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
 
@@ -892,7 +941,18 @@ def _paint_frame(
 ) -> tuple[int, bytes]:
     """Paint the prepared scene with the fitted camera; no scientific work."""
     with (Path(spool_dir) / f"{idx}.pickle").open("rb") as source:
-        scene = pickle.load(source)
+        loaded = pickle.load(source)
+    if isinstance(loaded, tuple):
+        scene, overlay_meta = loaded
+        shared_proteins = _POOL_SHARED_PROTEINS.get()
+        assert shared_proteins is not None
+        shared_prot, shared_ov_prots = shared_proteins
+        scene.config.protein_data = shared_prot
+        scene.config.overlay_proteins = [
+            (ov_prot, ov_pose, ov_cfg) for ov_prot, (ov_pose, ov_cfg) in zip(shared_ov_prots, overlay_meta, strict=True)
+        ]
+    else:
+        scene = loaded
     scene.config.fixed_span = span
     scene.config.fixed_center = center
     scene.config.auto_orient = False
@@ -925,8 +985,15 @@ def _prepare_frame(
         moved = surface if pose is None else replace(surface, pose=surface.pose.then(pose))
         recompute_surface(moved, scene.graph, scene.config, cache, legend=scene.legend)
     bounds = scene_bounds(scene, rotation_axis=rotation_axis, rotation_center=rotation_center)
+    if _POOL_SHARED_PROTEINS.get() is not None:
+        overlay_meta = [(ov_pose, ov_cfg) for _, ov_pose, ov_cfg in scene.config.overlay_proteins]
+        scene.config.protein_data = None
+        scene.config.overlay_proteins = []
+        payload: Any = (scene, overlay_meta)
+    else:
+        payload = scene
     with (Path(spool_dir) / f"{idx}.pickle").open("wb") as target:
-        pickle.dump(scene, target, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump(payload, target, protocol=pickle.HIGHEST_PROTOCOL)
     return idx, bounds
 
 

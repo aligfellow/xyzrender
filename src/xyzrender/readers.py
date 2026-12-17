@@ -192,13 +192,13 @@ def read_source(
                     f, charge=charge, multiplicity=multiplicity, kekule=kekule, rebuild=rebuild, quick=quick
                 )
             ), None
-    elif p_lower.endswith((".mol", ".sdf", ".mol2", ".pdb", ".cjson")):
-        data = fmt.parse(p, frame=frame)
+    elif p_lower.endswith((".mol", ".sdf", ".mol2", ".pdb", ".ent", ".cjson")):
+        data = fmt.parse_pdb(p) if p_lower.endswith(".ent") else fmt.parse(p, frame=frame)
         resolved_charge = charge if charge != 0 else data.charge
         if data.pbc_cell is not None:
-            quick = quick or p_lower.endswith((".pdb", ".cjson"))
+            quick = quick or p_lower.endswith((".pdb", ".ent", ".cjson"))
             origin = np.zeros(3)
-            if p_lower.endswith(".pdb"):
+            if p_lower.endswith((".pdb", ".ent")):
                 # PDB Cartesian coordinates need not be near the cell origin.
                 centroid = np.array([pos for _, pos in data.atoms], dtype=float).mean(axis=0)
                 origin = centroid - 0.5 * data.pbc_cell.sum(axis=0)
@@ -210,12 +210,44 @@ def read_source(
             raise ValueError(f"Empty SMILES file: {p}")
         data = fmt.parse_smiles(smi, kekule=kekule)
         resolved_charge = charge if charge != 0 else data.charge
-    elif p_lower.endswith((".cif", ".res", ".ins")):
-        data = fmt.parse_cif(p) if p_lower.endswith(".cif") else fmt.parse_shelxl(p)
-        if data.pbc_cell is None:
-            raise ValueError(f"No unit cell found in {p}")
-        cell_data = CellData(data.pbc_cell)
+    elif p_lower.endswith(".mmcif"):
+        from xyzrender.protein_io import load_mmcif_atoms
+
+        mmcif_atoms = load_mmcif_atoms(p)
+        if not mmcif_atoms:
+            raise ValueError(f"No atoms found in {p}")
+        data = fmt.MolData(mmcif_atoms, bonds=None)
         quick = True
+    elif p_lower.endswith((".cif", ".res", ".ins")):
+        if p_lower.endswith(".cif"):
+            try:
+                data = fmt.parse_cif(p)
+            except (ImportError, StopIteration, ValueError, KeyError):
+                from xyzrender.protein_io import load_mmcif_atoms
+
+                mmcif_atoms = load_mmcif_atoms(p)
+                if not mmcif_atoms:
+                    raise
+                data = fmt.MolData(mmcif_atoms, bonds=None)
+                quick = True
+            else:
+                if data.pbc_cell is None:
+                    from xyzrender.protein_io import load_mmcif_atoms
+
+                    mmcif_atoms = load_mmcif_atoms(p)
+                    if not mmcif_atoms:
+                        raise ValueError(f"No unit cell found in {p}")
+                    data = fmt.MolData(mmcif_atoms, bonds=None)
+                    quick = True
+                else:
+                    cell_data = CellData(data.pbc_cell)
+                    quick = True
+        else:
+            data = fmt.parse_shelxl(p)
+            if data.pbc_cell is None:
+                raise ValueError(f"No unit cell found in {p}")
+            cell_data = CellData(data.pbc_cell)
+            quick = True
     elif _is_vasp_file(p):
         from xyzrender.inputs import parse_poscar
 
@@ -844,6 +876,39 @@ def _iter_xyz_sources(
         frame_index += 1
     if frame_index == 0:
         raise ValueError("Empty XYZ file")
+
+
+def load_multi_pose_sources(
+    path: Path,
+    *,
+    charge: int = 0,
+    multiplicity: int | None = None,
+) -> list[SourceInput] | None:
+    """Load all records from a multi-record ``.sdf`` or multi-frame ``.xyz`` pose file.
+
+    Returns a list of :class:`SourceInput` objects for ``.sdf`` / ``.xyz`` files
+    (preserving single-pose files in a 1-element list so callers never parse twice),
+    or ``None`` for other extensions.
+    """
+    ext = path.suffix.lower()
+    if ext == ".sdf":
+        from xyzrender.parsers import parse_sdf_all
+
+        mols = parse_sdf_all(path)
+        if not mols:
+            return None
+        return [
+            SourceInput(
+                data,
+                charge=charge if charge != 0 else data.charge,
+                multiplicity=multiplicity,
+            )
+            for data in mols
+        ]
+    if ext == ".xyz":
+        with open(path) as f:
+            return list(_iter_xyz_sources(f, charge=charge, multiplicity=multiplicity))
+    return None
 
 
 def _read_frame_sources(

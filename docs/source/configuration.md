@@ -321,4 +321,6 @@ If no `-o` is given, output defaults to `{input_basename}.svg`.
 | `--bond-by-element` / `--no-bond-by-element` | Color bonds by endpoint atom colors |
 | `--bond-gradient` / `--no-bond-gradient` | Cylinder shading on bonds (3D tube look) |
 | `--radius-scale ATOMS FACTOR` | Scale selected atoms (repeatable). Multiplies on top of `-a`. Selectors: `"1-5,M"` |
-| `--region ATOMS CONFIG` | Render atom subset with a different preset (repeatable). Selectors: indices `"1-5"`, elements `"Pt"`, categories `"M"` / `"sbm"` / `"het"` / `"hal"` / `"pnic"` / `"chal"` / `"noble"` / `"triel"` / `"tetrel"` |
+| `--region ATOMS CONFIG` | Render atom subset with a different preset (repeatable). Selectors: indices `"1-5"`, elements `"Pt"`, categories `"M"` / `"sbm"` / `"het"` / `"hal"` / `"pnic"` / `"chal"` / `"noble"` / `"triel"` / `"tetrel"`, plus protein role/resname aliases (`"ligand"`, `"sidechains"`, `"6IC"`) |
+
+All protein rendering knobs (`protein_style`, `protein_color`, `protein_colors`, `protein_opacity`, `protein_outline_width`, `protein_outline_color`, `protein_focus`, `protein_pocket_labels`, `sidechain_blend`) and surface knobs (`surf_color`, `surf_opacity`, `surf_layer`) are standard `RenderConfig` keys and work in any custom JSON preset file alongside existing presets (`default`, `flat`, `pmol`, `mtube`, `paton`).
