@@ -96,9 +96,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _N_LAYERS = 6  # default contour ring count for schematic density / ESP modes
-_MO_OUTER_BLUR = 0.7
 _NCI_MIN_REGION_VOLUME_BOHR3 = 0.1
-_NCI_OUTER_BLUR = 0.65
 _NCI_MIN_PERIMETER = 3.5
 
 
@@ -164,7 +162,6 @@ def _attach_lobe_wireframe(
     surface_style: str,
     surface_bands: int | None,
     *,
-    outer_blur: float,
     min_perimeter: float,
     dot_default: int,
     contour_default: int,
@@ -173,7 +170,7 @@ def _attach_lobe_wireframe(
 ) -> None:
     """Populate wireframe ``mesh_iso_loops`` / ``mesh_grid_lines`` on one ray-cast lobe."""
     rc_crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, rc.resolution, 0, rc.resolution, rc.resolution)
-    mv_sm = gaussian_blur_2d(rc_crop.slice_of(rc.max_val), outer_blur)
+    mv_c = rc_crop.slice_of(rc.max_val)
     n_iso = (
         0
         if surface_style == "mesh"
@@ -189,7 +186,7 @@ def _attach_lobe_wireframe(
         else mesh_default
     )
     iso_loops, grid_lines = extract_mesh_geometry(
-        mv_sm,
+        mv_c,
         isovalue,
         np.array([rc_crop.r0, rc_crop.c0], dtype=float),
         n_iso_levels=n_iso,
@@ -260,7 +257,6 @@ def _raycast_and_contour_lobes(
     surface_style: str,
     surface_bands: int | None,
     surface_gradient_strength: float,
-    outer_blur: float,
     min_perimeter: float,
     outer_spacing: float,
     band_min_perimeter: float,
@@ -300,7 +296,6 @@ def _raycast_and_contour_lobes(
             phase=lobe.phase,
             surface_style=surface_style,
             surface_bands=surface_bands,
-            outer_blur=outer_blur,
             min_perimeter=min_perimeter,
             outer_spacing=outer_spacing,
             outer_tol=None if is_wire else 0.20,
@@ -321,7 +316,6 @@ def _raycast_and_contour_lobes(
                 isovalue,
                 surface_style,
                 surface_bands,
-                outer_blur=outer_blur,
                 min_perimeter=band_min_perimeter,
                 dot_default=dot_d,
                 contour_default=cont_d,
@@ -492,10 +486,10 @@ def build_density_contours(
         res = rc.resolution
         crop = crop_nonzero_grid(rc.hit, pad=6) or CropWindow(0, res, 0, res, res)
         hit_c = crop.slice_of(rc.hit)
-        dens_max_sm = gaussian_blur_2d(crop.slice_of(rc.max_val), 1.0)
+        mv_c = crop.slice_of(rc.max_val)
         is_wire = surface_style in WIREFRAME_STYLES
         outer_loops = pad_and_contour(
-            dens_max_sm,
+            mv_c,
             isovalue,
             crop,
             min_perimeter=8.0,
@@ -509,19 +503,18 @@ def build_density_contours(
                 if surface_style == "mesh":
                     logger.info("Density: mesh style not supported, using contour instead")
                 zf_c = crop.slice_of(rc.z_front)
-                outer_mask = hit_c & (dens_max_sm >= isovalue)
                 n_iso = (
                     max(2, int(surface_bands)) if surface_bands is not None else (12 if surface_style == "dot" else 10)
                 )
                 for lps in extract_elevation_contours(
-                    zf_c, outer_mask, crop, n_levels=n_iso, min_perimeter=6.0, spacing=2.4
+                    zf_c, hit_c, crop, n_levels=n_iso, min_perimeter=6.0, spacing=2.4
                 ):
                     lc.mesh_iso_loops.extend(lps)
                 layers.append(lc)
             else:
                 n_rings = max(2, int(surface_bands)) if surface_bands is not None else n_layers
                 layers = extract_schematic_rings(
-                    cube, dens_max_sm, outer_loops, isovalue, crop, n_rings, z_depth=z_depth, upper_dens=upper_dens
+                    cube, mv_c, outer_loops, isovalue, crop, n_rings, z_depth=z_depth, upper_dens=upper_dens
                 )
 
     total_loops = sum(len(lc.loops) for lc in layers)
@@ -826,9 +819,8 @@ def build_esp_surface(
         esp_vmin, esp_vmax = map(float, np.percentile(esp_above, [4, 96]))
 
     is_wireframe = surface_style in WIREFRAME_STYLES
-    dens_max_sm = gaussian_blur_2d(mv_c, 1.0)
     outer_loops = pad_and_contour(
-        dens_max_sm,
+        mv_c,
         isovalue,
         crop,
         min_perimeter=MIN_LOOP_PERIMETER,
@@ -921,7 +913,7 @@ def build_esp_surface(
             z_lo, z_hi = map(float, np.percentile(z_above, [2, 98])) if z_above.size else (0.0, 1.0)
             zf_sm = gaussian_blur_2d(extrapolate_outside_mask(zf_c, hit_c, 1.4, outside_value=z_lo), 0.9)
             z_norm = np.clip((zf_sm - z_lo) / max(z_hi - z_lo, 1e-6), 0.0, 1.0)
-            d_ratio = dens_max_sm / max(isovalue, 1e-12)
+            d_ratio = mv_c / max(isovalue, 1e-12)
             dome = np.where(
                 d_ratio >= 1.0,
                 np.minimum(1.0, (d_ratio - 1.0) * 0.6) * (0.18 + 0.82 * z_norm),
@@ -952,9 +944,7 @@ def build_esp_surface(
                     )
     else:
         n_rings = max(2, int(surface_bands)) if surface_bands is not None else n_layers
-        layers = extract_schematic_rings(
-            dens_cube, dens_max_sm, outer_loops, isovalue, crop, n_rings, upper_dens=upper_dens
-        )
+        layers = extract_schematic_rings(dens_cube, mv_c, outer_loops, isovalue, crop, n_rings, upper_dens=upper_dens)
 
     logger.debug(
         "Pure-SVG Ray-Cast ESP (%s): %d ESP bands, %d layers, %d mesh lines, ESP [%.4g, %.4g]",
@@ -1299,7 +1289,6 @@ def build_mo_contours(
         surface_style=surface_style,
         surface_bands=surface_bands,
         surface_gradient_strength=surface_gradient_strength,
-        outer_blur=_MO_OUTER_BLUR,
         min_perimeter=8.0,
         outer_spacing=2.2,
         band_min_perimeter=5.0,
@@ -1708,7 +1697,6 @@ def build_nci_contours(
         surface_style=surface_style,
         surface_bands=surface_bands,
         surface_gradient_strength=surface_gradient_strength,
-        outer_blur=_NCI_OUTER_BLUR,
         min_perimeter=_NCI_MIN_PERIMETER,
         outer_spacing=1.6,
         band_min_perimeter=_NCI_MIN_PERIMETER,

@@ -1673,7 +1673,6 @@ def raycast_to_shaded_lobe(
     surface_style: str = "banded",
     surface_bands: int | None = None,
     pad: int = 6,
-    outer_blur: float = 1.0,
     min_perimeter: float = 8.0,
     outer_spacing: float = 1.8,
     outer_tol: float | None = 0.20,
@@ -1693,7 +1692,7 @@ def raycast_to_shaded_lobe(
     mv_c = rc_crop.slice_of(rc.max_val)
     nrm_c = rc_crop.slice_of(rc.normals)
     outer_loops = pad_and_contour(
-        gaussian_blur_2d(mv_c, outer_blur),
+        mv_c,
         isovalue,
         rc_crop,
         min_perimeter=min_perimeter,

@@ -1932,3 +1932,39 @@ def test_sparse_noisy_cubes_classify_crop_and_refine_isotropically():
     mo_prep = cube_mod.prepare_cube(make_cube(mo_arr, steps=steps, atoms=()), 0.05, bipolar=True)
     assert mo_prep.grid_shape == (39, 39, 39)
     np.testing.assert_allclose(np.diag(mo_prep.steps), [step_b / 2] * 3, rtol=1e-6)
+
+
+def test_raycast_boundary_halo_keeps_silhouette_max_val_continuous():
+    """Axis-aligned raycasts stay continuous across isovalue on the 1-px exterior skirt (no 0-cliff)."""
+    n, step_b, iso = 25, 0.35, 0.05
+    coords = (np.arange(n, dtype=np.float32) - n // 2) * step_b
+    gx, gy, gz = np.meshgrid(coords, coords, coords, indexing="ij")
+    data = (0.20 * np.exp(-(gx**2 + gy**2 + gz**2) / 1.8)).astype(np.float32)
+    cube = make_cube(data, origin=(-n // 2 * step_b,) * 3, step=step_b, atoms=())
+
+    def _assert_continuous_skirt(rc):
+        assert rc is not None
+        assert rc.hit.any()
+        h = rc.hit
+        ring = np.zeros_like(h)
+        ring[1:] |= h[:-1]
+        ring[:-1] |= h[1:]
+        ring[:, 1:] |= h[:, :-1]
+        ring[:, :-1] |= h[:, 1:]
+        skirt = ring & ~h
+        assert skirt.any()
+        assert float(rc.max_val[skirt].min()) > 0.5 * iso
+
+    rc_iso = raycast_cube_isosurface(cube, iso, None, None, None, res=120)
+    _assert_continuous_skirt(rc_iso)
+    assert rc_iso is not None
+
+    lobes = find_3d_lobes(cube.grid_data, iso, steps=cube.steps)
+    batch = prepare_mo_lobe_batch(cube, iso, [lb.flat_indices for lb in lobes], [lb.phase for lb in lobes])
+    fb = (rc_iso.x_min, rc_iso.x_max, rc_iso.y_min, rc_iso.y_max)
+    rcs = raycast_cube_lobes(cube, batch, iso, None, None, None, res=120, fixed_bounds=fb)
+    _assert_continuous_skirt(rcs[0])
+
+    # Tiny 2x2x2 boundary edge case must not fail
+    tiny = make_cube(np.full((2, 2, 2), 0.1, dtype=np.float32), step=0.5, atoms=())
+    assert raycast_cube_isosurface(tiny, iso, None, None, None, res=32) is not None
