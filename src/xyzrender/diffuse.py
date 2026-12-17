@@ -14,19 +14,6 @@ if TYPE_CHECKING:
     import networkx as nx
 
 
-def parse_anchor(anchor: str | list[int] | None) -> set[int] | None:
-    """Parse anchor specification to a set of 0-indexed atom indices.
-
-    Accepts a 1-indexed string (``"1-5,8"``) or 1-indexed ``list[int]``.
-    Returns ``None`` if *anchor* is ``None``.
-    """
-    if anchor is None:
-        return None
-    from xyzrender.utils import parse_atom_indices
-
-    return set(parse_atom_indices(anchor))
-
-
 def diffuse_frames(
     graph: nx.Graph,
     n_frames: int = 60,
@@ -64,6 +51,10 @@ def diffuse_frames(
     anchor = anchor or set()
 
     centroid = positions.mean(axis=0)
+    if bonds not in {"fade", "show", "hide"}:
+        raise ValueError(f"diffuse_bonds must be 'fade', 'show', or 'hide', got {bonds!r}")
+    if n_frames < 1:
+        raise ValueError(f"diffuse_frames must be >= 1, got {n_frames}")
     rng = np.random.default_rng(seed)
 
     # Radial unit vectors (away from centroid)

@@ -13,9 +13,9 @@ from typing import Literal
 import networkx as nx
 import pytest
 
-from xyzrender import build_config, config, load, measure, render, renderer
+from xyzrender import appearance, build_config, load, measure, render, renderer
 from xyzrender.api import Molecule, SVGResult
-from xyzrender.config import _stereocenter_hydrogens
+from xyzrender.appearance import _stereocenter_hydrogens
 from xyzrender.selectors import original_index_map
 from xyzrender.types import ATOM_APPEARANCE, RenderConfig
 
@@ -108,7 +108,7 @@ def test_load_nci_detect_filters_by_group():
 def test_nci_type_groups_and_exact_names_resolve_distinctly():
     from xyzgraph.nci import NCIData
 
-    from xyzrender.nci_filter import filter_ncis, resolve_nci_types
+    from xyzrender.nci_filter import _filter_nci_types, resolve_nci_types
 
     assert resolve_nci_types("hbond") == {"hbond"}
     assert resolve_nci_types("HB") == {"hbond", "hbond_bifurcated", "hb_pi"}
@@ -129,8 +129,8 @@ def test_nci_type_groups_and_exact_names_resolve_distinctly():
     assert resolve_nci_types("all") is None
     assert resolve_nci_types(False) == frozenset()
     ncis = [NCIData("hbond", (0,), (1,), (), {}, 1.0)]
-    assert filter_ncis(ncis, True) is ncis
-    assert filter_ncis(ncis, False) == []
+    assert _filter_nci_types(ncis, resolve_nci_types(True)) is ncis
+    assert _filter_nci_types(ncis, resolve_nci_types(False)) == []
 
 
 def test_nci_type_selection_rejects_unknown_names():
@@ -771,7 +771,7 @@ def test_render_wires_stereocenter_hydrogens(monkeypatch):
         calls.append(render_graph.copy())
         return {1}
 
-    monkeypatch.setattr(config, "_stereocenter_hydrogens", track_call)
+    monkeypatch.setattr(appearance, "_stereocenter_hydrogens", track_call)
 
     render(Molecule(graph), no_hy=True, orient=False, gradient=False)
 
@@ -1033,7 +1033,10 @@ def test_measure_modes_subset(caffeine):
     assert "angles" in data
     assert "dihedrals" not in data
     assert measure(caffeine, modes=[]) == {}
-    assert measure(caffeine, modes=["all", "D", "tor", "unknown"]) == {}
+    assert set(measure(caffeine, modes="all").keys()) == {"distances", "angles", "dihedrals"}
+    assert list(measure(caffeine, modes=["D", "tor"])) == ["distances", "dihedrals"]
+    with pytest.raises(ValueError, match="Unknown measurement mode"):
+        measure(caffeine, modes=["unknown"])
     assert list(measure(caffeine, modes=["t", "d"])) == ["distances", "dihedrals"]
 
 
@@ -1340,3 +1343,248 @@ def test_render_rejects_nonfinite_colormap_values(ethanol, target):
     kwargs: dict[str, Any] = {"cmap": {1: float("nan")}} if target == "atom" else {"bond_cmap": {(1, 2): float("nan")}}
     with pytest.raises(ValueError, match="Colormap scalar values must be finite"):
         render(ethanol, **kwargs)
+
+
+def test_core_config_dummy_interlock_and_selector_edge_cases(ethanol, tmp_path):
+    """Edge cases for hy=False, named colors, atom bounds, NCI dummies, crystal/pore, and GIF helpers."""
+    from xml.etree import ElementTree as ET
+
+    import networkx as nx
+
+    from xyzrender import build_config, render_gif
+    from xyzrender.bond_rules import apply_bond_rules
+    from xyzrender.config import load_config
+    from xyzrender.diffuse import diffuse_frames
+    from xyzrender.hull import resolve_hull_rings
+    from xyzrender.inputs import parse_qe_input
+    from xyzrender.measure import all_bond_angles
+    from xyzrender.overlay import align as overlay_align
+    from xyzrender.pore import _build_metal_net, _CoarseResult
+    from xyzrender.scene import _resolve_ensemble_colors
+    from xyzrender.selectors import resolve_atom_indices
+    from xyzrender.types import RenderConfig
+
+    # 1. hy=False hides C-H hydrogens (even on auto_hide_h=False presets like vdw)
+    svg_hy_false = str(render(ethanol, hy=False, orient=False))
+    svg_hy_true = str(render(ethanol, hy=True, orient=False))
+    n_circles_false = len(ET.fromstring(svg_hy_false).findall(".//{*}circle"))
+    n_circles_true = len(ET.fromstring(svg_hy_true).findall(".//{*}circle"))
+    assert n_circles_false < n_circles_true
+
+    # 2. Named colors in color_overrides and cmap_unlabeled do not crash; load_config preserves default C
+    assert "C" in load_config({"color_overrides": {"N": "blue"}})["color_overrides"]
+    assert "<svg" in str(render(ethanol, config=RenderConfig(color_overrides={"C": "red"}), orient=False))
+    assert "<svg" in str(render(ethanol, config=RenderConfig(cmap_unlabeled="white"), cmap={1: 0.5}, orient=False))
+
+    # 3. Unfiltered out-of-range / 0-indexed atom inputs raise ValueError
+    with pytest.raises(ValueError, match="valid range"):
+        render(ethanol, cmap={0: 1.0}, orient=False)
+    with pytest.raises(ValueError, match="valid range"):
+        render(ethanol, highlight=[999], orient=False)
+
+    # 4. orient=True works on periodic crystals & axis arrows respect axis_width_scale
+    cryst = load(STRUCTURES / "caffeine_cell.xyz")
+    svg_no_orient = str(render(cryst, orient=False))
+    svg_orient = str(render(cryst, orient=True))
+    assert svg_orient != svg_no_orient
+    cfg_ax = build_config("default", cell_width=8.0)
+    cfg_ax.axis_width_scale = 2.5
+    from xyzrender.scene import _apply_cell_config
+
+    c_copy = cryst.copy()
+    _apply_cell_config(c_copy, cfg_ax, axes=True, axis=None, supercell=(1, 1, 1), ghosts=False)
+    assert any(v.is_axis and v.width == pytest.approx(20.0) for v in cfg_ax.vectors)
+
+    # 5. NCI '*' dummy nodes do not crash hull='rings' or break overlay align_atoms
+    g_ring = load(STRUCTURES / "benzene.xyz").graph.copy()
+    g_ring.graph.pop("aromatic_rings", None)
+    g_ring.add_node(99, symbol="*", position=(0.0, 0.0, 1.5))
+    rings = resolve_hull_rings(g_ring)
+    assert len(rings) == 1
+    assert 99 not in rings[0]
+    g_ref = ethanol.graph.copy()
+    g_mob = ethanol.graph.copy()
+    g_ref.add_node(99, symbol="*", position=(5.0, 5.0, 5.0))
+    aligned = overlay_align(g_ref, g_mob, align_atoms=[0, 1, 2])
+    assert aligned.shape == (g_mob.number_of_nodes(), 3)
+
+    # 6. Empty graph with haptic=True does not crash
+    apply_bond_rules(nx.Graph(), RenderConfig(haptic=True))
+
+    # 7. _build_metal_net finds linker paths even when a shorter metal-metal path exists
+    cg = nx.Graph()
+    cg.add_edges_from([(0, 2), (2, 1), (0, 3), (3, 4), (4, 1)])
+    g_m = nx.Graph()
+    for n, s in ((0, "Fe"), (1, "Fe"), (2, "Fe"), (3, "C"), (4, "C")):
+        g_m.add_node(n, symbol=s, position=(float(n), 0.0, 0.0))
+    cr = _CoarseResult(graph=cg, cluster_atoms={n: [n] for n in range(5)}, coarse_pos={})
+    net = _build_metal_net(cg, cr, g_m)
+    assert net is not None
+    assert net.has_edge(0, 1)
+
+    # 8. Cell-less QE input returns lattice=None; padded single selector works; all_bond_angles enforces i < k
+    qe = tmp_path / "mol.in"
+    qe.write_text("&SYSTEM\n ibrav=0\n/\nATOMIC_SPECIES\n H 1.0 H.UPF\nATOMIC_POSITIONS (angstrom)\n H 0 0 0\n")
+    atoms_qe, lat_qe, _ = parse_qe_input(str(qe))
+    assert len(atoms_qe) == 1
+    assert lat_qe is None
+    assert resolve_atom_indices(" C ", ethanol.graph) == resolve_atom_indices("C", ethanol.graph)
+    g_ang = nx.Graph()
+    g_ang.add_node(0, symbol="H", position=(1.0, 0.0, 0.0))
+    g_ang.add_node(1, symbol="O", position=(0.0, 0.0, 0.0))
+    g_ang.add_node(2, symbol="H", position=(0.0, 1.0, 0.0))
+    g_ang.add_edges_from([(1, 2), (1, 0)])
+    assert all(i < k for i, _, k, _ in all_bond_angles(g_ang))
+
+    # 9. GIF & ensemble validation rejects invalid params loudly
+    with pytest.raises(ValueError, match="gif_fps"):
+        render_gif(ethanol, gif_rot="y", gif_fps=0, output=tmp_path / "x.gif")
+    with pytest.raises(ValueError, match="rot_frames"):
+        render_gif(ethanol, gif_rot="y", rot_frames=0, output=tmp_path / "x.gif")
+    with pytest.raises(ValueError, match="diffuse_bonds"):
+        diffuse_frames(ethanol.graph, bonds="none")
+    with pytest.raises(ValueError, match="Unknown ensemble_color"):
+        _resolve_ensemble_colors("not_a_palette", 3)
+
+
+def test_pr208_p0_edge_cases(ethanol, tmp_path):
+    """Regression coverage for P0 validation & geometry edge cases."""
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.annotations import check_atom
+    from xyzrender.api import render_gif
+    from xyzrender.config import _merge_onto_default
+    from xyzrender.interlock import compute_interlock_polygons
+    from xyzrender.overlay import align as align_overlay
+    from xyzrender.scene import resolve_source_indices
+
+    # 1. overlay align_atoms requires >= 3 atoms
+    with pytest.raises(ValueError, match="at least 3"):
+        align_overlay(ethanol.graph, ethanol.graph, align_atoms=[0, 1])
+
+    # 2. _merge_onto_default handles None colors/color_overrides safely
+    merged = _merge_onto_default({"colors": None, "color_overrides": {"N": "#0000ff"}})
+    assert merged["color_overrides"]["N"] == "#0000ff"
+
+    # 3. check_atom rejects "*" dummy nodes and counts only real atoms
+    g_dum = nx.Graph()
+    g_dum.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
+    g_dum.add_node(1, symbol="*", position=(1.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="1 atoms"):
+        check_atom(2, g_dum, None)
+
+    # 4. interlock ignores zero-radius (hidden) spheres
+    centers = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=float)
+    radii = np.array([1.0, 0.0, 1.0], dtype=float)
+    polys = compute_interlock_polygons(centers, radii)
+    assert polys == [None, None, None]
+
+    # 5. resolve_source_indices / anchor rejects out-of-range numeric strings just like lists
+    with pytest.raises(ValueError, match="Atom index 999"):
+        resolve_source_indices("999", ethanol.graph, what="anchor", mapping=None)
+    with pytest.raises(ValueError, match="Atom index 999"):
+        render_gif(ethanol, gif_diffuse=True, anchor="999", output=tmp_path / "bad.gif")
+
+
+def test_ring_seeds_samples_both_structures_uniformly_with_bounded_memory():
+    """_ring_seeds samples both molecules before pairing so 64x64 rings cover both sides in O(1) memory."""
+    import tracemalloc
+
+    import networkx as nx
+    import numpy as np
+
+    from xyzrender.mcs import _ring_seeds
+
+    def _grid_rings(n_rings: int, z_shift: float) -> tuple[nx.Graph, np.ndarray, list[int]]:
+        g = nx.Graph()
+        pts: list[list[float]] = []
+        rings: list[list[int]] = []
+        idx = 0
+        angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+        for r in range(n_rings):
+            cx, cy = (r % 8) * 5.0, (r // 8) * 5.0
+            ring_nodes = []
+            for a in angles:
+                g.add_node(idx, symbol="C")
+                pts.append([cx + 1.4 * float(np.cos(a)), cy + 1.4 * float(np.sin(a)), z_shift])
+                ring_nodes.append(idx)
+                idx += 1
+            rings.append(ring_nodes)
+        g.graph["rings"] = rings
+        return g, np.asarray(pts, dtype=float), list(range(idx))
+
+    # 64 x 64 rings: previously stride=4096/64=64 hit (f1[i], f2[0]) for every pair!
+    g1, p1, n1 = _grid_rings(64, 0.0)
+    g2, p2, n2 = _grid_rings(64, 10.0)
+    seeds = _ring_seeds(g1, g2, p1, p2, n1, n2)
+    assert len(seeds) == 128  # 64 pairs * 2 normal signs
+    # Every seed maps pos2's centroid to (c1 - c2) + pos2.mean(); distinct offsets prove 2D coverage of BOTH sides.
+    offsets = {tuple(np.round(s.mean(axis=0), 2)) for s in seeds[::2]}
+    # If all pairs used f2[0], every offset would just be c1_i - c2_0 (same spacing as f1).
+    # With 8x8 sampling of both grids, many distinct (c1 - c2) vectors span negative & positive axes.
+    xs = {o[0] for o in offsets}
+    ys = {o[1] for o in offsets}
+    assert min(xs) < -10.0
+    assert max(xs) > 10.0
+    assert min(ys) < -10.0
+    assert max(ys) > 10.0
+
+    # Peak traced memory must stay tiny even at 256 x 256 rings (65,536 raw combinations never built).
+    g1_big, p1_big, n1_big = _grid_rings(256, 0.0)
+    g2_big, p2_big, n2_big = _grid_rings(256, 10.0)
+    tracemalloc.start()
+    try:
+        seeds_big = _ring_seeds(g1_big, g2_big, p1_big, p2_big, n1_big, n2_big)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(seeds_big) == 128
+    assert peak_bytes < 10_000_000  # <10 MB (vs >32 MB for Cartesian allocation)
+
+
+def test_greedy_nn_exact_parity_and_subcubic_on_translated_clouds():
+    """_greedy_nn matches brute-force greedy pairing and avoids cubic slowdown on translated point sets."""
+    import numpy as np
+
+    from xyzrender.align import _greedy_nn
+
+    rng = np.random.default_rng(7)
+    ref = rng.normal(size=(30, 3))
+    mob = ref + np.array([50.0, 0.0, 0.0])
+
+    # Brute-force oracle for exact pairing and RMSD parity (including tiered matching).
+    ref_tier = np.array(["O" if i < 6 else "C" for i in range(len(ref))])
+    mob_tier = np.array(["O" if i < 6 else "C" for i in range(len(mob))])
+    pr, pm, rmsd = _greedy_nn(ref, mob, tiers=[(ref_tier, mob_tier)])
+
+    dist = np.linalg.norm(ref[:, None, :] - mob[None, :, :], axis=-1)
+    exp_pr: list[int] = []
+    exp_pm: list[int] = []
+    exp_sq = 0.0
+    for mask in (ref_tier[:, None] == mob_tier[None, :], np.ones_like(dist, dtype=bool)):
+        elig = np.where(mask, dist, np.inf)
+        while len(exp_pr) < len(ref):
+            idx = int(np.argmin(elig))
+            i, j = divmod(idx, len(mob))
+            d = elig[i, j]
+            if not np.isfinite(d):
+                break
+            exp_pr.append(i)
+            exp_pm.append(j)
+            exp_sq += float(d) ** 2
+            dist[i, :] = np.inf
+            dist[:, j] = np.inf
+            elig[i, :] = np.inf
+            elig[:, j] = np.inf
+    assert pr == exp_pr
+    assert pm == exp_pm
+    assert rmsd == pytest.approx(float(np.sqrt(exp_sq / len(exp_pr))), rel=1e-12)
+
+    # Larger translated point cloud (N=400): O(N^2 log N) finishes cleanly in well under a second.
+    ref_big = rng.normal(size=(400, 3))
+    mob_big = ref_big + np.array([80.0, 0.0, 0.0])
+    pr_big, pm_big, rmsd_big = _greedy_nn(ref_big, mob_big)
+    assert len(pr_big) == 400
+    assert len(set(pm_big)) == 400
+    assert np.isfinite(rmsd_big)

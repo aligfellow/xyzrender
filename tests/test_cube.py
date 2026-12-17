@@ -317,7 +317,8 @@ def test_render_rot_frame_reused_worker_does_not_mutate_scene(tmp_path):
     import pickle
 
     from xyzrender.api import load
-    from xyzrender.config import bind_appearance, build_render_config
+    from xyzrender.appearance import bind_appearance
+    from xyzrender.config import build_render_config
     from xyzrender.gif import _render_rot_frame
     from xyzrender.renderer import drawing_scene
 
@@ -609,12 +610,12 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
     import networkx as nx
     import pytest
 
-    from xyzrender.config import _stereocenter_hydrogens
+    from xyzrender.appearance import _stereocenter_hydrogens
     from xyzrender.contours import LobeContour2D, SurfaceContours
     from xyzrender.cube_surfaces import ESPSurface, build_mo_contours, prime_mo_cache, project_cube_surface
     from xyzrender.renderer import drawing_scene, scene_bounds
     from xyzrender.surfaces import BoundSurface, resolve_surface_nodes
-    from xyzrender.types import _STYLE_SOURCE, MOParams, RenderConfig
+    from xyzrender.types import STYLE_SOURCE, MOParams, RenderConfig
     from xyzrender.utils import RigidTransform
 
     # 1. MO cube with step=0.90 Bohr (> 2 * 0.40): must refine once, never crash or drop lobes in project_cube_surface
@@ -679,7 +680,7 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
             y_max=7.0,
         ),
     )
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
 
     leg_multi = bind_appearance(g, cfg_multi)
     lo_b, hi_b = scene_bounds(drawing_scene(g, cfg_multi, leg_multi))
@@ -715,9 +716,9 @@ def test_mo_single_refine_stereo_and_supercell_selectors():
 
     # 4. Out-of-range string selector on supercell graph validates identically to int list
     g_sc = nx.Graph()
-    g_sc.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{_STYLE_SOURCE: 0})
-    g_sc.add_node(1, symbol="O", position=(1.2, 0.0, 0.0), **{_STYLE_SOURCE: 1})
-    g_sc.add_node(2, symbol="C", position=(5.0, 0.0, 0.0), **{_STYLE_SOURCE: 0})
+    g_sc.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
+    g_sc.add_node(1, symbol="O", position=(1.2, 0.0, 0.0), **{STYLE_SOURCE: 1})
+    g_sc.add_node(2, symbol="C", position=(5.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
     assert resolve_surface_nodes("1", g_sc) == (0, 2)
     with pytest.raises(ValueError, match="out of range"):
         resolve_surface_nodes("1,999", g_sc)

@@ -55,8 +55,9 @@ def all_bond_angles(graph) -> list[tuple[int, int, int, float]]:
         nbrs = list(graph.neighbors(j))
         for a_idx, i in enumerate(nbrs):
             for k in nbrs[a_idx + 1 :]:
-                theta = bond_angle(_pos(graph, i), _pos(graph, j), _pos(graph, k))
-                result.append((i, j, k, theta))
+                a, c = (i, k) if i < k else (k, i)
+                theta = bond_angle(_pos(graph, a), _pos(graph, j), _pos(graph, c))
+                result.append((a, j, c, theta))
     return result
 
 
@@ -80,10 +81,10 @@ def all_dihedrals(graph) -> list[tuple[int, int, int, int, float]]:
     return result
 
 
-def _measure_graph(graph, modes: list[str] | None = None) -> dict:
+def _measure_graph(graph, modes: str | list[str] | None = None) -> dict:
     """Calculate the requested canonical sections in their public result order."""
     result: dict = {}
-    active = set(modes) if modes is not None else {"d", "a", "t"}
+    active = set(_measurement_modes(modes)) if modes is not None else {"d", "a", "t"}
     if "d" in active:
         result["distances"] = all_bond_lengths(graph)
     if "a" in active:
@@ -94,22 +95,23 @@ def _measure_graph(graph, modes: list[str] | None = None) -> dict:
 
 
 def _measurement_modes(modes: str | list[str]) -> list[str]:
-    """Translate legacy print modes to the API's canonical mode vocabulary."""
+    """Validate and translate measurement mode specs to canonical ``('d', 'a', 't')`` order."""
     if isinstance(modes, str):
         modes = [modes]
 
     active: set[str] = set()
     for m in modes:
-        token = m.lower()
+        token = m.strip().lower()
         if token == "all":
             active = {"d", "a", "t"}
-            break
         elif token == "d":
             active.add("d")
         elif token == "a":
             active.add("a")
         elif token in ("t", "tor", "dih"):
             active.add("t")
+        else:
+            raise ValueError(f"Unknown measurement mode {m!r} (valid: 'd', 'a', 't', 'tor', 'dih', or 'all')")
     return [mode for mode in ("d", "a", "t") if mode in active]
 
 

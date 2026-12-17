@@ -1383,7 +1383,7 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
     from xyzrender.raycast import raycast_cube_isosurface
     from xyzrender.selectors import _ORIGINAL_INDEX_ATTR
     from xyzrender.surfaces import BoundSurface, recompute_surface, resolve_surface_nodes
-    from xyzrender.types import _STYLE_SOURCE, MOParams, SurfParams
+    from xyzrender.types import STYLE_SOURCE, MOParams, SurfParams
     from xyzrender.utils import RigidTransform
 
     # 1. surface_bands=2 places threshold at midpoint (0.59), never collapsing a 0.90-peak dome to 0 bands
@@ -1439,16 +1439,16 @@ def test_surface_edge_cases_negative_iso_bands_and_selectors():
     with pytest.raises(ValueError, match="excluded"):
         resolve_surface_nodes([1], g_filt)
 
-    # 7. recompute_surface caches _STYLE_SOURCE scalars during priming before drawing_scene strips it
+    # 7. recompute_surface caches STYLE_SOURCE scalars during priming before drawing_scene strips it
     g_rep = nx.Graph()
-    g_rep.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{_STYLE_SOURCE: 0})
-    g_rep.add_node(1, symbol="C", position=(2.0, 0.0, 0.0), **{_STYLE_SOURCE: 0})
+    g_rep.add_node(0, symbol="C", position=(0.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
+    g_rep.add_node(1, symbol="C", position=(2.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
     cfg_rep = RenderConfig(atom_cmap={0: 0.75})
     surf_b = BoundSurface(None, SurfParams(indices=(1,)), RigidTransform(np.eye(3), np.zeros(3), np.zeros(3)))
     cache: dict = {}
     recompute_surface(surf_b, g_rep, cfg_rep, cache, prime_only=True)
     g_stripped = g_rep.copy()
-    del g_stripped.nodes[1][_STYLE_SOURCE]
+    del g_stripped.nodes[1][STYLE_SOURCE]
     recompute_surface(surf_b, g_stripped, cfg_rep, cache, prime_only=False)
     assert cfg_rep.mol_surfaces
     assert cfg_rep.mol_surfaces[0].lobe is not None
@@ -1733,7 +1733,7 @@ def test_mol_surface_large_span_constant_scalar_selectors_and_hide_metals():
     from xyzrender.mol_surface import build_molecular_surface
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import resolve_surface_nodes
-    from xyzrender.types import _STYLE_SOURCE, Molecule
+    from xyzrender.types import STYLE_SOURCE, Molecule
 
     # Large span=220A molecule must not vanish
     ms_big = build_molecular_surface(
@@ -1754,12 +1754,12 @@ def test_mol_surface_large_span_constant_scalar_selectors_and_hide_metals():
     assert ms_const.lobe.prop_base_color == palette_color("vik", 0.5).hex
     assert ms_const.lobe.prop_bands == []
 
-    # Supercell _STYLE_SOURCE replicas & ghost image=True exclusion & out-of-range string raises
+    # Supercell STYLE_SOURCE replicas & ghost image=True exclusion & out-of-range string raises
     g = nx.Graph()
     g.add_node(0, symbol="C", position=(0.0, 0.0, 0.0))
     g.add_node(1, symbol="N", position=(2.0, 0.0, 0.0))
-    g.add_node(2, symbol="N", position=(12.0, 0.0, 0.0), **{_STYLE_SOURCE: 1})
-    g.add_node(3, symbol="N", position=(-8.0, 0.0, 0.0), **{_STYLE_SOURCE: 1}, image=True)
+    g.add_node(2, symbol="N", position=(12.0, 0.0, 0.0), **{STYLE_SOURCE: 1})
+    g.add_node(3, symbol="N", position=(-8.0, 0.0, 0.0), **{STYLE_SOURCE: 1}, image=True)
     assert resolve_surface_nodes("2", g) == (1, 2)
     assert resolve_surface_nodes([2], g) == (1, 2)
     with pytest.raises(ValueError, match="out of range"):
@@ -1934,7 +1934,7 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
     from xyzrender.raycast import raycast_cube_isosurface
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import resolve_surface_nodes
-    from xyzrender.types import _STYLE_SOURCE, Molecule
+    from xyzrender.types import STYLE_SOURCE, Molecule
 
     # 1. Negative-min cube raycast preserves full positive-iso silhouette (asymmetric oob_val)
     n = 16
@@ -2038,16 +2038,16 @@ def test_contours_robustness_mo_weakref_and_supercell_hide_metals():
     assert _get_mo_lobe_batch(tmp_cube, 0.2, lobes, cache=op_cache) is b1
     assert _get_mo_lobe_batch(tmp_cube, 0.2, lobes) is not b1
 
-    # 4. _hide_metals remaps _STYLE_SOURCE on supercell replicas so surf & atom_cmap still match
+    # 4. _hide_metals remaps STYLE_SOURCE on supercell replicas so surf & atom_cmap still match
     g = nx.Graph()
     g.add_node(0, symbol="Fe", atomic_number=26, position=(0.0, 0.0, 0.0))
     g.add_node(1, symbol="N", atomic_number=7, position=(2.0, 0.0, 0.0))
-    g.add_node(2, symbol="Fe", atomic_number=26, position=(10.0, 0.0, 0.0), **{_STYLE_SOURCE: 0})
-    g.add_node(3, symbol="N", atomic_number=7, position=(12.0, 0.0, 0.0), **{_STYLE_SOURCE: 1})
+    g.add_node(2, symbol="Fe", atomic_number=26, position=(10.0, 0.0, 0.0), **{STYLE_SOURCE: 0})
+    g.add_node(3, symbol="N", atomic_number=7, position=(12.0, 0.0, 0.0), **{STYLE_SOURCE: 1})
     cfg = RenderConfig(atom_cmap={0: -1.0, 1: 0.5})
     out = _hide_metals(Molecule(graph=g), cfg)
     assert out.graph.number_of_nodes() == 2
-    assert out.graph.nodes[1][_STYLE_SOURCE] == 0
+    assert out.graph.nodes[1][STYLE_SOURCE] == 0
     assert cfg.atom_cmap == {0: 0.5}
     assert resolve_surface_nodes("2", out.graph) == (0, 1)
     assert resolve_surface_nodes([2], out.graph) == (0, 1)
@@ -2634,7 +2634,7 @@ def test_surf_cmap_matches_legend_under_hide_metals():
     """Molecular surface scalar range preserves scene.legend bounds even when hide_metals removes extreme atoms."""
     import networkx as nx
 
-    from xyzrender.config import bind_appearance
+    from xyzrender.appearance import bind_appearance
     from xyzrender.scene import _hide_metals
     from xyzrender.surfaces import _resolve_surf_scalars
     from xyzrender.types import Molecule, RenderConfig

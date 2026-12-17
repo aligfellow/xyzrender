@@ -81,7 +81,13 @@ def _rasterize_svg_png(svg: str, *, size: int = 800, dpi: int = 300, fit_viewbox
     """Rasterize an SVG string to PNG bytes, preserving aspect ratio."""
     if fit_viewbox:
         return svg_to_png_bytes(svg, size=size, fit_viewbox=True)
-    zoom = max(1, round(dpi / _SVG_BASE_DPI))
+    scale = dpi / _SVG_BASE_DPI
+    m = _VIEWBOX_RE.search(svg)
+    if m:
+        vb_w = max(float(m.group(1)), 1.0)
+        vb_h = max(float(m.group(2)), 1.0)
+        return svg_to_png_exact(svg, max(1, round(vb_w * scale)), max(1, round(vb_h * scale)))
+    zoom = max(1, round(scale))
     if _has_resvg():
         from resvg_py import svg_to_bytes
 
@@ -89,7 +95,7 @@ def _rasterize_svg_png(svg: str, *, size: int = 800, dpi: int = 300, fit_viewbox
 
     import cairosvg
 
-    return cairosvg.svg2png(bytestring=svg.encode(), scale=zoom, dpi=dpi)
+    return cairosvg.svg2png(bytestring=svg.encode(), scale=scale, dpi=dpi)
 
 
 def svg_to_png(svg: str, output: str, *, size: int = 800, dpi: int = 300, fit_viewbox: bool = False) -> None:

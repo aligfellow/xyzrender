@@ -12,12 +12,14 @@ return None and the caller draws a plain circle.
 
 from __future__ import annotations
 
-import networkx as nx
 import numpy as np
 
 from xyzrender.hull import _convex_hull_2d
 
 _ARC_POINTS = 32  # samples per pairwise intersection circle
+_FORWARD_OFFSETS: tuple[tuple[int, int, int], ...] = tuple(
+    (dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) > (0, 0, 0)
+)
 
 
 _PERIMETER_CACHE: dict[int, np.ndarray] = {}
@@ -74,89 +76,124 @@ def compute_interlock_polygons(
     """Per-atom convex, nondegenerate (K, 2) xy polygons, or ``None`` for circles."""
     n = centers_3d.shape[0]
     out: list[np.ndarray | None] = [None] * n
-    if n == 0:
+    if n < 2:
         return out
 
-    # Squared distances throughout: d² < r² avoids per-element sqrt.
-    c2d = centers_3d[:, :2]
-    delta = c2d[:, None, :] - c2d[None, :, :]
-    d2d_sq = (delta * delta).sum(-1)
-    r_sum_2d_sq = (radii_3d[:, None] + radii_3d[None, :]) ** 2
-    overlap_2d = d2d_sq < r_sum_2d_sq
-    np.fill_diagonal(overlap_2d, False)
-    if not overlap_2d.any():
+    max_r = float(radii_3d.max())
+    if max_r <= 0.0:
         return out
 
-    g = nx.Graph()
-    g.add_nodes_from(range(n))
-    ii, jj = np.where(np.triu(overlap_2d, k=1))
-    g.add_edges_from(zip(ii.tolist(), jj.tolist(), strict=True))
+    # 3D uniform spatial-hash cell list (cell size = 2 * max_r): every 3D-overlapping
+    # pair lies in the same cell or one of the 13 forward half-space neighbour cells.
+    cell_size = 2.0 * max_r
+    origin = centers_3d.min(axis=0)
+    cell_idx = np.floor((centers_3d - origin) / cell_size).astype(np.int64)
+    cells: dict[tuple[int, int, int], list[int]] = {}
+    for atom_idx, (r, key) in enumerate(
+        zip(
+            radii_3d.tolist(),
+            zip(cell_idx[:, 0].tolist(), cell_idx[:, 1].tolist(), cell_idx[:, 2].tolist(), strict=True),
+            strict=True,
+        )
+    ):
+        if r > 0.0:
+            cells.setdefault(key, []).append(atom_idx)
+
+    atom_nbrs: list[list[int]] = [[] for _ in range(n)]
+    inter_a: list[int] = []
+    inter_b: list[int] = []
+
+    def _record_pairs(a_ids: np.ndarray, b_ids: np.ndarray, d_sq: np.ndarray, r_a: np.ndarray, r_b: np.ndarray) -> None:
+        r_sum_sq = (r_a + r_b) ** 2
+        ov = d_sq < r_sum_sq
+        if not ov.any():
+            return
+        r_diff_sq = (r_a - r_b) ** 2
+        inter = ov & (d_sq > np.maximum(r_diff_sq, 1e-18))
+        ov_a = a_ids[ov].tolist()
+        ov_b = b_ids[ov].tolist()
+        for a, b in zip(ov_a, ov_b, strict=True):
+            atom_nbrs[a].append(b)
+            atom_nbrs[b].append(a)
+        if inter.any():
+            inter_a.extend(a_ids[inter].tolist())
+            inter_b.extend(b_ids[inter].tolist())
+
+    for key, idxs in cells.items():
+        arr_a = np.asarray(idxs, dtype=np.intp)
+        ca = centers_3d[arr_a]
+        ra = radii_3d[arr_a]
+        if len(idxs) > 1:
+            ii, jj = np.triu_indices(len(idxs), k=1)
+            diff = ca[ii] - ca[jj]
+            _record_pairs(arr_a[ii], arr_a[jj], np.einsum("ij,ij->i", diff, diff), ra[ii], ra[jj])
+        kx, ky, kz = key
+        for dx, dy, dz in _FORWARD_OFFSETS:
+            nbr_idxs = cells.get((kx + dx, ky + dy, kz + dz))
+            if nbr_idxs is None:
+                continue
+            arr_b = np.asarray(nbr_idxs, dtype=np.intp)
+            cb = centers_3d[arr_b]
+            rb = radii_3d[arr_b]
+            diff = ca[:, None, :] - cb[None, :, :]
+            d_sq = np.einsum("ijk,ijk->ij", diff, diff)
+            ii, jj = np.nonzero(d_sq < (ra[:, None] + rb[None, :]) ** 2)
+            if ii.size:
+                _record_pairs(arr_a[ii], arr_b[jj], d_sq[ii, jj], ra[ii], rb[jj])
+
+    if not any(atom_nbrs):
+        return out
+
+    atom_arcs: list[list[np.ndarray]] = [[] for _ in range(n)]
+    if inter_a:
+        ia = np.asarray(inter_a, dtype=np.intp)
+        ib = np.asarray(inter_b, dtype=np.intp)
+        for a_idx, b_idx, arc in zip(
+            inter_a,
+            inter_b,
+            _intersection_circles(centers_3d[ia], radii_3d[ia], centers_3d[ib], radii_3d[ib]),
+            strict=True,
+        ):
+            atom_arcs[a_idx].append(arc)
+            atom_arcs[b_idx].append(arc)
 
     perim = _perimeter_unit(samples)  # (S, 3)
 
-    for comp in nx.connected_components(g):
-        if len(comp) < 2:
+    for atom_idx, nbrs in enumerate(atom_nbrs):
+        if not nbrs:
             continue
-        members = sorted(comp)
-        cc = centers_3d[members]
-        rc = radii_3d[members]
-        k_n = len(members)
+        sil = centers_3d[atom_idx] + perim * radii_3d[atom_idx]  # (S, 3) screen-stable perimeter
 
-        # Pair pre-filter: only seed arcs for pairs whose 3D spheres really
-        # intersect.  Then compute all intersection circles in one batch.
-        d3d_sq = ((cc[:, None, :] - cc[None, :, :]) ** 2).sum(-1)
-        r_sum_sq = (rc[:, None] + rc[None, :]) ** 2
-        r_diff_sq = (rc[:, None] - rc[None, :]) ** 2
-        intersects = (d3d_sq < r_sum_sq) & (d3d_sq > np.maximum(r_diff_sq, 1e-18))
-        ia, ib = np.where(np.triu(intersects, k=1))
-        atom_arcs: list[list[np.ndarray]] = [[] for _ in range(k_n)]
-        if ia.size:
-            for (a_idx, b_idx), arc in zip(
-                zip(ia.tolist(), ib.tolist(), strict=True),
-                _intersection_circles(cc[ia], rc[ia], cc[ib], rc[ib]),
-                strict=True,
-            ):
-                atom_arcs[a_idx].append(arc)
-                atom_arcs[b_idx].append(arc)
+        arcs = atom_arcs[atom_idx]
+        pts = np.concatenate([sil, *arcs], axis=0) if arcs else sil
 
-        overlaps_3d = d3d_sq < r_sum_sq
-        np.fill_diagonal(overlaps_3d, False)
+        nbr_arr = np.asarray(nbrs, dtype=np.intp)
+        others_c = centers_3d[nbr_arr]
+        others_r = radii_3d[nbr_arr]
+        eps = 1e-6 * float(radii_3d[atom_idx])
+        others_r_eps_sq = (others_r - eps) ** 2
+        diff = sil[:, None, :] - others_c[None, :, :]
+        d_perim_sq = np.einsum("ijk,ijk->ij", diff, diff)
+        perim_inside = (d_perim_sq < others_r_eps_sq[None, :]).any(axis=1)
+        # Skip atoms whose clipped arc is too small to distinguish from a
+        # plain circle — the polygon path is much more expensive.
+        if perim_inside.sum() < min_clip_fraction * len(sil):
+            continue
+        if arcs:
+            arc_pts = pts[len(sil) :]
+            diff_a = arc_pts[:, None, :] - others_c[None, :, :]
+            d_arc_sq = np.einsum("ijk,ijk->ij", diff_a, diff_a)
+            arc_inside = (d_arc_sq < others_r_eps_sq[None, :]).any(axis=1)
+            inside_any = np.concatenate([perim_inside, arc_inside])
+        else:
+            inside_any = perim_inside
+        visible = pts[~inside_any]
 
-        for k, atom_idx in enumerate(members):
-            nbr_mask = overlaps_3d[k]
-            if not nbr_mask.any():
-                continue
-            sil = cc[k] + perim * rc[k]  # (S, 3) screen-stable perimeter
-
-            arcs = atom_arcs[k]
-            pts = np.concatenate([sil, *arcs], axis=0) if arcs else sil
-
-            others_c = cc[nbr_mask]
-            others_r = rc[nbr_mask]
-            eps = 1e-6 * float(rc[k])
-            others_r_eps_sq = (others_r - eps) ** 2
-            diff = sil[:, None, :] - others_c[None, :, :]
-            d_perim_sq = np.einsum("ijk,ijk->ij", diff, diff)
-            perim_inside = (d_perim_sq < others_r_eps_sq[None, :]).any(axis=1)
-            # Skip atoms whose clipped arc is too small to distinguish from a
-            # plain circle — the polygon path is much more expensive.
-            if perim_inside.sum() < min_clip_fraction * len(sil):
-                continue
-            if arcs:
-                arc_pts = pts[len(sil) :]
-                diff_a = arc_pts[:, None, :] - others_c[None, :, :]
-                d_arc_sq = np.einsum("ijk,ijk->ij", diff_a, diff_a)
-                arc_inside = (d_arc_sq < others_r_eps_sq[None, :]).any(axis=1)
-                inside_any = np.concatenate([perim_inside, arc_inside])
-            else:
-                inside_any = perim_inside
-            visible = pts[~inside_any]
-
-            if visible.shape[0] < 3:
-                continue
-            hull_idx = _convex_hull_2d(visible[:, :2])
-            if hull_idx.size < 3:
-                continue
-            out[atom_idx] = visible[hull_idx][:, :2]
+        if visible.shape[0] < 3:
+            continue
+        hull_idx = _convex_hull_2d(visible[:, :2])
+        if hull_idx.size < 3:
+            continue
+        out[atom_idx] = visible[hull_idx][:, :2]
 
     return out

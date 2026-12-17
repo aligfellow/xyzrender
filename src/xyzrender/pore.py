@@ -41,7 +41,6 @@ class _CoarseResult:
 
     graph: nx.Graph
     coarse_pos: dict[int, np.ndarray]
-    edge_atoms: dict[tuple[int, int], list[int]]
     cluster_atoms: dict[int, list[int]]
 
 
@@ -53,15 +52,11 @@ def _coarse_grain(
     """Prune leaves → contract degree-2 chains → merge spatial clusters."""
     cg = graph.copy()
 
-    edge_atoms: dict[tuple[int, int], list[int]] = {(min(u, v), max(u, v)): [] for u, v in cg.edges()}
-
     # Phase 1: iterative leaf pruning + chain contraction.
     changed = True
     while changed:
         changed = False
         for n in [n for n in cg.nodes() if cg.degree(n) <= 1]:
-            for nb in list(cg.neighbors(n)):
-                edge_atoms.pop((min(n, nb), max(n, nb)), None)
             cg.remove_node(n)
             changed = True
         for n in [n for n in cg.nodes() if cg.degree(n) == 2]:
@@ -69,15 +64,13 @@ def _coarse_grain(
             if len(nbs) != 2:
                 continue
             a, b = nbs
-            merged = [*edge_atoms.pop((min(a, n), max(a, n)), []), n, *edge_atoms.pop((min(n, b), max(n, b)), [])]
             if not cg.has_edge(a, b):
                 cg.add_edge(a, b)
-            edge_atoms.setdefault((min(a, b), max(a, b)), []).extend(merged)
             cg.remove_node(n)
             changed = True
 
     if cg.number_of_nodes() == 0:
-        return _CoarseResult(cg, {}, {}, {})
+        return _CoarseResult(cg, {}, {})
 
     # Phase 2: merge high-degree (≥4) spatially close nodes within 2 hops.
     node_pos = {n: positions[n] for n in cg.nodes()}
@@ -93,7 +86,7 @@ def _coarse_grain(
 
     clusters = list(nx.connected_components(prox))
     if len(clusters) == len(list(cg.nodes())):
-        return _CoarseResult(cg, dict(node_pos), edge_atoms, {n: [n] for n in cg.nodes()})
+        return _CoarseResult(cg, dict(node_pos), {n: [n] for n in cg.nodes()})
 
     merged_g = nx.Graph()
     coarse_pos: dict[int, np.ndarray] = {}
@@ -107,17 +100,12 @@ def _coarse_grain(
         for n in cl:
             node_to_rep[n] = rep
 
-    merged_ea: dict[tuple[int, int], list[int]] = {}
     for u, v in cg.edges():
         ru, rv = node_to_rep[u], node_to_rep[v]
-        if ru == rv:
-            continue
-        if not merged_g.has_edge(ru, rv):
+        if ru != rv and not merged_g.has_edge(ru, rv):
             merged_g.add_edge(ru, rv)
-        key_new = (min(ru, rv), max(ru, rv))
-        merged_ea.setdefault(key_new, []).extend(edge_atoms.get((min(u, v), max(u, v)), []))
 
-    return _CoarseResult(merged_g, coarse_pos, merged_ea, cluster_map)
+    return _CoarseResult(merged_g, coarse_pos, cluster_map)
 
 
 # ---------------------------------------------------------------------------
@@ -143,17 +131,33 @@ def _build_metal_net(
     linker_set = set(cg.nodes()) - cluster_nodes
     net = nx.Graph()
     net.add_nodes_from(cluster_nodes)
-    nodes = list(cluster_nodes)
-    for i, r1 in enumerate(nodes):
-        for r2 in nodes[i + 1 :]:
-            try:
-                path = nx.shortest_path(cg, r1, r2)
-                if set(path[1:-1]) <= linker_set:
-                    net.add_edge(r1, r2)
-            except nx.NetworkXNoPath:
-                pass
+    # Single linker-only BFS per metal cluster: finds every cluster reachable purely
+    # through linker_set in O(M*(V+E)) without being shadowed by shorter metal-metal paths.
+    for r1 in cluster_nodes:
+        visited = {r1}
+        queue = [r1]
+        for cur in queue:
+            for nb in cg.neighbors(cur):
+                if nb in visited:
+                    continue
+                if nb in cluster_nodes:
+                    net.add_edge(r1, nb)
+                elif nb in linker_set:
+                    visited.add(nb)
+                    queue.append(nb)
     logger.info("Metal cluster net: %d nodes, %d edges", net.number_of_nodes(), net.number_of_edges())
     return net
+
+
+def lattice_shifts(
+    lattice: np.ndarray,
+    ranges: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+) -> np.ndarray:
+    """Return Cartesian shift vectors across integer lattice *ranges*."""
+    lat = np.array(lattice, dtype=float)
+    r0, r1, r2 = ranges
+    ii, jj, kk = np.mgrid[r0[0] : r0[1], r1[0] : r1[1], r2[0] : r2[1]]
+    return ii.ravel()[:, None] * lat[0] + jj.ravel()[:, None] * lat[1] + kk.ravel()[:, None] * lat[2]
 
 
 def _tile_positions(
@@ -166,10 +170,7 @@ def _tile_positions(
     Returns (shifts, tiled_positions) where tiled_positions has shape
     (n_shifts, n_positions, 3).
     """
-    lat = np.array(lattice, dtype=float)
-    r0, r1, r2 = ranges
-    ii, jj, kk = np.mgrid[r0[0] : r0[1], r1[0] : r1[1], r2[0] : r2[1]]
-    shifts = ii.ravel()[:, None] * lat[0] + jj.ravel()[:, None] * lat[1] + kk.ravel()[:, None] * lat[2]
+    shifts = lattice_shifts(lattice, ranges)
     pos_arr = np.array(positions, dtype=float).reshape(-1, 3)
     tiled = shifts[:, None, :] + pos_arr[None, :, :]
     return shifts, tiled
@@ -256,9 +257,12 @@ def _cycles_to_pore_data(
     min_size: int,
     max_size: int,
     min_radius: float,
+    *,
+    cell_origin: np.ndarray | None = None,
 ) -> list[PoreData]:
     """Convert raw cycles → filtered, deduplicated PoreData list."""
     frac_inv = np.linalg.inv(np.array(lattice, dtype=float)) if lattice is not None else None
+    origin = np.zeros(3, dtype=float) if cell_origin is None else np.asarray(cell_origin, dtype=float)
 
     # Convert cycles to unwrapped 3D position lists, preserving distinct periodic images.
     # Collect ALL cycles first (no radius filter yet — small faces merge into cages).
@@ -272,7 +276,7 @@ def _cycles_to_pore_data(
             continue
         ring = [(float(p[0]), float(p[1]), float(p[2])) for p in pts]
         if frac_inv is not None:
-            frac = np.mean(ring, axis=0) @ frac_inv
+            frac = (np.mean(ring, axis=0) - origin) @ frac_inv
             if not all(-0.1 <= f < 1.1 for f in frac):
                 continue
         pos_rings.append(ring)
@@ -335,6 +339,7 @@ def find_pores(
     max_size: int = 100,
     min_size: int = 0,
     lattice: np.ndarray | None = None,
+    cell_origin: np.ndarray | None = None,
     min_pore_radius: float = 3.0,
 ) -> list[PoreData]:
     """Detect 3D pores via coarse-grained net topology.
@@ -407,6 +412,7 @@ def find_pores(
         min_size,
         max_size,
         min_pore_radius,
+        cell_origin=cell_origin,
     )
 
     if not pore_data:

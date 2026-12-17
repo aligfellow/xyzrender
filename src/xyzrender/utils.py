@@ -309,9 +309,9 @@ def rotation_to_align(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
     a = v_from / np.linalg.norm(v_from)
     b = v_to / np.linalg.norm(v_to)
     cos = float(np.dot(a, b))
-    if cos > 0.9999:
+    if cos > 1.0 - 1e-9:
         return np.eye(3)
-    if cos < -0.9999:
+    if cos < -(1.0 - 1e-9):
         perp = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
         axis = np.cross(a, perp)
     else:
@@ -326,30 +326,6 @@ def rotation_to_align(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
         ]
     )
     return np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * (k @ k)
-
-
-def apply_axis_angle_rotation(
-    graph: nx.Graph, axis: np.ndarray, angle: float, *, center: np.ndarray | None = None
-) -> None:
-    """Rotate all atom positions in-place around an arbitrary axis (degrees).
-
-    Uses Rodrigues' rotation formula for a clean rotation around a single
-    axis vector. Rotation is around *center*, or the molecular centroid
-    when omitted.
-
-    Parameters
-    ----------
-    graph:
-        Molecular graph whose node positions are updated in-place.
-    axis:
-        3-vector defining the rotation axis (need not be normalised).
-    angle:
-        Rotation angle in degrees.
-    """
-    nodes = list(graph.nodes())
-    positions = np.array([graph.nodes[n]["position"] for n in nodes])
-    centroid = positions.mean(axis=0) if center is None else np.asarray(center, dtype=float)
-    RigidTransform(axis_angle_matrix(axis, angle), centroid, centroid).apply(graph, positions=positions)
 
 
 def kabsch_rotation(original: np.ndarray, target: np.ndarray, *, center: bool = True) -> np.ndarray:
@@ -412,11 +388,7 @@ def kabsch_align(
         ref_sub = ref_positions
         mob_sub = mobile_positions
 
-    c_ref = ref_sub.mean(axis=0)
-    c_mob = mob_sub.mean(axis=0)
-    # kabsch_rotation(mobile, ref) → h = mobile_centered.T @ ref_centered → R s.t. mobile @ R.T ≈ ref
-    rot = kabsch_rotation(mob_sub, ref_sub)
-    return RigidTransform(rot, c_mob, c_ref).points(mobile_positions)
+    return RigidTransform.fit(mob_sub, ref_sub).points(mobile_positions)
 
 
 def mcs_kabsch_align(
@@ -444,9 +416,4 @@ def mcs_kabsch_align(
     -------
     np.ndarray, shape (N2, 3)
     """
-    ref_sub = ref_positions[ref_indices]
-    mob_sub = mobile_positions[mobile_indices]
-    c_ref = ref_sub.mean(axis=0)
-    c_mob = mob_sub.mean(axis=0)
-    rot = kabsch_rotation(mob_sub, ref_sub)
-    return RigidTransform(rot, c_mob, c_ref).points(mobile_positions)
+    return RigidTransform.fit(mobile_positions[mobile_indices], ref_positions[ref_indices]).points(mobile_positions)

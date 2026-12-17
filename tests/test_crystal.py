@@ -14,16 +14,20 @@ EXTXYZ_FILE = EXAMPLES / "caffeine_cell.xyz"
 
 @pytest.fixture(scope="module")
 def vasp_crystal():
-    from xyzrender.crystal import load_crystal
+    from xyzrender import load
 
-    return load_crystal(VASP_FILE, "vasp")
+    mol = load(VASP_FILE)
+    assert mol.cell_data is not None
+    return mol.graph, mol.cell_data
 
 
 @pytest.fixture(scope="module")
 def qe_crystal():
-    from xyzrender.crystal import load_crystal
+    from xyzrender import load
 
-    return load_crystal(QE_FILE, "qe")
+    mol = load(QE_FILE)
+    assert mol.cell_data is not None
+    return mol.graph, mol.cell_data
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +234,7 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
     is the unit cell. _add_crystal_images_supercell slices that to find base positions."""
     from xyzrender.crystal import build_supercell
     from xyzrender.readers import load_molecule
-    from xyzrender.types import _STYLE_SOURCE, Molecule
+    from xyzrender.types import STYLE_SOURCE, Molecule
 
     g, _ = load_molecule(EXTXYZ_FILE)
     if reverse:
@@ -249,7 +253,7 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
     sc = build_supercell(g, cd, (2, 2, 1))
     nodes = list(sc.nodes())
     assert nodes == sorted(nodes), "node insertion order must be ascending id"
-    assert [sc.nodes[node][_STYLE_SOURCE] for node in nodes] == list(g) * 4
+    assert [sc.nodes[node][STYLE_SOURCE] for node in nodes] == list(g) * 4
 
     # Public helper output can be declared as a new primary, including without
     # a cell. Old display origins must not redirect newly bound input requests.
@@ -257,8 +261,8 @@ def test_build_supercell_node_ordering_matches_ids(reverse):
 
     for only in (None, "2,3"):
         primary = _resolve_render_molecule(Molecule(sc), unwrap=False, only=only)
-        assert all(_STYLE_SOURCE not in data for data in primary.graph.nodes.values())
-    assert all(_STYLE_SOURCE in data for data in sc.nodes.values())
+        assert all(STYLE_SOURCE not in data for data in primary.graph.nodes.values())
+    assert all(STYLE_SOURCE in data for data in sc.nodes.values())
 
 
 def test_add_crystal_images_supercell_matches_generic():
@@ -444,18 +448,24 @@ def test_supercell_ghosts_no_overlap():
         assert dists.min() > 0.1, f"Ghost {nid} at {gpos} overlaps with real atom (min dist {dists.min():.3f})"
 
 
+def _apply_hkl(graph, cell_data, axis_str: str, cfg) -> None:
+    from xyzrender.align import apply_view, hkl_view_pose
+    from xyzrender.types import Molecule
+
+    apply_view(Molecule(graph=graph, cell_data=cell_data), cfg, hkl_view_pose(graph, cell_data, axis_str))
+
+
 def test_orient_hkl_cell_corotates_with_atoms(vasp_crystal):
-    """orient_hkl_to_view keeps lattice and atom positions mutually consistent."""
+    """hkl_view_pose + apply_view keeps lattice and atom positions mutually consistent."""
     import copy
 
     from xyzrender.renderer import render_svg
     from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     lat_before = cell_data.lattice.copy()
     cfg = RenderConfig(cell_data=cell_data, show_cell=True)
-    orient_hkl_to_view(graph, cell_data, "100", cfg)
+    _apply_hkl(graph, cell_data, "100", cfg)
 
     # Lattice must have been rotated
     assert not np.allclose(cell_data.lattice, lat_before, atol=1e-6)
@@ -466,17 +476,16 @@ def test_orient_hkl_cell_corotates_with_atoms(vasp_crystal):
 
 
 def test_orient_hkl_cell_origin_updated_from_zero(vasp_crystal):
-    """orient_hkl_to_view updates cell_origin from its zero default value."""
+    """hkl_view_pose + apply_view updates cell_origin from its zero default value."""
     import copy
 
     from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     assert np.allclose(cell_data.cell_origin, np.zeros(3))
 
     cfg = RenderConfig()
-    orient_hkl_to_view(graph, cell_data, "100", cfg)
+    _apply_hkl(graph, cell_data, "100", cfg)
 
     # cell_origin is rotated around the atom centroid; since the centroid is
     # not at the origin the rotated zero-origin is non-zero
@@ -486,11 +495,10 @@ def test_orient_hkl_cell_origin_updated_from_zero(vasp_crystal):
 
 
 def test_orient_hkl_fractional_coords_preserved(vasp_crystal):
-    """orient_hkl_to_view preserves the fractional coordinates of all atoms."""
+    """hkl_view_pose + apply_view preserves the fractional coordinates of all atoms."""
     import copy
 
     from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     node_ids = list(graph.nodes())
@@ -498,7 +506,7 @@ def test_orient_hkl_fractional_coords_preserved(vasp_crystal):
     frac_before = np.linalg.solve(cell_data.lattice.T, (pos0 - cell_data.cell_origin).T).T
 
     cfg = RenderConfig()
-    orient_hkl_to_view(graph, cell_data, "111", cfg)
+    _apply_hkl(graph, cell_data, "111", cfg)
 
     pos1 = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
     frac_after = np.linalg.solve(cell_data.lattice.T, (pos1 - cell_data.cell_origin).T).T
@@ -507,18 +515,17 @@ def test_orient_hkl_fractional_coords_preserved(vasp_crystal):
         frac_after,
         frac_before,
         atol=1e-9,
-        err_msg="Fractional coordinates must be preserved after orient_hkl_to_view",
+        err_msg="Fractional coordinates must be preserved after HKL orientation",
     )
 
 
 def test_orient_hkl_cell_corotates_with_ghost_atoms(vasp_crystal):
-    """orient_hkl_to_view rotates all ghost atoms and keeps 12 cell edges."""
+    """hkl_view_pose + apply_view rotates all ghost atoms and keeps 12 cell edges."""
     import copy
 
     from xyzrender.crystal import add_crystal_images
     from xyzrender.renderer import render_svg
     from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
 
     graph, cell_data = copy.deepcopy(vasp_crystal)
     n_real = graph.number_of_nodes()
@@ -526,7 +533,7 @@ def test_orient_hkl_cell_corotates_with_ghost_atoms(vasp_crystal):
     assert graph.number_of_nodes() > n_real, "Ghost atoms must have been added"
 
     cfg = RenderConfig(cell_data=cell_data, show_cell=True, auto_orient=False)
-    orient_hkl_to_view(graph, cell_data, "110", cfg)
+    _apply_hkl(graph, cell_data, "110", cfg)
 
     svg = render_svg(graph, cfg)
     cell_lines = [ln for ln in svg.splitlines() if 'class="cell-edge"' in ln]
@@ -540,7 +547,7 @@ def test_orient_hkl_cell_corotates_with_ghost_atoms(vasp_crystal):
     assert np.all(frac < 1.5), f"COM fractional coords {frac} are far outside the cell after rotation"
 
 
-def test_apply_axis_angle_rotation_keeps_ghost_atoms_with_parent_offset():
+def test_rigid_transform_axis_angle_keeps_ghost_atoms_with_parent_offset():
     """After rotation, each ghost atom's offset from its source atom must equal the
     pre-rotation offset rotated by the same matrix (i.e. ghosts move rigidly with
     their source). Catches a class of bug where ghosts get treated as independent
@@ -549,7 +556,7 @@ def test_apply_axis_angle_rotation_keeps_ghost_atoms_with_parent_offset():
 
     from xyzrender.crystal import _add_crystal_images_generic
     from xyzrender.types import CellData
-    from xyzrender.utils import apply_axis_angle_rotation
+    from xyzrender.utils import RigidTransform, axis_angle_matrix
 
     # Tight periodic chain — two carbons inside a 1.5 Å cell so the
     # nearest-image bond crosses every face → guaranteed ghost atoms.
@@ -576,7 +583,9 @@ def test_apply_axis_angle_rotation_keeps_ghost_atoms_with_parent_offset():
 
     axis = np.array([1.0, 2.0, -1.0]) / np.sqrt(6.0)
     angle = 47.0
-    apply_axis_angle_rotation(g, axis, angle)
+    pos = np.array([g.nodes[n]["position"] for n in g.nodes()], dtype=float)
+    centroid = pos.mean(axis=0)
+    RigidTransform(axis_angle_matrix(axis, angle), centroid, centroid).apply(g, positions=pos)
 
     theta = np.radians(angle)
     c, s = np.cos(theta), np.sin(theta)
@@ -783,22 +792,22 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
         assert np.isclose(atom.radius, base.radius)
         assert np.isclose(atom.vdw_radius, base.vdw_radius)
         assert atom.opacity == (min(0.5, base.opacity) if data.get("image") else base.opacity)
-    from xyzrender.types import _STYLE_SOURCE, BOND_APPEARANCE, BondStyle
+    from xyzrender.types import BOND_APPEARANCE, STYLE_SOURCE, BondStyle
 
     first_src = next(
-        data.get(_STYLE_SOURCE, node)
+        data.get(STYLE_SOURCE, node)
         for node, data in scene.model.graph.nodes(data=True)
         if not data.get("image") and np.isclose(data["position"][0], 0.2)
     )
     h_src = next(
-        data.get(_STYLE_SOURCE, node) for node, data in scene.model.graph.nodes(data=True) if data["symbol"] == "H"
+        data.get(STYLE_SOURCE, node) for node, data in scene.model.graph.nodes(data=True) if data["symbol"] == "H"
     )
     ts_source_pair = {first_src, h_src}
     ch_bonds = [
         (
             {
-                scene.model.graph.nodes[u].get(_STYLE_SOURCE, u),
-                scene.model.graph.nodes[v].get(_STYLE_SOURCE, v),
+                scene.model.graph.nodes[u].get(STYLE_SOURCE, u),
+                scene.model.graph.nodes[v].get(STYLE_SOURCE, v),
             },
             edge[BOND_APPEARANCE],
         )
@@ -811,7 +820,7 @@ def test_periodic_copies_inherit_source_appearance(monkeypatch, repeats, reverse
 
 
 def test_periodic_copies_inherit_bond_cmap(monkeypatch):
-    """bond_cmap colors carry across supercell replicas via _STYLE_SOURCE."""
+    """bond_cmap colors carry across supercell replicas via STYLE_SOURCE."""
     import networkx as nx
 
     from xyzrender import api, render

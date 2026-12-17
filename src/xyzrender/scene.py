@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from xyzrender.cube import CubeData
-    from xyzrender.types import CellData, VectorArrow, VoidParams
+    from xyzrender.types import VectorArrow, VoidParams
 
 from xyzrender.align import (
     OVERLAY_VIEW,
@@ -33,12 +33,12 @@ from xyzrender.align import (
     apply_view,
     prepare_view,
 )
+from xyzrender.annotations import check_atom
+from xyzrender.appearance import bind_appearance, capture_hydrogen_visibility
 from xyzrender.cmap import validate_cmap_selection
 from xyzrender.colors import resolve_color
 from xyzrender.config import (
     SurfaceOverrides,
-    bind_appearance,
-    capture_hydrogen_visibility,
     load_config,
     validate_gradient,
 )
@@ -46,6 +46,9 @@ from xyzrender.export import svg_to_pdf, svg_to_png, svg_to_tiff
 from xyzrender.readers import _molecule_from_source, _unwrap_source_input
 from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, original_index_map
 from xyzrender.types import (
+    STYLE_SOURCE,
+    AtomSelector,
+    CellData,
     EnsembleFrames,
     Molecule,
     OverlayConfig,
@@ -57,8 +60,6 @@ from xyzrender.types import (
 from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
-
-_AtomSelector = str | list[int]
 
 
 @dataclass(frozen=True)
@@ -154,14 +155,11 @@ def _tile_pore_centroids_radii(
     if not centroids or (m_sc, n_sc, l_sc) == (1, 1, 1):
         return centroids, radii
 
-    from xyzrender.pore import _tile_positions
+    from xyzrender.pore import lattice_shifts
 
     c_arr = np.array(centroids, dtype=float)
-    shifts, tiled_arr = _tile_positions(
-        c_arr,
-        lattice,
-        ((0, m_sc), (0, n_sc), (0, l_sc)),
-    )
+    shifts = lattice_shifts(lattice, ((0, m_sc), (0, n_sc), (0, l_sc)))
+    tiled_arr = shifts[:, None, :] + c_arr[None, :, :]
 
     tiled_c = [tuple(pt) for pt in tiled_arr.reshape(-1, 3)]
     tiled_r = radii * shifts.shape[0] if radii is not None else None
@@ -178,13 +176,9 @@ def _tile_vertex_sets(
     m_sc, n_sc, l_sc = supercell
     if not vertex_sets or (m_sc, n_sc, l_sc) == (1, 1, 1):
         return vertex_sets
-    shifts = (
-        np.array(
-            [(a, b, c) for a in range(m_sc) for b in range(n_sc) for c in range(l_sc)],
-            dtype=float,
-        )
-        @ lattice
-    )
+    from xyzrender.pore import lattice_shifts
+
+    shifts = lattice_shifts(lattice, ((0, m_sc), (0, n_sc), (0, l_sc)))
     return [
         [tuple((np.asarray(v, dtype=float) + shift).tolist()) for v in verts]
         for shift in shifts
@@ -472,8 +466,11 @@ def _resolve_ensemble_colors(
         return [resolve_color(c) for c in parts]
     try:  # single hex / named colour, broadcast to every conformer
         return [resolve_color(ensemble_color)] * n_conformers
-    except ValueError:  # unrecognised -> default palette
-        return sample_palette(DEFAULT_ENSEMBLE_PALETTE, n_conformers)
+    except ValueError:
+        valid = ", ".join(sorted(PALETTES))
+        raise ValueError(
+            f"Unknown ensemble_color {ensemble_color!r}: expected 'cpk', a colour, or a palette ({valid})"
+        ) from None
 
 
 def _detect_ensemble_ncis(
@@ -704,7 +701,7 @@ def _prepare_ensemble(
 # ---------------------------------------------------------------------------
 
 
-def _iter_atom_filter_specs(spec: _AtomSelector | list[_AtomSelector]) -> list[_AtomSelector]:
+def _iter_atom_filter_specs(spec: AtomSelector | list[AtomSelector]) -> list[AtomSelector]:
     """Normalize a single selector or selector list for only/exclude filters."""
     if isinstance(spec, str):
         return [spec]
@@ -713,7 +710,7 @@ def _iter_atom_filter_specs(spec: _AtomSelector | list[_AtomSelector]) -> list[_
             return []
         if all(isinstance(v, int) for v in spec):
             return [cast("list[int]", spec)]
-        specs: list[_AtomSelector] = []
+        specs: list[AtomSelector] = []
         for item in spec:
             if isinstance(item, str):
                 specs.append(item)
@@ -727,7 +724,7 @@ def _iter_atom_filter_specs(spec: _AtomSelector | list[_AtomSelector]) -> list[_
     raise TypeError(msg)
 
 
-def _resolve_filter_indices(spec: _AtomSelector | list[_AtomSelector] | None, graph: "nx.Graph") -> set[int]:
+def _resolve_filter_indices(spec: AtomSelector | list[AtomSelector] | None, graph: "nx.Graph") -> set[int]:
     if spec is None:
         return set()
 
@@ -912,8 +909,8 @@ def _prepare_model(mol: Molecule, *, unwrap: bool) -> Molecule:
 def _filter_molecule_atoms(
     mol: Molecule,
     *,
-    only: _AtomSelector | list[_AtomSelector] | None = None,
-    exclude: _AtomSelector | list[_AtomSelector] | None = None,
+    only: AtomSelector | list[AtomSelector] | None = None,
+    exclude: AtomSelector | list[AtomSelector] | None = None,
 ) -> Molecule:
     """Return a molecule with selected atoms removed and nodes relabeled.
 
@@ -958,17 +955,15 @@ def _select_molecule_nodes(
     kept_position_indices = [position_index[nid] for nid in ordered_keep if nid in position_index]
     if not kept_position_indices:
         raise ValueError("only/exclude atom filters removed every atom")
-    from xyzrender.types import _STYLE_SOURCE
-
     filtered, node_map = select_graph(graph, ordered_keep)
     for old, new in node_map.items():
         old_data = graph.nodes[old]
-        src = old_data.get(_STYLE_SOURCE)
+        src = old_data.get(STYLE_SOURCE)
         if src is not None:
             if src in node_map:
-                filtered.nodes[new][_STYLE_SOURCE] = node_map[src]
+                filtered.nodes[new][STYLE_SOURCE] = node_map[src]
             else:
-                filtered.nodes[new].pop(_STYLE_SOURCE, None)
+                filtered.nodes[new].pop(STYLE_SOURCE, None)
         orig = old_data.get(_ORIGINAL_INDEX_ATTR)
         if orig is None and src is not None and src in graph:
             orig = graph.nodes[src].get(_ORIGINAL_INDEX_ATTR, src)
@@ -1004,16 +999,6 @@ def _select_molecule_nodes(
     return result, node_map
 
 
-def _remap_original_atom_index(idx_1based: int, mapping: Mapping[int, int] | None, *, what: str) -> int:
-    if mapping is None:
-        return idx_1based - 1
-    original = idx_1based - 1
-    if original not in mapping:
-        msg = f"{what}: atom {idx_1based} was excluded from the render"
-        raise ValueError(msg)
-    return mapping[original]
-
-
 def _apply_highlight(
     cfg: "RenderConfig",
     *,
@@ -1033,13 +1018,10 @@ def _apply_highlight(
     if highlight is None:
         return
 
-    from xyzrender.colors import resolve_color
     from xyzrender.types import HighlightGroup
 
     palette = cfg.highlight_colors
     groups: list[HighlightGroup] = []
-
-    from typing import cast
 
     # Normalise into list of (indices_spec, color_or_None)
     raw_groups: list[tuple[str | list[int], str | None]]
@@ -1078,7 +1060,7 @@ def _apply_highlight(
     seen: set[int] = set()
     auto_idx = 0
     for atoms_spec, color_spec in raw_groups:
-        indices = _resolve_source_indices(atoms_spec, graph, what="highlight", mapping=mapping)
+        indices = resolve_source_indices(atoms_spec, graph, what="highlight", mapping=mapping)
 
         overlap = seen & set(indices)
         if overlap:
@@ -1118,8 +1100,6 @@ def _apply_style_regions(
     User-defined regions are applied first; preset regions skip atoms
     already claimed.
     """
-    import copy
-
     from xyzrender.config import build_region_config, build_render_config
     from xyzrender.selectors import resolve_atom_indices
     from xyzrender.types import StyleRegion
@@ -1133,7 +1113,7 @@ def _apply_style_regions(
 
     # --- User-defined regions ---
     for atoms_spec, config_spec in regions or []:
-        indices = _resolve_source_indices(atoms_spec, graph, what="regions", mapping=mapping)
+        indices = resolve_source_indices(atoms_spec, graph, what="regions", mapping=mapping)
 
         # Error on user-vs-user overlap
         overlap = seen & set(indices)
@@ -1185,19 +1165,12 @@ def _prepare_source_style(
     mol: Molecule,
     *,
     vector: str | Path | dict | list[VectorArrow] | list[dict] | None = None,
-    vector_scale: float | None = None,
-    vector_color: str | None = None,
     ts_bonds: list[tuple[int, int]] | None = None,
     nci_bonds: list[tuple[int, int]] | None = None,
     vdw: bool | str | list[int] | None = None,
     idx: bool | str | None = None,
     cmap: str | os.PathLike | dict[int, float] | None = None,
     bond_cmap: str | os.PathLike | dict[tuple[int, int], float] | None = None,
-    cmap_range: tuple[float, float] | None = None,
-    cmap_palette: str | None = None,
-    cmap_symm: bool | None = None,
-    cbar: bool | None = None,
-    opacity: float | None = None,
     atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
     orient: bool | None = None,
     hy: bool | list[int] | None = None,
@@ -1205,25 +1178,11 @@ def _prepare_source_style(
     bo: bool | None = None,
     normal_mode: bool = False,
     overlay_config: OverlayConfig | None = None,
-    auto_align: bool | None = None,
-    haptic: bool | None = None,
-    mol_color: str | None = None,
     highlight: str | list[int] | list[list[int] | str] | list[tuple] | None = None,
     regions: list[tuple[str | list[int], str | RenderConfig]] | None = None,
-    ts_color: str | None = None,
-    nci_color: str | None = None,
-    bond_color_by_element: bool | None = None,
-    bond_gradient: bool | None = None,
-    dof: bool | None = None,
-    dof_strength: float | None = None,
     glow: str | list[int] | None = None,
-    glow_strength: float | None = None,
-    radius_scale: list[tuple[str | list[int], float]] | None = None,
     surface_modes: tuple[str, ...] = (),
     no_cell: bool = False,
-    cell_color: str | None = None,
-    cell_width: float | None = None,
-    ghost_opacity: float | None = None,
     **preset_style,
 ) -> RenderConfig:
     """Own config and bind source-domain style before display decoration.
@@ -1248,7 +1207,7 @@ def _prepare_source_style(
     graph = mol.graph
     if any(data.get("NCI") for _, _, data in graph.edges(data=True)):
         graph = nx.subgraph_view(graph, filter_edge=lambda a, b: not mol.graph.edges[a, b].get("NCI", False))
-    if orient is None and mol.oriented:
+    if orient is None and (mol.oriented or mol.cell_data is not None):
         orient = False
     if not isinstance(config, RenderConfig):
         # Context defaults sit below explicit preset values. Typed configs
@@ -1263,29 +1222,8 @@ def _prepare_source_style(
         hy=hy,
         no_hy=no_hy,
         bo=bo,
-        ts_color=ts_color,
-        nci_color=nci_color,
-        vector_scale=vector_scale,
-        vector_color=vector_color,
-        cell_color=cell_color,
-        cell_width=cell_width,
-        ghost_opacity=ghost_opacity,
-        auto_align=auto_align,
-        haptic=haptic,
         show_indices=bool(idx) if idx is not None else None,
         idx_format=idx if isinstance(idx, str) else None,
-        cmap_range=cmap_range,
-        cmap_palette=cmap_palette,
-        cmap_symm=cmap_symm,
-        cbar=cbar,
-        opacity=opacity,
-        mol_color=mol_color,
-        bond_color_by_element=bond_color_by_element,
-        bond_gradient=bond_gradient,
-        dof=dof,
-        dof_strength=dof_strength,
-        glow_strength=glow_strength,
-        radius_scale=radius_scale,
         **preset_style,
     )
     if vector is not None:
@@ -1304,26 +1242,23 @@ def _prepare_source_style(
         bond=bond_cmap is not None or cfg.bond_cmap is not None,
     )
     mapping = original_index_map(graph, real_atoms=True)
-    for name, pairs in (("ts_bonds", ts_bonds), ("nci_bonds", nci_bonds)):
-        if pairs is not None:
-            setattr(
-                cfg,
-                name,
-                [
-                    (
-                        _remap_original_atom_index(a, mapping, what=name),
-                        _remap_original_atom_index(b, mapping, what=name),
-                    )
-                    for a, b in pairs
-                ],
-            )
+    if ts_bonds is not None:
+        cfg.ts_bonds = [
+            (check_atom(a, graph, mapping, what="ts-bond"), check_atom(b, graph, mapping, what="ts-bond"))
+            for a, b in ts_bonds
+        ]
+    if nci_bonds is not None:
+        cfg.nci_bonds = [
+            (check_atom(a, graph, mapping, what="nci-bond"), check_atom(b, graph, mapping, what="nci-bond"))
+            for a, b in nci_bonds
+        ]
     if isinstance(hy, list) and not no_hy:
-        cfg.show_h_indices = sorted(set(_resolve_source_indices(hy, graph, what="hy", mapping=mapping)))
+        cfg.show_h_indices = sorted(set(resolve_source_indices(hy, graph, what="hy", mapping=mapping)))
     if isinstance(vdw, bool):
         cfg.show_vdw = vdw
         cfg.vdw_indices = None
     elif vdw is not None:
-        selected = sorted(set(_resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)))
+        selected = sorted(set(resolve_source_indices(vdw, graph, what="vdw", mapping=mapping)))
         cfg.show_vdw = bool(selected)
         cfg.vdw_indices = selected if selected else None
     if cmap is not None:
@@ -1343,7 +1278,7 @@ def _prepare_source_style(
             replace(region, config=replace(region.config, bond_orders=False)) for region in cfg.style_regions
         ]
     if glow is not None:
-        cfg.glow_indices = sorted(set(_resolve_source_indices(glow, graph, what="glow", mapping=mapping)))
+        cfg.glow_indices = sorted(set(resolve_source_indices(glow, graph, what="glow", mapping=mapping)))
     if len(surface_modes) > 1:
         raise ValueError(f"Surface flags are mutually exclusive: {', '.join(surface_modes)}")
     has_vdw = bool(cfg.show_vdw) and (cfg.vdw_indices is None or bool(cfg.vdw_indices))
@@ -1372,19 +1307,19 @@ def _resolve_atom_opacity(
       Later specs overwrite earlier ones for overlapping atoms.
     """
     if isinstance(spec, dict):
-        return {_remap_original_atom_index(int(k), mapping, what="atom_opacity"): float(v) for k, v in spec.items()}
+        return {check_atom(int(k), graph, mapping, what="atom_opacity"): float(v) for k, v in spec.items()}
 
     out: dict[int, float] = {}
     for sel, val in spec:
-        indices = _resolve_source_indices(sel, graph, what="atom_opacity", mapping=mapping)
+        indices = resolve_source_indices(sel, graph, what="atom_opacity", mapping=mapping)
         fval = float(val)
         for idx in set(indices):
             out[idx] = fval
     return out
 
 
-def _resolve_source_indices(
-    spec: str | list[int],
+def resolve_source_indices(
+    spec: AtomSelector,
     graph: "nx.Graph",
     *,
     what: str,
@@ -1394,8 +1329,12 @@ def _resolve_source_indices(
     if isinstance(spec, str):
         from xyzrender.selectors import resolve_atom_indices
 
-        return sorted(resolve_atom_indices(spec, graph))
-    return [_remap_original_atom_index(i, mapping, what=what) for i in spec]
+        indices = sorted(resolve_atom_indices(spec, graph))
+        for nid in indices:
+            if nid not in graph:
+                check_atom(nid + 1, graph, mapping, what=what)
+        return indices
+    return [check_atom(i, graph, mapping, what=what) for i in spec]
 
 
 def _resolve_cmap(
@@ -1410,10 +1349,8 @@ def _resolve_cmap(
     two-column text file (same format as ``--cmap`` in the CLI).
     """
     if isinstance(cmap, dict):
-        from typing import cast
-
         d = cast("dict[int, float]", cmap)
-        return {_remap_original_atom_index(k, mapping, what="cmap"): v for k, v in d.items()}
+        return {check_atom(k, graph, mapping, what="cmap"): v for k, v in d.items()}
     # File path
     from xyzrender.annotations import load_cmap
 
@@ -1428,21 +1365,15 @@ def _resolve_bond_cmap(
 ) -> dict[tuple[int, int], float]:
     """Resolve canonical 0-based pairs without changing topology before merging."""
     if isinstance(bond_cmap, dict):
-        from typing import cast
-
         d = cast("dict[tuple[int, int], float]", bond_cmap)
         result: dict[tuple[int, int], float] = {}
         for (a, b), v in d.items():
-            i = _remap_original_atom_index(int(a), mapping, what="bond cmap")
-            j = _remap_original_atom_index(int(b), mapping, what="bond cmap")
+            i = check_atom(int(a), graph, mapping, what="bond cmap")
+            j = check_atom(int(b), graph, mapping, what="bond cmap")
+            if i == j:
+                raise ValueError(f"bond cmap: atom indices must differ (got {i + 1} {j + 1})")
             key = (min(i, j), max(i, j))
             result[key] = float(v)
-        if graph is not None:
-            for i, j in result:
-                if i not in graph or j not in graph:
-                    raise ValueError(f"bond cmap: atom pair ({i + 1}, {j + 1}) not in molecule")
-                if i == j:
-                    raise ValueError(f"bond cmap: atom indices must differ (got {i + 1} {j + 1})")
         return result
     from xyzrender.annotations import read_bond_cmap
 
@@ -1541,7 +1472,6 @@ def _apply_overlay(
     style overrides onto ``cfg.overlay``, and returns a new :class:`Molecule`
     with the merged graph.
     """
-    from xyzrender.colors import resolve_color
     from xyzrender.overlay import align, merge_graphs
 
     if mol.cell_data is not None:
@@ -1704,8 +1634,6 @@ def _apply_cell_config(
     mol._source()
     cell_data = cast("CellData", mol.cell_data)
     cfg.cell_data = cell_data
-    # PCA auto-orient makes no sense for full periodic crystals (unless user overrides)
-    cfg.auto_orient = False
 
     if axes:
         from xyzrender.types import VectorArrow
@@ -1727,7 +1655,7 @@ def _apply_cell_config(
                     draw_on_top=True,
                     is_axis=True,
                     font_size=cfg.label_font_size * 1.8,
-                    width=cfg.bond_width * 1.1,
+                    width=cfg.cell_line_width * cfg.axis_width_scale,
                 )
             )
 
@@ -1743,10 +1671,7 @@ def _apply_cell_config(
     _supercell_lattice = None
     _n_base = None
     if supercell != (1, 1, 1):
-        lat = getattr(cell_data, "lattice", None)
-        if lat is None:
-            raise ValueError("supercell requires an input with a unit cell (lattice).")
-        lat = np.array(lat, dtype=float)
+        lat = np.array(cell_data.lattice, dtype=float)
         if lat.shape != (3, 3) or np.allclose(lat, 0.0):
             raise ValueError("supercell requires a non-zero 3x3 lattice matrix.")
         from xyzrender.crystal import build_supercell
@@ -1769,13 +1694,12 @@ def _apply_cell_config(
     _show_ghosts = ghosts if ghosts is not None else (not unwrap)
     if _show_ghosts:
         from xyzrender.crystal import add_crystal_images
-        from xyzrender.types import CellData as _CellData
 
         # Keep the scientific unit graph separate from generated display nodes.
         if mol.graph is unit_graph:
             mol.graph = copy.deepcopy(unit_graph)
         ghost_cd = (
-            _CellData(lattice=_supercell_lattice, cell_origin=cell_data.cell_origin)
+            CellData(lattice=_supercell_lattice, cell_origin=cell_data.cell_origin)
             if _supercell_lattice is not None
             else cell_data
         )
@@ -1810,4 +1734,4 @@ def _write_output(svg: str, output: Path, cfg: RenderConfig, converter: Callable
             logger.warning("PDF output uses cairosvg which does not support SVG filters — --dof blur will not appear")
         converter(svg, str(output))
     else:
-        converter(svg, str(output), size=cfg.canvas_size, dpi=getattr(cfg, "dpi", 300))
+        converter(svg, str(output), size=cfg.canvas_size, dpi=cfg.dpi)

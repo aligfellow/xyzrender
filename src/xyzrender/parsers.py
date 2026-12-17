@@ -652,7 +652,7 @@ def parse_pdb(path: str | Path) -> MolData:
                 continue
             for partner in partners:
                 j = serial_to_idx.get(partner)
-                if j is None:
+                if j is None or i == j:
                     continue
                 key = (min(i, j), max(i, j))
                 if key not in seen:
@@ -992,22 +992,7 @@ def parse_smiles(smiles: str, kekule: bool = False) -> MolData:
         key=lambda i: res[i][1],
         default=0,
     )
-    conf = mol.GetConformer(cids[best_i])
-
-    if kekule:
-        Chem.Kekulize(mol)
-
-    atoms: list[tuple[str, tuple[float, float, float]]] = []
-    for atom in mol.GetAtoms():
-        pos = conf.GetAtomPosition(atom.GetIdx())
-        atoms.append((atom.GetSymbol(), (pos.x, pos.y, pos.z)))
-
-    bonds: list[tuple[int, int, float]] = [
-        (b.GetBeginAtomIdx(), b.GetEndAtomIdx(), b.GetBondTypeAsDouble()) for b in mol.GetBonds()
-    ]
-
-    formal_charges = [a.GetFormalCharge() for a in mol.GetAtoms()]
-    return MolData(atoms=atoms, bonds=bonds, name=smiles, charge=sum(formal_charges), formal_charges=formal_charges)
+    return parse_molobject(mol, conf_id=cids[best_i], kekule=kekule, name=smiles)
 
 
 # ---------------------------------------------------------------------------
@@ -1094,11 +1079,12 @@ def parse_cif(path: str | Path) -> MolData:
     symbols: list[str] = list(structure.get_chemical_symbols())
     positions = structure.get_positions()
     cell = np.array(structure.get_cell())
+    pbc_cell = cell if abs(float(np.linalg.det(cell))) > 1e-8 else None
 
     atoms: list[tuple[str, tuple[float, float, float]]] = [
         (sym, (float(x), float(y), float(z))) for sym, (x, y, z) in zip(symbols, positions, strict=True)
     ]
-    return MolData(atoms=atoms, bonds=None, pbc_cell=cell, name=str(path))
+    return MolData(atoms=atoms, bonds=None, pbc_cell=pbc_cell, name=str(path))
 
 
 # ---------------------------------------------------------------------------

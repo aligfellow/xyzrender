@@ -1,13 +1,9 @@
 """Crystal structure support.
 
-Loading periodic crystal structures (VASP, QE, SIESTA, ABINIT) and generating
-periodic image atoms for rendering.
+Periodic cell expansion, ghost image generation, and molecule unwrapping.
 
 Public API
 ----------
-load_crystal
-    Load a VASP/QE/... crystal structure file and return a molecular graph
-    together with its ``CellData`` (lattice matrix + cell origin).
 build_supercell
     Expand a unit cell into a supercell by integer repetition.
 add_crystal_images
@@ -27,21 +23,19 @@ from itertools import product as _product
 from typing import TYPE_CHECKING
 
 import numpy as np
-from xyzgraph import DATA, build_graph
+from xyzgraph import DATA
 from xyzgraph.parameters import BondThresholds
 
-from xyzrender.types import _STYLE_SOURCE, CellData
+from xyzrender.types import STYLE_SOURCE, CellData
 
 _bond_thresholds = BondThresholds()
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     import networkx as nx
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["add_crystal_images", "build_supercell", "load_crystal", "unwrap_molecules"]
+__all__ = ["add_crystal_images", "build_supercell", "unwrap_molecules"]
 
 
 def _build_elem_thresh(syms: list[str]) -> tuple[np.ndarray, np.ndarray, float]:
@@ -148,62 +142,6 @@ def _bond_threshold_factor(sym_i: str, sym_j: str) -> float:
             return _bond_thresholds.threshold_sblock_ligand
         return _bond_thresholds.threshold_metal_ligand
     return _bond_thresholds.threshold_nonmetal_nonmetal
-
-
-def load_crystal(
-    path: str | Path,
-    interface_mode: str,
-) -> tuple[nx.Graph, CellData]:
-    """Load a periodic crystal structure.
-
-    Uses built-in parsers for VASP, QE, SIESTA, and ABINIT.
-
-    Parameters
-    ----------
-    path:
-        Path to the crystal structure input file (POSCAR/CONTCAR for VASP,
-        ``*.in`` / ``pw.in`` for Quantum ESPRESSO, ``.fdf`` for SIESTA, etc.).
-    interface_mode:
-        Interface identifier: ``"vasp"``, ``"qe"``, ``"siesta"``, ``"abinit"``.
-
-    Returns
-    -------
-    tuple[nx.Graph, CellData]
-        Molecular graph with atoms as nodes and ``CellData`` containing the
-        3x3 lattice matrix (rows = a, b, c in Å).
-    """
-    logger.info("Loading %s", path)
-
-    if interface_mode == "vasp":
-        from xyzrender.inputs import parse_poscar
-
-        atoms, lattice = parse_poscar(str(path))
-    elif interface_mode == "qe":
-        from xyzrender.inputs import parse_qe_input
-
-        atoms, lattice, _charge = parse_qe_input(str(path))
-    elif interface_mode == "siesta":
-        from xyzrender.inputs import parse_siesta_fdf
-
-        atoms, lattice = parse_siesta_fdf(str(path))
-    elif interface_mode == "abinit":
-        from xyzrender.inputs import parse_abinit_input
-
-        atoms, lattice = parse_abinit_input(str(path))
-    else:
-        msg = f"Unsupported crystal interface mode: {interface_mode!r}. Supported: vasp, qe, siesta, abinit."
-        raise ValueError(msg)
-
-    graph = build_graph(atoms, charge=0, multiplicity=None, kekule=False, quick=True)
-    logger.info(
-        "Crystal graph: %d atoms, %d bonds, lattice=%s",
-        graph.number_of_nodes(),
-        graph.number_of_edges(),
-        lattice.diagonal().round(3),
-    )
-    graph.graph["lattice"] = lattice
-    graph.graph["lattice_origin"] = np.zeros(3)
-    return graph, CellData(lattice=lattice)
 
 
 def unwrap_molecules(graph: "nx.Graph", crystal_data: CellData) -> None:
@@ -478,7 +416,7 @@ def build_supercell(graph: "nx.Graph", cell_data: CellData, repeats: tuple[int, 
                 {
                     **clean_attrs[i // num_replicas],
                     "position": tuple(pos),
-                    _STYLE_SOURCE: base_nodes[i // num_replicas][0],
+                    STYLE_SOURCE: base_nodes[i // num_replicas][0],
                 },
             )
             for i, (gid, pos) in enumerate(zip(global_ids, all_positions, strict=True))
@@ -634,7 +572,7 @@ def _add_crystal_images_generic(graph: nx.Graph, crystal_data: CellData) -> int:
                 position=(float(img_pos[0]), float(img_pos[1]), float(img_pos[2])),
                 image=True,
                 source=src_id,
-                **{_STYLE_SOURCE: graph.nodes[src_id].get(_STYLE_SOURCE, src_id)},
+                **{STYLE_SOURCE: graph.nodes[src_id].get(STYLE_SOURCE, src_id)},
             )
             for j in targets:
                 graph.add_edge(img_id, cell_ids[j], bond_order=1.0, image_bond=True)
@@ -755,7 +693,7 @@ def _add_crystal_images_supercell(
                 position=(float(img_pos[0]), float(img_pos[1]), float(img_pos[2])),
                 image=True,
                 source=cell_ids[src_idx],
-                **{_STYLE_SOURCE: graph.nodes[cell_ids[src_idx]].get(_STYLE_SOURCE, cell_ids[src_idx])},
+                **{STYLE_SOURCE: graph.nodes[cell_ids[src_idx]].get(STYLE_SOURCE, cell_ids[src_idx])},
             )
             for tgt_idx in targets:
                 graph.add_edge(img_id, cell_ids[tgt_idx], bond_order=1.0, image_bond=True)

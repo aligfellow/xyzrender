@@ -1804,7 +1804,7 @@ all = [
     { name = "rdkit" },
     { name = "shelxfile", version = "22", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "shelxfile", version = "24", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "vmol" },
+    { name = "vmol", marker = "sys_platform != 'win32'" },
 ]
 cif = [
     { name = "ase" },
@@ -1849,7 +1849,7 @@ requires-dist = [
     { name = "resvg-py" },
     { name = "shelxfile", marker = "extra == 'all'" },
     { name = "shelxfile", marker = "extra == 'shelxl'" },
-    { name = "vmol", marker = "extra == 'all'", specifier = ">=3.0rc7" },
+    { name = "vmol", marker = "sys_platform != 'win32' and extra == 'all'", specifier = ">=3.0rc7" },
     { name = "vmol", marker = "extra == 'v'", specifier = ">=3.0rc7" },
     { name = "xyzgraph", specifier = ">=1.7.0" },
 ]

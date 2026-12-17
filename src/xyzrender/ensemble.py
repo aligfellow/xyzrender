@@ -18,7 +18,6 @@ from xyzrender.merge import (
     stamp_structure_edges,
     stamp_structure_nodes,
 )
-from xyzrender.overlay import _node_list
 from xyzrender.utils import RigidTransform
 
 if TYPE_CHECKING:
@@ -72,6 +71,15 @@ def _alignment_poses(
         raise ValueError(msg)
 
     ref_pos = positions[reference_frame]
+    if align_atoms is not None:
+        if len(align_atoms) < 3:
+            msg = "kabsch_align: align_atoms must contain at least 3 indices to define a plane"
+            raise ValueError(msg)
+        for atom in align_atoms:
+            if not (0 <= atom < len(ref_pos)):
+                msg = f"kabsch_align: align_atoms index {atom} out of range for {len(ref_pos)} atoms"
+                raise ValueError(msg)
+    ref_fit = ref_pos[align_atoms] if align_atoms is not None else ref_pos
     poses = []
     for idx, pos in enumerate(positions):
         if pos.shape != ref_pos.shape:
@@ -80,17 +88,7 @@ def _alignment_poses(
         if idx == reference_frame:
             poses.append(RigidTransform(np.eye(3), np.zeros(3), np.zeros(3)))
             continue
-        if align_atoms is not None:
-            if len(align_atoms) < 3:
-                msg = "kabsch_align: align_atoms must contain at least 3 indices to define a plane"
-                raise ValueError(msg)
-            for atom in align_atoms:
-                if not (0 <= atom < len(ref_pos)):
-                    msg = f"kabsch_align: align_atoms index {atom} out of range for {len(ref_pos)} atoms"
-                    raise ValueError(msg)
-            poses.append(RigidTransform.fit(pos[align_atoms], ref_pos[align_atoms]))
-        else:
-            poses.append(RigidTransform.fit(pos, ref_pos))
+        poses.append(RigidTransform.fit(pos[align_atoms] if align_atoms is not None else pos, ref_fit))
     return poses
 
 
@@ -147,7 +145,7 @@ def merge_graphs(
 
     frame_order = [_reference_idx] + [idx for idx in range(n_frames) if idx != _reference_idx]
     primary_graph = conformer_graphs[_reference_idx] if conformer_graphs is not None else reference_graph
-    primary_nodes = _node_list(primary_graph)
+    primary_nodes = list(primary_graph.nodes())
     primary_real_nodes = [n for n in primary_nodes if primary_graph.nodes[n].get("symbol") != "*"]
     n_real = len(primary_real_nodes)
 
@@ -196,7 +194,7 @@ def merge_graphs(
     for display_idx, conf_idx in enumerate(frame_order):
         pos = aligned_positions[conf_idx]
         frame_graph = conformer_graphs[conf_idx] if conformer_graphs is not None else reference_graph
-        frame_nodes = _node_list(frame_graph)
+        frame_nodes = list(frame_graph.nodes())
         frame_real_nodes = [n for n in frame_nodes if frame_graph.nodes[n].get("symbol") != "*"]
         frame_centroid_nodes = [n for n in frame_nodes if frame_graph.nodes[n].get("symbol") == "*"]
         if pos.shape[0] != len(frame_real_nodes):

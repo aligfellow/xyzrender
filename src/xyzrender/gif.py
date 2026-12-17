@@ -18,15 +18,13 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from xyzrender.align import (
-    ROTATION_VIEW,
     apply_companion_pose,
     canonical_frame_config,
-    prepare_view,
     resolve_frame_rotation,
 )
 from xyzrender.annotations import bind_annotations, remap_annotations, remap_vector_hosts
+from xyzrender.appearance import bind_appearance, capture_hydrogen_visibility
 from xyzrender.cmap import validate_cmap_selection
-from xyzrender.config import bind_appearance, build_render_config, capture_hydrogen_visibility
 from xyzrender.export import svg_to_png_bytes
 from xyzrender.renderer import (
     DrawingScene,
@@ -36,7 +34,7 @@ from xyzrender.renderer import (
     drawing_scene,
     scene_bounds,
 )
-from xyzrender.surfaces import BoundSurface, bind_surface, prime_surface_rotation_bounds, recompute_surface
+from xyzrender.surfaces import BoundSurface, prime_surface_rotation_bounds, recompute_surface
 from xyzrender.types import BOND_APPEARANCE, Molecule, PreparedScene, SurfParams, VoidParams
 from xyzrender.utils import RigidTransform
 from xyzrender.utils import axis_angle_matrix as _axis_angle_matrix
@@ -105,9 +103,7 @@ def _rotation_axis(axis_str: str, *, lattice: np.ndarray | None) -> tuple[np.nda
     # Crystallographic hkl format: all-digit string of length 3
     if ax.isdigit() and len(ax) == 3:
         if lattice is None:
-            msg = (
-                f"Crystallographic axis {axis_str!r} requires crystal lattice data (--interface-mode or crystal input)"
-            )
+            msg = f"Crystallographic axis {axis_str!r} requires crystal lattice data (--cell or crystal input)"
             raise ValueError(msg)
         h, k, l_idx = int(ax[0]), int(ax[1]), int(ax[2])
         v = h * lattice[0] + k * lattice[1] + l_idx * lattice[2]
@@ -132,6 +128,20 @@ def _rotation_axis(axis_str: str, *, lattice: np.ndarray | None) -> tuple[np.nda
     return v / np.linalg.norm(v), sign
 
 
+def _rotation_angles(
+    n_frames: int,
+    *,
+    sign: float = 1.0,
+    degrees: float = 360.0,
+    bounce_degrees: float | None = None,
+) -> np.ndarray:
+    """Compute per-frame rotation angles (sinusoidal bounce or linear sweep)."""
+    if bounce_degrees is not None:
+        phase = (np.arange(n_frames, dtype=float) / float(n_frames)) * 2.0 * np.pi
+        return sign * bounce_degrees * np.sin(phase)
+    return sign * (degrees / n_frames) * np.arange(n_frames, dtype=float)
+
+
 def _transform_frames(
     frames: list[dict], rotation: np.ndarray, *, recenter: bool, center: np.ndarray | None = None
 ) -> list[dict]:
@@ -154,8 +164,7 @@ if TYPE_CHECKING:
     import networkx as nx
     from xyzgraph.nci import NCIAnalyzer
 
-    from xyzrender.cube import CubeData
-    from xyzrender.types import CellData, DensParams, MOParams, RenderConfig, VibrationFrames
+    from xyzrender.types import CellData, RenderConfig, VibrationFrames
 
 
 def _copy_ts_nci_attrs(target: "nx.Graph", reference: "nx.Graph") -> None:
@@ -309,83 +318,6 @@ def _add_png_label(png_data: bytes, label: str, config: "RenderConfig") -> bytes
     output = BytesIO()
     labelled.save(output, format="PNG")
     return output.getvalue()
-
-
-def render_vibration_gif(
-    path: str,
-    config: RenderConfig,
-    output: str,
-    *,
-    charge: int = 0,
-    multiplicity: int | None = None,
-    gif_vib: int | None = None,
-    vib_scale: float = 1.0,
-    vib_label: bool = False,
-    ts_frame: int = 0,
-    vib_frames: int | None = None,
-    fps: int = 10,
-    axis: str | None = None,
-    n_frames: int | None = None,
-    bounce_degrees: float | None = None,
-    reference_graph: nx.Graph | None = None,
-    detect_nci: bool | str | list[str] = False,
-    auto_detect_ts: bool | None = None,
-    labels: Sequence[str | Sequence[str]] | None = None,
-    label_file: str | None = None,
-    stereo: bool | list[str] = False,
-    stereo_style: str = "atom",
-) -> None:
-    """Render a normal or transition-state vibrational mode as an animated GIF.
-
-    Uses graphRC to generate the trajectory, renders each frame as SVG,
-    converts to PNG, and stitches the frames into a GIF.
-    Normal modes use ordinary topology. TS animations use graphRC's TS
-    identification unless manual TS bonds are configured. ``auto_detect_ts``
-    explicitly overrides either default.
-
-    If ``reference_graph`` is provided (e.g. from ``-V`` viewer rotation),
-    all frames are rotated to match that orientation.
-    If ``detect_nci`` is enabled, NCI interactions are detected once on the
-    TS geometry and applied to every frame (centroids recomputed per frame).
-    A string or list limits detection to the selected NCI types or groups.
-    If ``axis`` is provided, the vibration is combined with a rotation
-    around that axis (``n_frames`` controls total frames). When
-    ``bounce_degrees`` is also set, the rotation oscillates sinusoidally
-    between ±``bounce_degrees`` over the full frame range instead of a
-    linear 360° sweep.
-    """
-    from xyzrender.readers import load_vibration_source
-
-    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
-    if auto_detect_ts is None:
-        auto_detect_ts = gif_vib is None and not config.ts_bonds
-    mol = load_vibration_source(
-        path,
-        charge=charge,
-        multiplicity=multiplicity,
-        mode=gif_vib if gif_vib is not None else 0,
-        ts_frame=ts_frame,
-        n_frames=vib_frames,
-        analyse=auto_detect_ts,
-    )
-    _render_vibration_gif(
-        mol,
-        config,
-        output,
-        gif_vib=gif_vib,
-        vib_scale=vib_scale,
-        vib_label=vib_label,
-        fps=fps,
-        axis=axis,
-        n_frames=n_frames,
-        bounce_degrees=bounce_degrees,
-        reference_graph=reference_graph,
-        detect_nci=detect_nci,
-        labels=labels,
-        label_file=label_file,
-        stereo=stereo,
-        stereo_style=stereo_style,
-    )
 
 
 def _render_vibration_gif(
@@ -558,82 +490,6 @@ def _render_vibration_gif(
     logger.info("Wrote %s", output)
 
 
-def _initial_surface_pose(cube: CubeData | None, graph: nx.Graph) -> RigidTransform | None:
-    """Adapt legacy graph-only surface input once, before controlled motion."""
-    from xyzrender.utils import align_cube_to_atoms
-
-    if cube is None:
-        return None
-    rotation, source, target = align_cube_to_atoms(cube, graph)
-    return RigidTransform(np.eye(3) if rotation is None else rotation, source, target)
-
-
-def render_rotation_gif(
-    graph: nx.Graph,
-    config: RenderConfig,
-    output: str,
-    *,
-    n_frames: int = 60,
-    fps: int = 10,
-    axis: str = "y",
-    bounce_degrees: float | None = None,
-    mo_params: MOParams | None = None,
-    mo_cube: CubeData | None = None,
-    dens_params: DensParams | None = None,
-    dens_cube: CubeData | None = None,
-    _surface_pose: RigidTransform | None = None,
-) -> None:
-    """Render a rotation animation as a GIF.
-
-    Rotates the molecule around the given axis. By default sweeps a full
-    360°; if *bounce_degrees* is given, oscillates sinusoidally between
-    ±bounce_degrees instead (0° → +DEG → 0° → -DEG → 0°).
-    Uses a fixed viewport (bounding sphere) so the molecule doesn't
-    appear to zoom or shift during the animation.
-
-    If *mo_params* and *mo_cube* are provided, MO contours are recomputed
-    for each frame to match the rotation.
-    If *dens_params* and *dens_cube* are provided, density contours are
-    recomputed for each frame to match the rotation.
-
-    The supplied graph and config remain unchanged. Automatic orientation
-    applies to owned geometry; read-only surface data stays shared.
-    """
-    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
-    # Graph-only callers register external volumes at this input edge. API
-    # consumers call the prepared implementation with retained source poses.
-    mo_pose = _surface_pose if _surface_pose is not None else _initial_surface_pose(mo_cube, graph)
-    dens_pose = (
-        _surface_pose
-        if _surface_pose is not None
-        else mo_pose
-        if dens_cube is mo_cube
-        else _initial_surface_pose(dens_cube, graph)
-    )
-    owned = build_render_config(config, {})
-    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned.cell_data)
-    view = prepare_view(model, owned, ROTATION_VIEW, tilt_degrees=-30.0 if mo_params is not None else None)
-    capture_hydrogen_visibility(model.graph, owned)
-    legend = bind_appearance(model.graph, owned)
-    if view is not None:
-        mo_pose = mo_pose.then(view) if mo_pose is not None else None
-        dens_pose = dens_pose.then(view) if dens_pose is not None else None
-    surfaces = tuple(
-        bind_surface(model, cube, params, pose=pose)
-        for params, cube, pose in ((mo_params, mo_cube, mo_pose), (dens_params, dens_cube, dens_pose))
-        if params is not None and cube is not None
-    )
-    _render_rotation_gif(
-        PreparedScene(model, owned, legend),
-        output,
-        n_frames=n_frames,
-        fps=fps,
-        axis=axis,
-        bounce_degrees=bounce_degrees,
-        surfaces=surfaces,
-    )
-
-
 def _render_rotation_gif(
     scene: PreparedScene,
     output: str,
@@ -654,12 +510,10 @@ def _render_rotation_gif(
     frame = {"positions": positions, "symbols": [data["symbol"] for _, data in graph.nodes(data=True)]}
     center = _frame_center([frame], config, rotation_axis=axis_vec)
 
+    angles = _rotation_angles(n_frames, sign=axis_sign, bounce_degrees=bounce_degrees)
     if bounce_degrees is not None:
-        phase = (np.arange(n_frames, dtype=float) / float(n_frames)) * 2.0 * np.pi
-        angles = axis_sign * bounce_degrees * np.sin(phase)
         logger.info("Rendering bounce GIF (%d frames, axis=%s, amplitude=%.2f°)", n_frames, axis, bounce_degrees)
     else:
-        angles = axis_sign * (360.0 / n_frames) * np.arange(n_frames, dtype=float)
         logger.info("Rendering rotation GIF (%d frames, axis=%s)", n_frames, axis)
     # Cube-invariant work remains shared; each worker computes its contours once.
     surface_caches = tuple({} for _ in surfaces)
@@ -815,52 +669,6 @@ def render_trajectory_gif(
     logger.info("Wrote %s", output)
 
 
-def render_diffuse_gif(
-    graph: "nx.Graph",
-    config: "RenderConfig",
-    output: str,
-    *,
-    n_frames: int = 60,
-    noise: float = 0.3,
-    bonds: str = "fade",
-    reverse: bool = True,
-    fps: int = 10,
-    rotation_axis: str | None = None,
-    rotation_degrees: float = 360.0,
-    anchor: set[int] | None = None,
-) -> None:
-    """Render a diffuse/assembly GIF.
-
-    *bonds* controls bond visibility: ``"fade"`` (default) fades
-    stretched bonds, ``"show"`` keeps all bonds, ``"hide"`` removes them.
-
-    *rotation_degrees* controls how far the molecule rotates during the
-    animation (default 360°). Only used when *rotation_axis* is set.
-
-    The supplied graph and config remain unchanged. Automatic orientation
-    applies to owned geometry.
-    """
-    validate_cmap_selection(atom=config.atom_cmap is not None, bond=config.bond_cmap is not None)
-    owned = build_render_config(config, {})
-    model = Molecule(graph=copy.deepcopy(graph), cell_data=owned.cell_data)
-    prepare_view(model, owned, ROTATION_VIEW)
-    owned.vectors = remap_vector_hosts(owned.vectors, {node: node for node in model.graph})
-    capture_hydrogen_visibility(model.graph, owned)
-    legend = bind_appearance(model.graph, owned)
-    _render_diffuse_gif(
-        PreparedScene(model, owned, legend),
-        output,
-        n_frames=n_frames,
-        noise=noise,
-        bonds=bonds,
-        reverse=reverse,
-        fps=fps,
-        rotation_axis=rotation_axis,
-        rotation_degrees=rotation_degrees,
-        anchor=anchor,
-    )
-
-
 def _render_diffuse_gif(
     scene: PreparedScene,
     output: str,
@@ -903,15 +711,13 @@ def _render_diffuse_gif(
     center = _frame_center(frames, config, rotation_axis=axis_vec)
 
     logger.info("Rendering diffuse GIF (%d frames%s)", len(frames), f", axis={rotation_axis}" if rotation_axis else "")
-    angles = rotation_degrees / len(frames) * np.arange(len(frames)) if axis_vec is not None else None
+    angles = _rotation_angles(len(frames), sign=axis_sign, degrees=rotation_degrees) if axis_vec is not None else None
     worker = partial(
         _render_diffuse_frame,
         scene=drawing,
         rotation_axis=axis_vec,
     )
-    items = (
-        (idx, frame, None if angles is None else axis_sign * float(angles[idx])) for idx, frame in enumerate(frames)
-    )
+    items = ((idx, frame, None if angles is None else float(angles[idx])) for idx, frame in enumerate(frames))
     pngs = _parallel_render(worker, items, len(frames), center=center)
     _stitch_gif(pngs, output, fps)
     logger.info("Wrote %s", output)
@@ -1249,14 +1055,11 @@ def _render_frames(
     per-frame graph is used instead of the shared *graph*.
     """
     total = len(frames)
-    if rotation_axis is None:
-        angles = None
-    elif bounce_degrees is not None:
-        phase = (np.arange(total, dtype=float) / float(total)) * 2.0 * np.pi
-        angles = bounce_degrees * np.sin(phase)
-    else:
-        step = rotation_degrees / total
-        angles = step * np.arange(total, dtype=float)
+    angles = (
+        _rotation_angles(total, sign=rotation_sign, degrees=rotation_degrees, bounce_degrees=bounce_degrees)
+        if rotation_axis is not None
+        else None
+    )
     worker = partial(
         _render_traj_frame,
         graph=graph,
@@ -1268,9 +1071,7 @@ def _render_frames(
         rotation_axis=rotation_axis,
         rotation_center=rotation_center,
     )
-    items = (
-        (idx, frame, None if angles is None else rotation_sign * float(angles[idx])) for idx, frame in enumerate(frames)
-    )
+    items = ((idx, frame, None if angles is None else float(angles[idx])) for idx, frame in enumerate(frames))
     return _parallel_render(worker, items, total, center=center, frame_label=frame_label)
 
 

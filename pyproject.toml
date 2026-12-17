@@ -36,7 +36,7 @@ smi     = ["rdkit"]
 cif     = ["ase"]
 shelxl  = ["shelxfile"]
 v       = ["vmol>=3.0rc7"]
-all     = ["rdkit", "ase", "vmol>=3.0rc7", "shelxfile"]
+all     = ["rdkit", "ase", "vmol>=3.0rc7; sys_platform != 'win32'", "shelxfile"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

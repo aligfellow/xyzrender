@@ -134,15 +134,15 @@ def nodes_by_original_index(graph: nx.Graph) -> dict[int, list[int]]:
     """Map 0-based original input atom IDs to all matching real non-ghost graph node IDs.
 
     Handles both filtered graphs (``_ORIGINAL_INDEX_ATTR``) and replicated
-    supercells (``_STYLE_SOURCE``), excluding dummy ``*`` and ghost ``image`` nodes.
+    supercells (``STYLE_SOURCE``), excluding dummy ``*`` and ghost ``image`` nodes.
     """
-    from xyzrender.types import _STYLE_SOURCE
+    from xyzrender.types import STYLE_SOURCE
 
     by_orig: dict[int, list[int]] = {}
     for nid, data in graph.nodes(data=True):
         if data.get("symbol") == "*" or data.get("image"):
             continue
-        src = data.get(_STYLE_SOURCE, nid)
+        src = data.get(STYLE_SOURCE, nid)
         orig = data.get(
             _ORIGINAL_INDEX_ATTR,
             graph.nodes[src].get(_ORIGINAL_INDEX_ATTR, src) if src in graph else src,
@@ -198,7 +198,7 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
     # Filtered render graphs may carry the original 0-indexed atom number so
     # user-facing selectors can still refer to the input file after relabeling.
     if re.fullmatch(r"\d+(-\d+)?", spec.strip()):
-        from xyzrender.types import _STYLE_SOURCE
+        from xyzrender.types import STYLE_SOURCE
 
         stripped = spec.strip()
         if "-" in stripped:
@@ -206,7 +206,7 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
             wanted = set(range(int(a) - 1, int(b)))
         else:
             wanted = {int(stripped) - 1}
-        has_map = any(_ORIGINAL_INDEX_ATTR in data or _STYLE_SOURCE in data for _, data in graph.nodes(data=True))
+        has_map = any(_ORIGINAL_INDEX_ATTR in data or STYLE_SOURCE in data for _, data in graph.nodes(data=True))
         if has_map:
             by_orig = nodes_by_original_index(graph)
             out: set[int] = set()
@@ -221,7 +221,7 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
             if nid not in graph or (graph.nodes[nid].get("symbol") != "*" and not graph.nodes[nid].get("image"))
         }
     # Category / element
-    norm = normalize_token(spec)
+    norm = normalize_token(spec.strip())
     symbols = resolve_element_set(norm)
     matched = {nid for nid, data in graph.nodes(data=True) if data.get("symbol") in symbols}
     # Chemistry-aware narrowing: L and het mean "ligand" and "ligand-heteroatom"

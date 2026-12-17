@@ -9,8 +9,7 @@ import pytest
 
 from xyzrender.hull import (
     _convex_hull_2d,
-    _convex_hull_3d,
-    get_convex_hull_facets,
+    get_silhouette_polygon,
     hull_facets_svg,
     normalize_hull_subsets,
 )
@@ -18,58 +17,17 @@ from xyzrender.renderer import render_svg
 from xyzrender.types import RenderConfig
 
 
-def test_get_convex_hull_facets_tetrahedron():
-    """Four points in a tetrahedron yield 4 triangular facets."""
-    # Regular tetrahedron
-    t = 1.0
-    pos = np.array(
-        [
-            [t, t, t],
-            [t, -t, -t],
-            [-t, t, -t],
-            [-t, -t, t],
-        ],
-        dtype=float,
-    )
-    facets = get_convex_hull_facets(pos)
-    assert len(facets) == 4
-    for face_vertices_3d, centroid_z in facets:
-        assert face_vertices_3d.shape == (3, 3)
-        assert isinstance(centroid_z, float)
-
-
-def test_get_convex_hull_facets_fewer_than_three_points():
-    """Fewer than 3 points return empty list; exactly 3 returns one triangle."""
-    assert get_convex_hull_facets(np.array([[0, 0, 0], [1, 0, 0]])) == []
-    facets = get_convex_hull_facets(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]]))
+def test_get_silhouette_polygon_basics():
+    """Silhouette polygon returns 1 boundary polygon for >=3 points and [] for <3."""
+    assert get_silhouette_polygon(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])) == []
+    pts = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 1.0], [2.0, 2.0, 2.0], [0.0, 2.0, 3.0], [1.0, 1.0, 9.0]])
+    facets = get_silhouette_polygon(pts)
     assert len(facets) == 1
-    assert facets[0][0].shape == (3, 3)
-
-
-def test_get_convex_hull_facets_with_include_mask():
-    """include_mask restricts which points are used for the hull."""
-    # 5 points: 4 in tetrahedron + 1 inside; mask excludes one so we get 4 points -> tetrahedron
-    pos = np.array(
-        [
-            [1, 1, 1],
-            [1, -1, -1],
-            [-1, 1, -1],
-            [-1, -1, 1],
-            [0, 0, 0],
-        ],
-        dtype=float,
-    )
-    # Use only first 4 points
-    mask = np.array([True, True, True, True, False])
-    facets = get_convex_hull_facets(pos, include_mask=mask)
-    assert len(facets) == 4
-    # All 5 points -> hull has more simplices (e.g. 4 for this configuration)
-    facets_all = get_convex_hull_facets(pos)
-    assert len(facets_all) >= 4
-    # Mask with only 3 points -> single triangle facet
-    mask3 = np.array([True, True, True, False, False])
-    facets3 = get_convex_hull_facets(pos, include_mask=mask3)
-    assert len(facets3) == 1
+    assert facets[0][0].shape == (4, 3)
+    mask = np.array([True, True, True, False, False])
+    masked = get_silhouette_polygon(pts, include_mask=mask)
+    assert len(masked) == 1
+    assert masked[0][0].shape == (3, 3)
 
 
 def test_hull_facets_svg_produces_polygons():
@@ -333,34 +291,6 @@ def test_convex_hull_2d_with_interior():
     verts = _convex_hull_2d(pts)
     assert len(verts) == 4
     assert 4 not in verts
-
-
-def test_convex_hull_3d_cube():
-    """8 corners of a cube yield 12 triangular facets (6 faces x 2 triangles)."""
-    pts = np.array(
-        [[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)],
-        dtype=float,
-    )
-    simplices = _convex_hull_3d(pts)
-    assert simplices.shape[1] == 3
-    assert simplices.shape[0] == 12
-
-
-def test_convex_hull_3d_coplanar_hexagon():
-    """6 coplanar points (benzene-like hexagon) produce facets via fan triangulation."""
-    angles = np.linspace(0, 2 * np.pi, 6, endpoint=False)
-    pts = np.column_stack([np.cos(angles), np.sin(angles), np.zeros(6)])
-    simplices = _convex_hull_3d(pts)
-    # Fan triangulation of a hexagon: 4 triangles
-    assert simplices.shape[0] == 4
-    assert simplices.shape[1] == 3
-
-
-def test_convex_hull_3d_three_points():
-    """3 points yield a single triangular facet."""
-    pts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
-    simplices = _convex_hull_3d(pts)
-    assert simplices.shape == (1, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -1117,34 +1047,6 @@ def test_hull_faces_empty_filter_does_not_fallback_to_defaults():
     cfg = painter.call_args.args[0].config
     assert cfg.show_convex_hull is False
     assert cfg.hull_atom_indices == []
-
-
-def test_convex_hull_3d_coplanar_rotated_cube_invariants():
-    """Rotated cube with coplanar edge/face midpoints keeps exact area=24 and volume=8."""
-    # 8 corners + 12 edge midpoints + 6 face centers of [-1, 1]^3
-    pts = []
-    for x in (-1.0, 0.0, 1.0):
-        for y in (-1.0, 0.0, 1.0):
-            for z in (-1.0, 0.0, 1.0):
-                if (x, y, z) != (0.0, 0.0, 0.0):
-                    pts.append([x, y, z])
-    cube_pts = np.array(pts, dtype=float)
-
-    rng = np.random.default_rng(42)
-    for _ in range(100):
-        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-        if np.linalg.det(q) < 0:
-            q[:, 0] *= -1
-        rot_pts = cube_pts @ q.T
-        faces = _convex_hull_3d(rot_pts)
-        v0 = rot_pts[faces[:, 0]]
-        v1 = rot_pts[faces[:, 1]]
-        v2 = rot_pts[faces[:, 2]]
-        cross = np.cross(v1 - v0, v2 - v0)
-        area = 0.5 * float(np.linalg.norm(cross, axis=1).sum())
-        vol = float(np.einsum("ij,ij->i", v0, cross).sum()) / 6.0
-        assert abs(area - 24.0) < 1e-6
-        assert abs(vol - 8.0) < 1e-6
 
 
 def test_pore_periodic_boundary_retains_tiled_images():

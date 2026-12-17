@@ -9,12 +9,11 @@ from __future__ import annotations
 import copy
 import logging
 import re
-import sys
 from dataclasses import replace
 from io import TextIOBase
 from itertools import chain, islice
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from xyzgraph import DATA, build_graph
@@ -30,8 +29,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from xyzrender.cube import CubeData
-
-_Atoms: TypeAlias = list[tuple[str, tuple[float, float, float]]]
+    from xyzrender.types import AtomList
 
 # Extensions recognised as QM *input* files (dispatched to inputs.py, not cclib).
 _INPUT_EXTS = frozenset({".com", ".gjf", ".inp", ".nw", ".nwi", ".in", ".mop", ".coord", ".fdf", ".abi"})
@@ -144,7 +142,7 @@ def _read_cube_source(
     rebuild: bool = False,
     quick: bool = False,
 ) -> tuple[SourceInput, CubeData]:
-    """Parse cube content, including explicit load_cube calls with any suffix."""
+    """Parse cube content into a SourceInput and CubeData."""
     from xyzrender.cube import parse_cube
 
     cube = parse_cube(path)
@@ -308,44 +306,6 @@ def load_molecule(
     logger.info("Built graph: %d atoms, %d bonds", graph.number_of_nodes(), graph.number_of_edges())
     # extXYZ historically exposes its cell through graph metadata only.
     return graph, None if str(path).lower().endswith(".xyz") else source.cell_data
-
-
-def load_cube(
-    path: str | Path,
-    charge: int = 0,
-    multiplicity: int | None = None,
-    kekule: bool = False,
-    quick: bool = False,
-) -> tuple[nx.Graph, CubeData]:
-    """Load molecular structure and orbital data from a Gaussian cube file.
-
-    Returns both the molecular graph and the CubeData for orbital rendering.
-
-    Parameters
-    ----------
-    path:
-        Path to the ``.cube`` or ``.cub`` file.
-    charge:
-        Formal charge override.
-    multiplicity:
-        Spin multiplicity override.
-    kekule:
-        Convert aromatic bonds to Kekulé form.
-
-    Returns
-    -------
-    graph : networkx.Graph
-        Molecular graph built from the cube atom list.
-    cube : CubeData
-        Parsed cube file data (grid + atoms + metadata).
-    """
-    logger.info("Loading %s", path)
-    source, cube = _read_cube_source(path, charge=charge, multiplicity=multiplicity, kekule=kekule, quick=quick)
-    graph = build_source(source)
-    logger.info(
-        "Cube graph: %d atoms, %d bonds, MO %s", graph.number_of_nodes(), graph.number_of_edges(), cube.mo_index
-    )
-    return graph, cube
 
 
 def build_source(source: SourceInput) -> nx.Graph:
@@ -850,7 +810,7 @@ def _iter_xyz_sources(
         if len(atom_lines) < count:
             raise ValueError(f"Frame {frame_index} truncated: expected {count} atoms, found {len(atom_lines)}")
         line_number += count
-        atoms: _Atoms = []
+        atoms: AtomList = []
         for atom_index, line in enumerate(atom_lines):
             parts = line.split()
             if len(parts) < 4:
@@ -986,27 +946,6 @@ def load_trajectory_frames(path: str | Path, *, var_atoms: bool = False) -> list
     ]
 
 
-def load_stdin(charge: int = 0, multiplicity: int | None = None, kekule: bool = False) -> nx.Graph:
-    """Read atoms from stdin — auto-detects XYZ and line-by-line formats.
-
-    Parameters
-    ----------
-    charge:
-        Formal charge.
-    multiplicity:
-        Spin multiplicity.
-    kekule:
-        Convert aromatic bonds to Kekulé form.
-
-    Returns
-    -------
-    networkx.Graph
-        Molecular graph.
-    """
-    source, _ = read_source(cast("TextIOBase", sys.stdin), charge=charge, multiplicity=multiplicity, kekule=kekule)
-    return build_source(source)
-
-
 def _read_text_source(
     stream: TextIOBase,
     charge: int = 0,
@@ -1061,7 +1000,7 @@ def _parse_auto(text: str) -> list[tuple[str, tuple[float, float, float]]]:
     return next(_iter_xyz_sources(lines)).data.atoms
 
 
-def _parse_atom_fields(parts: list[str]) -> tuple[str, tuple[float, float, float]] | None:
+def _parse_atom_fields(parts: list[str], *, strict: bool = False) -> tuple[str, tuple[float, float, float]] | None:
     """Read the shared symbol/atomic-number and three coordinate fields."""
     if len(parts) < 4:
         return None
@@ -1074,13 +1013,14 @@ def _parse_atom_fields(parts: list[str]) -> tuple[str, tuple[float, float, float
         try:
             symbol = DATA.n2s[int(symbol)]
         except (ValueError, KeyError):
-            pass
+            if strict:
+                return None
     return symbol, position
 
 
 def _parse_lines(lines: list[str]) -> list[tuple[str, tuple[float, float, float]]]:
     """Parse line-by-line atom format: 'symbol x y z' or 'Z x y z'."""
-    return [atom for line in lines if (atom := _parse_atom_fields(line.split())) is not None]
+    return [atom for line in lines if (atom := _parse_atom_fields(line.split(), strict=True)) is not None]
 
 
 def _read_qm_sources(

@@ -332,8 +332,7 @@ def test_arrow_x_drawn_when_short_facing_away():
 
 def test_render_vector_hosts_follow_metal_filter_without_moving_origins(tmp_path):
     """Removing a host clears its depth hint, while surviving IDs remap."""
-    from xyzrender import load, render
-    from xyzrender.gif import render_diffuse_gif
+    from xyzrender import load, render, render_gif
 
     path = tmp_path / "isolated.xyz"
     path.write_text("3\nisolated atoms\nFe 0 0 0\nHe 5 0 0\nHe 9 0 0\n")
@@ -356,7 +355,7 @@ def test_render_vector_hosts_follow_metal_filter_without_moving_origins(tmp_path
         ],
     )
     with patch("xyzrender.gif._render_diffuse_gif") as diffuse:
-        render_diffuse_gif(mol.graph, config, str(tmp_path / "unused.gif"))
+        render_gif(mol, config=config, gif_diffuse=True, output=tmp_path / "unused.gif")
     admitted = diffuse.call_args.args[0].config.vectors
     assert [arrow.host_atom for arrow in admitted] == [None, 1]
     assert [arrow.host_atom for arrow in config.vectors] == [99, 1]
@@ -466,8 +465,15 @@ def test_named_vectors_reach_trajectory_with_default_color_and_scale(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# orient_hkl_to_view — user vectors co-rotate with crystal
+# hkl_view_pose + apply_view — user vectors co-rotate with crystal
 # ---------------------------------------------------------------------------
+
+
+def _apply_hkl(graph, cell_data, axis_str: str, cfg: RenderConfig) -> None:
+    from xyzrender.align import apply_view, hkl_view_pose
+    from xyzrender.types import Molecule
+
+    apply_view(Molecule(graph=graph, cell_data=cell_data), cfg, hkl_view_pose(graph, cell_data, axis_str))
 
 
 def _cubic_graph_and_cell(a: float = 4.0):
@@ -486,13 +492,12 @@ def _cubic_graph_and_cell(a: float = 4.0):
 def test_orient_hkl_vectors_001_no_rotation():
     """Axis [001] on a cubic cell is already +z — vector direction and origin are unchanged."""
     from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
 
     g, cell_data = _cubic_graph_and_cell()
     va = VectorArrow(vector=np.array([1.0, 2.0, 3.0]), origin=np.array([1.0, 1.0, 1.0]))
     cfg = RenderConfig(vectors=[va])
 
-    orient_hkl_to_view(g, cell_data, "001", cfg)
+    _apply_hkl(g, cell_data, "001", cfg)
 
     np.testing.assert_allclose(np.array(cfg.vectors[0].vector), [1.0, 2.0, 3.0], atol=1e-9)
     np.testing.assert_allclose(np.array(cfg.vectors[0].origin), [1.0, 1.0, 1.0], atol=1e-9)
@@ -500,12 +505,10 @@ def test_orient_hkl_vectors_001_no_rotation():
 
 def test_orient_hkl_vectors_100_moves_point_and_direction():
     """[100] rotates the arrow direction and its displacement about the atom center."""
-    from xyzrender.viewer import orient_hkl_to_view
-
     graph, cell = _cubic_graph_and_cell(a=4.0)
     arrow = VectorArrow(vector=np.array([1.0, 0.0, 0.0]), origin=np.array([6.0, 2.0, 2.0]))
     cfg = RenderConfig(vectors=[arrow])
-    orient_hkl_to_view(graph, cell, "100", cfg)
+    _apply_hkl(graph, cell, "100", cfg)
     np.testing.assert_allclose(cfg.vectors[0].vector, [0.0, 0.0, 1.0], atol=1e-9)
     np.testing.assert_allclose(cfg.vectors[0].origin, [2.0, 2.0, 6.0], atol=1e-9)
 
@@ -513,7 +516,6 @@ def test_orient_hkl_vectors_100_moves_point_and_direction():
 def test_orient_hkl_vectors_110_direction():
     """Axis [110] on a cubic cell: a vector along the [110] diagonal must point along +z."""
     from xyzrender.types import RenderConfig
-    from xyzrender.viewer import orient_hkl_to_view
 
     g, cell_data = _cubic_graph_and_cell()
     # The [110] lattice direction is [1, 1, 0] / sqrt(2).
@@ -523,7 +525,7 @@ def test_orient_hkl_vectors_110_direction():
     )
     cfg = RenderConfig(vectors=[va])
 
-    orient_hkl_to_view(g, cell_data, "110", cfg)
+    _apply_hkl(g, cell_data, "110", cfg)
 
     np.testing.assert_allclose(np.array(cfg.vectors[0].vector), [0.0, 0.0, 1.0], atol=1e-9)
 

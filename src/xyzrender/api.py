@@ -71,13 +71,16 @@ from xyzrender.scene import (
     _resolve_ensemble_colors,
     _validate_and_compute_surfaces,
     _write_output,
+    resolve_source_indices,
 )
 from xyzrender.types import (
-    _STYLE_SOURCE,
+    STYLE_SOURCE,
+    AtomSelector,
     EnsembleFrames,
     GIFResult,
     Molecule,
     OverlayConfig,
+    PreparedScene,
     RenderConfig,
     SourceFrame,
     SourceInput,
@@ -100,15 +103,13 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_AtomSelector = str | list[int]
-
 
 def _resolve_render_molecule(
     molecule: str | os.PathLike | Molecule,
     *,
     unwrap: bool,
-    only: _AtomSelector | list[_AtomSelector] | None = None,
-    exclude: _AtomSelector | list[_AtomSelector] | None = None,
+    only: AtomSelector | list[AtomSelector] | None = None,
+    exclude: AtomSelector | list[AtomSelector] | None = None,
     camera: bool = True,
 ) -> Molecule:
     """Own selected geometry; file inputs admit a camera only when requested.
@@ -126,7 +127,7 @@ def _resolve_render_molecule(
     else:
         mol = mol.copy()
     for data in mol.graph.nodes.values():
-        data.pop(_STYLE_SOURCE, None)
+        data.pop(STYLE_SOURCE, None)
     return mol
 
 
@@ -169,6 +170,57 @@ def _admit_overlay_mol(
 # ---------------------------------------------------------------------------
 # Public API functions
 # ---------------------------------------------------------------------------
+
+
+def _admit_and_finish_scene(
+    mol: Molecule,
+    cfg: RenderConfig,
+    *,
+    animated: bool,
+    detect_nci: bool | str | list[str],
+    ref: str | os.PathLike | None,
+    labels: list[str] | Sequence[Sequence[str]] | None,
+    label_file: str | None,
+    stereo: bool | list[str],
+    stereo_style: str,
+    has_surface: bool,
+    mo: bool,
+    rot: str | Sequence[str] | None,
+    hide_metals: bool,
+    cell: CellOptions,
+    overlay_input: str | os.PathLike | Molecule | None,
+    overlay_color: str | None,
+    opacity: float | None,
+    align_atoms: list[int] | str | None,
+    hull: HullOptions,
+) -> PreparedScene:
+    """Admit reference/overlay inputs and run :func:`_finish_scene` for static and fixed-scene GIF renders."""
+    ref_mol = _admit_reference_mol(mol, ref)
+    overlay_mol = _admit_overlay_mol(mol, overlay_input, has_surfaces=has_surface)
+    return _finish_scene(
+        mol,
+        cfg,
+        animated=animated,
+        detect_nci=detect_nci,
+        ref=ref,
+        ref_mol=ref_mol,
+        labels=labels,
+        label_file=label_file,
+        stereo=stereo,
+        stereo_style=stereo_style,
+        surface_active=has_surface,
+        mo=mo,
+        rot=rot,
+        hide_metals=hide_metals,
+        cell=cell,
+        overlay=OverlayOptions(
+            overlay=overlay_mol,
+            color=overlay_color,
+            opacity=opacity,
+            align_atoms=align_atoms,
+        ),
+        hull=hull,
+    )
 
 
 def _warn_ignored_surface_params(
@@ -230,9 +282,17 @@ def _resolve_gif_motion(
     vib_scale: float,
     diffuse_rot: int | None,
     has_filter: bool,
+    gif_fps: int = 10,
+    rot_frames: int = 120,
+    diffuse_frames: int = 60,
 ) -> tuple[str | None, float | None, str | None, bool]:
     """Admit raw motion requests consistently for Python and CLI entry points."""
     from xyzrender.gif import ROTATION_AXES
+
+    for _pname, _pval in (("gif_fps", gif_fps), ("rot_frames", rot_frames), ("diffuse_frames", diffuse_frames)):
+        if isinstance(_pval, bool) or not isinstance(_pval, int) or _pval < 1:
+            msg = f"render_gif: {_pname} must be an integer >= 1 (got {_pval!r})"
+            raise ValueError(msg)
 
     if isinstance(gif_rot, bool):
         gif_rot = "y" if gif_rot else None
@@ -809,7 +869,7 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
 
 def measure(
     molecule: str | os.PathLike | Molecule,
-    modes: list[str] | None = None,
+    modes: str | list[str] | None = None,
 ) -> dict:
     """Return geometry measurements as a dict.
 
@@ -946,8 +1006,8 @@ def render(
     rot: str | Sequence[str] | None = None,
     ref: str | os.PathLike | None = None,
     # --- Atom filtering ---
-    only: _AtomSelector | list[_AtomSelector] | None = None,
-    exclude: _AtomSelector | list[_AtomSelector] | None = None,
+    only: AtomSelector | list[AtomSelector] | None = None,
+    exclude: AtomSelector | list[AtomSelector] | None = None,
     hide_metals: bool = False,
     # --- Crystal display (when mol has cell_data) ---
     no_cell: bool = False,
@@ -1264,9 +1324,11 @@ def render(
         bond_color=bond_color,
         bond_outline_color=bond_outline_color,
         bond_outline_width=bond_outline_width,
+        ts_color=ts_color,
         ts_element=ts_element,
         ts_dash=ts_dash,
         ts_width=ts_width,
+        nci_color=nci_color,
         nci_element=nci_element,
         nci_dash=nci_dash,
         nci_width=nci_width,
@@ -1290,6 +1352,10 @@ def render(
         unbond=unbond,
         bond=bond,
         ts_bonds=ts_bonds,
+        nci_bonds=nci_bonds,
+        vdw=vdw,
+        idx=idx,
+        atom_opacity=atom_opacity,
         cmap=cmap,
         bond_cmap=bond_cmap,
         cmap_range=cmap_range,
@@ -1299,8 +1365,6 @@ def render(
         mol_color=mol_color,
         highlight=highlight,
         regions=regions,
-        ts_color=ts_color,
-        nci_color=nci_color,
         bond_color_by_element=bond_color_by_element,
         bond_gradient=bond_gradient,
         dof=dof,
@@ -1324,29 +1388,23 @@ def render(
         hy=hy,
         no_hy=no_hy,
         bo=bo,
-        nci_bonds=nci_bonds,
-        vdw=vdw,
-        idx=idx,
-        atom_opacity=atom_opacity,
         orient=orient,
         overlay_config=overlay_config,
         auto_align=auto_align,
         opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
     )
     has_surface = bool(active_surfaces)
-    ref_mol = _admit_reference_mol(mol, ref)
-    overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=has_surface)
-    scene = _finish_scene(
+    scene = _admit_and_finish_scene(
         mol,
         cfg,
+        animated=False,
         detect_nci=detect_nci,
         ref=ref,
-        ref_mol=ref_mol,
         labels=labels,
         label_file=label_file,
         stereo=stereo,
         stereo_style=stereo_style,
-        surface_active=has_surface,
+        has_surface=has_surface,
         mo=mo,
         rot=rot,
         hide_metals=hide_metals,
@@ -1358,12 +1416,10 @@ def render(
             ghosts=ghosts,
             unwrap=unwrap,
         ),
-        overlay=OverlayOptions(
-            overlay=overlay_mol,
-            color=overlay_color,
-            opacity=opacity,
-            align_atoms=align_atoms,
-        ),
+        overlay_input=overlay,
+        overlay_color=overlay_color,
+        opacity=opacity,
+        align_atoms=align_atoms,
         hull=HullOptions(
             hull=hull,
             color=hull_color,
@@ -1503,8 +1559,8 @@ def render_gif(
     rot: str | Sequence[str] | None = None,
     ref: str | os.PathLike | None = None,
     # --- Atom filtering ---
-    only: _AtomSelector | list[_AtomSelector] | None = None,
-    exclude: _AtomSelector | list[_AtomSelector] | None = None,
+    only: AtomSelector | list[AtomSelector] | None = None,
+    exclude: AtomSelector | list[AtomSelector] | None = None,
     hide_metals: bool = False,
     # --- Molecule color ---
     mol_color: str | None = None,
@@ -1729,6 +1785,9 @@ def render_gif(
         vib_scale=vib_scale,
         diffuse_rot=diffuse_rot,
         has_filter=only is not None or exclude is not None,
+        gif_fps=gif_fps,
+        rot_frames=rot_frames,
+        diffuse_frames=diffuse_frames,
     )
 
     has_cube = (cube is not None and cube is not False) or cube_map is not None
@@ -1795,8 +1854,8 @@ def render_gif(
         msg = "render_gif: overlay= is mutually exclusive with surface rendering (mo/dens/esp/nci)"
         raise ValueError(msg)
 
-    if rot_frames != 120 and not gif_rot and bounce_deg is None:
-        logger.warning("rot_frames has no effect without gif_rot")
+    if rot_frames != 120 and (gif_trj or (not gif_rot and bounce_deg is None)):
+        logger.warning("rot_frames has no effect without gif_rot (or when combined with gif_trj)")
     if (has_vibration or gif_trj) and (axis is not None or supercell != (1, 1, 1) or ghosts or axes or hide_metals):
         raise ValueError("dynamic GIFs do not support periodic expansion, cell axes or metal filtering")
     if unwrap and has_vibration:
@@ -1895,21 +1954,18 @@ def render_gif(
     else:
         mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
 
+    active_surfaces = tuple(
+        name
+        for name, active in (("cube", has_cube), ("mo", mo), ("dens", dens), ("esp", has_esp), ("nci", has_nci))
+        if active
+    )
     cfg = _prepare_source_style(
         config,
         mol,
         vector=vector,
         vector_scale=vector_scale,
         vector_color=vector_color,
-        surface_modes=tuple(
-            name
-            for name, active in (("cube", has_cube), ("mo", mo), ("dens", dens), ("esp", has_esp), ("nci", has_nci))
-            if active
-        ),
-        nci_bonds=nci_bonds,
-        vdw=vdw,
-        idx=idx,
-        atom_opacity=atom_opacity,
+        surface_modes=active_surfaces,
         no_cell=no_cell,
         cell_color=cell_color,
         cell_width=cell_width,
@@ -1921,9 +1977,11 @@ def render_gif(
         bond_color=bond_color,
         bond_outline_color=bond_outline_color,
         bond_outline_width=bond_outline_width,
+        ts_color=ts_color,
         ts_element=ts_element,
         ts_dash=ts_dash,
         ts_width=ts_width,
+        nci_color=nci_color,
         nci_element=nci_element,
         nci_dash=nci_dash,
         nci_width=nci_width,
@@ -1947,6 +2005,10 @@ def render_gif(
         unbond=unbond,
         bond=bond,
         ts_bonds=ts_bonds,
+        nci_bonds=nci_bonds,
+        vdw=vdw,
+        idx=idx,
+        atom_opacity=atom_opacity,
         cmap=cmap,
         bond_cmap=bond_cmap,
         cmap_range=cmap_range,
@@ -1956,8 +2018,6 @@ def render_gif(
         mol_color=mol_color,
         highlight=highlight,
         regions=regions,
-        ts_color=ts_color,
-        nci_color=nci_color,
         bond_color_by_element=bond_color_by_element,
         bond_gradient=bond_gradient,
         dof=dof,
@@ -1982,10 +2042,10 @@ def render_gif(
         no_hy=no_hy,
         bo=bo,
         orient=orient,
-        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
-        normal_mode=gif_vib is not None,
         overlay_config=overlay_config,
         auto_align=auto_align,
+        opacity=None if (overlay is not None or mol.ensemble is not None) else opacity,
+        normal_mode=gif_vib is not None,
     )
 
     if cfg.skeletal_style:
@@ -2098,21 +2158,18 @@ def render_gif(
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
 
-    gif_has_surface = bool(has_cube or mo or dens or has_esp or has_nci)
-    ref_mol = _admit_reference_mol(mol, ref)
-    overlay_mol = _admit_overlay_mol(mol, overlay, has_surfaces=gif_has_surface)
-    scene = _finish_scene(
+    gif_has_surface = bool(active_surfaces)
+    scene = _admit_and_finish_scene(
         mol,
         cfg,
         animated=True,
         detect_nci=detect_nci,
         ref=ref,
-        ref_mol=ref_mol,
         labels=labels,
         label_file=label_file,
         stereo=stereo,
         stereo_style=stereo_style,
-        surface_active=gif_has_surface,
+        has_surface=gif_has_surface,
         mo=mo,
         rot=rot,
         hide_metals=hide_metals,
@@ -2124,12 +2181,10 @@ def render_gif(
             ghosts=ghosts,
             unwrap=unwrap,
         ),
-        overlay=OverlayOptions(
-            overlay=overlay_mol,
-            color=overlay_color,
-            opacity=opacity,
-            align_atoms=align_atoms,
-        ),
+        overlay_input=overlay,
+        overlay_color=overlay_color,
+        opacity=opacity,
+        align_atoms=align_atoms,
         hull=HullOptions(
             hull=hull,
             color=hull_color,
@@ -2147,8 +2202,20 @@ def render_gif(
     )
 
     if gif_diffuse:
-        from xyzrender.diffuse import parse_anchor
+        from xyzrender.selectors import original_index_map
 
+        anchor_set = (
+            set(
+                resolve_source_indices(
+                    anchor,
+                    scene.model.graph,
+                    what="anchor",
+                    mapping=original_index_map(scene.model.graph, real_atoms=True),
+                )
+            )
+            if anchor is not None
+            else None
+        )
         _render_diffuse_gif(
             scene,
             output=str(gif_path),
@@ -2159,7 +2226,7 @@ def render_gif(
             reverse=diffuse_reverse,
             rotation_axis=gif_rot,
             rotation_degrees=float(diffuse_rot) if diffuse_rot is not None else 360.0,
-            anchor=parse_anchor(anchor),
+            anchor=anchor_set,
         )
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
