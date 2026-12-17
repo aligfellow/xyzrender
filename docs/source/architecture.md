@@ -149,7 +149,7 @@ remain a separate correspondence and are not used to relabel user requests.
 | Set-valued selectors | Numeric strings honor original labels when present and retain every matching node. Categories use the supplied graph's topology. |
 | Indexed preset / prebuilt `RenderConfig` fields | Concrete internal 0-based IDs; do not reinterpret them as raw source requests. |
 | Generated crystal appearance origins | Private direct key to the primary input node, written during replication/ghost generation and consumed by appearance binding. Immediate ghost `source` links remain separate for face geometry. Re-admitting a graph as a primary clears old display origins on its owned copy. |
-| Global numeric bond/unbond rules | 1-based current drawing-node IDs, applied after scientific analysis and composition. |
+| Global numeric bond/unbond rules | 1-based original primary-source atom indices (replica-aware across supercells/ghosts via `STYLE_SOURCE`, scoped to primary `molecule_index == 0` on overlays), matching `--idx` and set selectors. |
 | `radius_scale` | Resolves late on the composed graph, but numeric selectors still honor preserved original labels and can match multiple copies. |
 | Explicit hull lists / diffuse anchors | Hull lists become current drawing IDs; anchors select final node-enumeration positions. Face/pore analysis retains the unit graph before tiling. |
 | Overlay rules / manual TS pairs | Bond/unbond rules run before `show`. Manual TS pairs index the original pre-`show` overlay atoms (typed config 0-based, CLI 1-based) and are remapped after `show` filtering. |

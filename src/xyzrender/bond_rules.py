@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from xyzrender.selectors import normalize_token, resolve_element_set
+from xyzrender.selectors import _ORIGINAL_INDEX_ATTR, normalize_token, resolve_element_set
+from xyzrender.types import STYLE_SOURCE
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -28,6 +29,37 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
+
+
+def _source_index_maps(
+    graph: nx.Graph,
+) -> tuple[dict[int, list[int]], dict[int, int]]:
+    """Map 0-based original source indices to primary-structure graph nodes.
+
+    Returns ``(by_orig, primary_node)`` scoped to ``molecule_index == 0`` real
+    atoms (excluding ``*`` dummy centroids):
+
+    * ``by_orig[orig]`` lists every matching node (including supercell replicas
+      and periodic ghosts via ``STYLE_SOURCE``) for replica-aware edge matching.
+    * ``primary_node[orig]`` holds the canonical non-ghost node for adding new
+      ``--bond`` edges without creating cross-replica artefacts.
+    """
+    by_orig: dict[int, list[int]] = {}
+    primary_node: dict[int, int] = {}
+    for nid, data in graph.nodes(data=True):
+        if data.get("symbol") == "*" or data.get("molecule_index", 0) != 0:
+            continue
+        src = data.get(STYLE_SOURCE, nid)
+        orig = int(
+            data.get(
+                _ORIGINAL_INDEX_ATTR,
+                graph.nodes[src].get(_ORIGINAL_INDEX_ATTR, src) if src in graph else src,
+            )
+        )
+        by_orig.setdefault(orig, []).append(nid)
+        if not data.get("image") and orig not in primary_node:
+            primary_node[orig] = nid
+    return by_orig, primary_node
 
 
 def apply_bond_rules(graph: nx.Graph, cfg: RenderConfig) -> None:
@@ -96,30 +128,45 @@ def apply_bond_rules(graph: nx.Graph, cfg: RenderConfig) -> None:
             if not d.get("NCI", False) and not d.get("TS", False):
                 remove.add((i, j))
 
-    # Index pairs (skip NCI/TS overlay edges)
+    # Build original-source index maps only when numeric rules are present.
+    by_orig: dict[int, list[int]] = {}
+    primary_node: dict[int, int] = {}
+    if pair_specs or atom_idx_specs or cfg.bond:
+        by_orig, primary_node = _source_index_maps(graph)
+
+    # Index pairs (skip NCI/TS overlay edges; replica-aware on supercells/ghosts)
     for i, j in pair_specs:
         if i == j:
             logger.warning("unbond %d-%d: ignoring self-loop", i + 1, j + 1)
-        elif i not in graph or j not in graph:
+            continue
+        u_nodes = by_orig.get(i)
+        v_nodes = by_orig.get(j)
+        if not u_nodes or not v_nodes:
             logger.warning("unbond %d-%d: index out of range (molecule has %d atoms)", i + 1, j + 1, len(sym))
-        elif graph.has_edge(i, j):
-            d = graph.edges[i, j]
+            continue
+        v_set = set(v_nodes)
+        matched_edges = [(u, v) for u in u_nodes for v in graph.neighbors(u) if v in v_set]
+        if not matched_edges:
+            logger.warning("unbond %d-%d: no bond exists between these atoms", i + 1, j + 1)
+            continue
+        for u, v in matched_edges:
+            d = graph.edges[u, v]
             if d.get("NCI", False) or d.get("TS", False):
                 logger.warning("unbond %d-%d: skipping NCI/TS overlay edge", i + 1, j + 1)
             else:
-                remove.add((i, j))
-        else:
-            logger.warning("unbond %d-%d: no bond exists between these atoms", i + 1, j + 1)
+                remove.add((u, v))
 
     # Standalone atom indices: remove all covalent bonds from specific atoms
     for idx in atom_idx_specs:
-        if idx not in graph:
+        nodes = by_orig.get(idx)
+        if not nodes:
             logger.warning("unbond %d: index out of range (molecule has %d atoms)", idx + 1, len(sym))
         else:
-            for nbr in list(graph.neighbors(idx)):
-                d = graph.edges[idx, nbr]
-                if not d.get("NCI", False) and not d.get("TS", False):
-                    remove.add((idx, nbr))
+            for u in nodes:
+                for nbr in list(graph.neighbors(u)):
+                    d = graph.edges[u, nbr]
+                    if not d.get("NCI", False) and not d.get("TS", False):
+                        remove.add((u, nbr))
 
     # Element-based rules: one pass over all edges
     # Skip NCI / TS overlay edges — these are structural annotations, not bonds.
@@ -148,6 +195,7 @@ def apply_bond_rules(graph: nx.Graph, cfg: RenderConfig) -> None:
 
     # -- Parse and validate bond additions upfront (before any mutation) ----
     add: set[tuple[int, int]] = set()
+    keep_canonical: set[tuple[int, int]] = set()
     for spec in cfg.bond:
         pair = _parse_index_pair(spec)
         if pair is None:
@@ -155,16 +203,23 @@ def apply_bond_rules(graph: nx.Graph, cfg: RenderConfig) -> None:
         i, j = pair
         if i == j:
             raise ValueError(f"--bond {i + 1}-{j + 1}: cannot bond an atom to itself")
-        if i not in graph or j not in graph:
+        pu = primary_node.get(i)
+        pv = primary_node.get(j)
+        if pu is None or pv is None:
             raise ValueError(
                 f"--bond {i + 1}-{j + 1}: atom index out of range (molecule has {graph.number_of_nodes()} atoms)"
             )
-        add.add(pair)
+        add.add((pu, pv))
+        keep_canonical.add(_canonical(pu, pv))
+        v_set = set(by_orig.get(j, ()))
+        for u in by_orig.get(i, ()):
+            for v in graph.neighbors(u):
+                if v in v_set:
+                    keep_canonical.add(_canonical(u, v))
 
     # -- Subtract overrides ------------------------------------------------
-    if add:
-        add_canonical = {_canonical(i, j) for i, j in add}
-        remove = {(i, j) for i, j in remove if _canonical(i, j) not in add_canonical}
+    if keep_canonical:
+        remove = {(i, j) for i, j in remove if _canonical(i, j) not in keep_canonical}
 
     # -- Apply removals ----------------------------------------------------
     if remove:
