@@ -73,18 +73,18 @@ mol = load("caffeine_cell.xyz", cell=True)      # extXYZ Lattice= header
 mol = load("mol.xyz", quick=True)               # skip BO detection (faster, use with bo=False)
 ```
 
-NCI detection respects file connectivity unless `rebuild=True` is passed, and loaded NCI contacts stay attached as reference annotations across views and atom filters (if you deform coordinates afterwards, pass `detect_nci=` at render time to recompute). See [Architecture](architecture.md) for full ownership details.
+NCI detection respects file connectivity unless `rebuild=True` is passed, and loaded NCI contacts stay attached as reference annotations across views and atom filters (if you deform coordinates afterwards, pass `nci=` at render time to recompute). See [Architecture](architecture.md) for full ownership details.
 
 ## Render options
 
 Render-time CLI flags are available as keyword arguments to `render()`:
 
-Automatic NCI detection can also be requested at render time without changing the loaded molecule. `True` selects all interactions; exact xyzgraph type names or the `hb`, `pi`, and `ion` groups can be supplied as a comma-separated string or list. `render_gif()` accepts the same `detect_nci` values.
+Automatic NCI bond detection can also be requested at render time without changing the loaded molecule via `nci=` (mirroring CLI `--nci`; volumetric NCI cubes use `nci_surf=`). `True` selects all interactions; exact xyzgraph type names or the `hb`, `pi`, and `ion` groups can be supplied as a comma-separated string or list. `render_gif()` accepts the same `nci=` values.
 
 ```python
-render(mol, detect_nci="hbond")
-render(mol, detect_nci=["hb", "pi"])
-render_gif("trajectory.xyz", gif_trj=True, detect_nci="ion")
+render(mol, nci="hbond")
+render(mol, nci=["hb", "pi"])
+render_gif("trajectory.xyz", gif_trj=True, nci="ion")
 ```
 
 Use either `cmap={atom: value}` or `bond_cmap={(atom_i, atom_j): value}` for one scalar property per scene; combining them, including through `RenderConfig`, raises `ValueError`. Atom indices are 1-based in these arguments. Explicit bond pairs create missing bonds on the render-owned molecule. Both map types use the same `cmap_range`, `cmap_palette`, `cmap_symm` and `cbar` controls; ordinary styling of the other atoms or bonds remains available.
@@ -118,7 +118,7 @@ topology before display bonds are removed, added or replaced by haptic
 centroids. Explicit TS/NCI and bond-map pairs are drawn afterward.
 
 ```python
-render(mol, unbond=["M-L"])                   # hide all metal-ligand bonds
+render(mol, unbond="M-L")                     # single string, comma-separated, list, or (i, j) pair
 render(mol, unbond=["sbm"])                   # hide all s-block metal bonds (Li, Na, K, etc.)
 render(mol, unbond=["M-het"])                 # hide metal-heteroatom (not C, not H)
 render(mol, unbond=["M-pi"])                  # hide metal pi-coordination (ferrocene-like)
@@ -126,8 +126,8 @@ render(mol, unbond=["pi"])                    # hide all pi-coordination bonds
 render(mol, unbond=["Fe-C"])                  # hide iron-carbon bonds specifically
 render(mol, unbond=["Li"])                    # hide all bonds from lithium atoms
 render(mol, unbond=["2"])                     # hide all bonds from atom 2
-render(mol, unbond=["1-3"])                   # hide bond between atoms 1 and 3
-render(mol, unbond=["M-L"], bond=["2-5"])     # hide M-L but keep bond 2-5
+render(mol, unbond="1-3")                     # hide bond between atoms 1 and 3
+render(mol, unbond="M-L", bond="2-5")         # hide M-L but keep bond 2-5
 render(mol, unbond=["sbm", "M-pi", "1-3"])    # multiple specs
 ```
 
@@ -187,16 +187,16 @@ render(salt, exclude=["25-40"])  # repeatable/list form
 ```
 
 Incident bonds are removed with excluded atoms. Cube/surface fields
-(`mo`, `dens`, `esp`, `nci`) are not cropped by atom filtering.
+(`mo`, `dens`, `esp`, `nci_surf`) are not cropped by atom filtering.
 
 ### Overlays
 
 ```python
 render(mol, vdw=True)               # vdW spheres on all atoms
 render(mol, vdw=[1, 3, 5])          # vdW spheres on specific atoms
-render(mol, ts_bonds=[(1, 6)])      # manual TS bond (1-indexed)
+render(mol, ts_bonds="1-6")         # manual TS bond (1-indexed; string, list, or [(1, 6)] tuples)
 render(mol, ts_color="dodgerblue")  # color for dashed TS bonds
-render(mol, nci_bonds=[(2, 8)])     # manual NCI bond (1-indexed)
+render(mol, nci_bonds="2-8")        # manual NCI bond (1-indexed; string, list, or [(2, 8)] tuples)
 render(mol, nci_color="teal")       # color for dotted NCI bonds
 render(mol, nci_element=True)       # split-half atom colour on NCI/haptic dots (off by default; on in pmol/btube/tube/mtube)
 render(mol, ts_element=True)        # same, for TS dashes (off by default; needs a by_element preset)
@@ -260,7 +260,7 @@ render(
     sidechain_blend=True,                                             # False restores full-CPK pocket heteroatoms
 )
 render(prot, overlay="af_kras.pdb", protein_color="goldenrod", overlay_color="plddt", surf=True)
-render(prot, focus="GDP", pocket=4.0, surf=True, nci=("kras_dens.cube", "kras_grad.cube"))
+render(prot, focus="GDP", pocket=4.0, surf=True, nci_surf=("kras_dens.cube", "kras_grad.cube"))
 render_gif(prot, focus="6IC", pocket=4.0, ligand_color="teal", surf=True, gif_rot="y", output="pocket.gif")
 ```
 
@@ -308,8 +308,8 @@ render(mol_cube, mo=True, iso=0.03, cube_color=("maroon", "teal"), rot="x:-35,y:
 dens_cube = load("caffeine_dens.cube")
 render(dens_cube, dens=True)                       # density isosurface
 render(dens_cube, esp="caffeine_esp.cube")         # ESP mapped onto density
-render(dens_cube, nci="caffeine_grad.cube")        # NCI surface
-render(load("phenol_di-sl2r.cub"), nci="phenol_di-dg_inter.cub", iso=0.005)  # high_field surface
+render(dens_cube, nci_surf="caffeine_grad.cube")   # NCI surface (colouring cube loaded, RDG cube via nci_surf=)
+render(load("phenol_di-sl2r.cub"), nci_surf="phenol_di-dg_inter.cub", iso=0.005)  # IGMH δg surface
 
 # Generic cube / cube-map, molecular envelope, and internal cavity
 render("caffeine.xyz", surf=True, surf_color="steelblue", surf_opacity=0.7)
@@ -477,7 +477,7 @@ render_gif(traj, gif_trj=True, output="trajectory.gif")
 ### GIF notes
 
 - **Axes**: `gif_rot`, `gif_bounce`, and `gif_diffuse` accept Cartesian axes (`x`, `y`, `z`, `xy`, …) and 3-digit Miller indices (`"111"`) when a unit cell is present; vibration and trajectory modes use Cartesian axes only.
-- **Surfaces in rotation/bounce GIFs**: `cube=`, `cube_map=`, `mo=True`, `dens=True`, `esp=`, `nci=`, `surf=`, and `void=` all rotate cleanly around a fixed viewport; overlays and surfaces are not supported in `gif_diffuse`.
+- **Surfaces in rotation/bounce GIFs**: `cube=`, `cube_map=`, `mo=True`, `dens=True`, `esp=`, `nci_surf=`, `surf=`, and `void=` all rotate cleanly around a fixed viewport; overlays and surfaces are not supported in `gif_diffuse`.
 - **Centering & references**: normal modes centre on equilibrium geometry; `ref="reference.xyz"` locks orientation across static renders and GIFs. Vectors and pore markers co-rotate with the scene.
 - **Variable atom counts (`var_atoms=True`)**: permits changing frame atom counts in trajectories; manual `ts_bonds`/`nci_bonds`/`bond_cmap` pairs must exist in every frame, while annotations with absent anchors are omitted. See [Architecture](architecture.md) for full lifecycle details.
 

@@ -39,7 +39,7 @@ xyzrender 7rpz.pdb --overlay af_kras.pdb \
 - **`--pocket [Å]` / `--sidechains SPEC`**: draws binding-pocket or explicit residues (`A:12,ASP128,10-15`) as sleek outlined tubes anchored to the ribbon centreline. Side-chain carbons match their parent ribbon and heteroatoms softly mute 50% toward the ribbon colour so the full-CPK ligand stands out (`--no-sidechain-blend` restores full CPK; `--hl sidechains COLOR` sets monochrome).
 - **`--ligand-color COLOR` vs `--hl ligand COLOR`**: `--ligand-color` tints **carbons only** on the focused ligand (keeping O/N/S/P/halogens in CPK), whereas `--hl ligand COLOR` colours all ligand atoms uniformly.
 - **Overlays**: protein + protein overlays Cα-align automatically (matching by residue key or sequence fallback); protein + ligand overlays (`--overlay pose.sdf` / multi-pose SDF/XYZ, repeatable) preserve receptor coordinates automatically without needing `--no-align`.
-- **Volumetric cubes on proteins**: pair `--cube dens.cube --nci-surf grad.cube` (or `nci=(dens_cube, grad_cube)` in Python) directly with `--focus`, `--pocket`, and `--surf`.
+- **Volumetric cubes on proteins**: pair `--cube dens.cube --nci-surf grad.cube` (or `nci_surf=(dens_cube, grad_cube)` in Python) directly with `--focus`, `--pocket`, and `--surf`.
 
 ## Repeatable styling with JSON configs
 

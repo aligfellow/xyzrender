@@ -163,13 +163,13 @@ def _load_cube_input(
     return parse_cube(str(arg))
 
 
-def cube_supplies_density(cube: object, cube_map: object, esp: object, nci: object) -> bool:
-    """Return True when ``cube=`` supplies the density grid for ``esp=`` or single-cube ``nci=``."""
+def cube_supplies_density(cube: object, cube_map: object, esp: object, nci_surf: object) -> bool:
+    """Return True when ``cube=`` supplies the density grid for ``esp=`` or single-cube ``nci_surf=``."""
     return (
         cube is not None
         and cube is not False
         and cube_map is None
-        and (esp is not None or (nci is not None and not isinstance(nci, tuple)))
+        and (esp is not None or (nci_surf is not None and not isinstance(nci_surf, tuple)))
     )
 
 
@@ -183,12 +183,16 @@ def resolve_cube_surface(
     mo: bool = False,
     dens: bool = False,
     esp: str | os.PathLike | CubeData | None = None,
-    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None,
+    nci_surf: str
+    | os.PathLike
+    | CubeData
+    | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]
+    | None = None,
 ) -> BoundSurface | None:
     """Resolve generic ``cube``/``cube_map`` or a chemistry wrapper into one ``BoundSurface``.
 
     Generic ``cube`` / ``cube_map`` forms the base layer; ``dens``, ``esp``, ``mo``,
-    and ``nci`` are thin chemistry-default wrappers over the same bound-surface
+    and ``nci_surf`` are thin chemistry-default wrappers over the same bound-surface
     primitives (shared by both static ``render()`` and rotating ``render_gif()``).
     """
     from xyzrender.colors import DEFAULT_CMAP_PALETTE, DEFAULT_ESP_PALETTE
@@ -197,8 +201,8 @@ def resolve_cube_surface(
     from xyzrender.types import DensParams
 
     has_esp = esp is not None
-    has_nci = nci is not None
-    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci)
+    has_nci = nci_surf is not None
+    cube_supplies_dens = cube_supplies_density(cube, cube_map, esp, nci_surf)
     has_cube = ((cube is not None and cube is not False) or cube_map is not None) and not cube_supplies_dens
     if has_cube:
         cols = normalize_cube_color(overrides.cube_color)
@@ -232,14 +236,14 @@ def resolve_cube_surface(
         return None
 
     cube_data = _load_cube_input(mol.cube_data, cube, what="cube") if cube_supplies_dens else mol.cube_data
-    if isinstance(nci, tuple) and len(nci) != 2:
-        raise ValueError("nci=(dens_cube, grad_cube) tuple must contain exactly 2 paths")
+    if isinstance(nci_surf, tuple) and len(nci_surf) != 2:
+        raise ValueError("nci_surf=(dens_cube, grad_cube) tuple must contain exactly 2 paths")
     if has_esp and cube_data is None:
         raise ValueError("esp= requires a density .cube/.cub file loaded via load() (or pass cube=dens_cube)")
-    if has_nci and not isinstance(nci, tuple) and cube_data is None:
+    if has_nci and not isinstance(nci_surf, tuple) and cube_data is None:
         raise ValueError(
-            "nci= requires a density .cube/.cub file loaded via load() "
-            "(or pass cube=dens_cube / nci=(dens_cube, grad_cube))"
+            "nci_surf= requires a density .cube/.cub file loaded via load() "
+            "(or pass cube=dens_cube / nci_surf=(dens_cube, grad_cube))"
         )
 
     mo_p, dens_p, esp_p, nci_p = build_surface_params(
@@ -260,15 +264,15 @@ def resolve_cube_surface(
         esp_cube = _load_cube_input(None, esp, what="esp")
         esp_p = replace(esp_p, palette=cfg.cmap_palette or DEFAULT_ESP_PALETTE)
         return bind_surface(mol, cube_data, esp_p, aux_cube=esp_cube)
-    if nci_p is not None and nci is not None:
-        if isinstance(nci, tuple):
-            nci_d, nci_g = cast("tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]", nci)
-            nci_dens_cube = _load_cube_input(None, nci_d, what="nci")
-            nci_grad_cube = _load_cube_input(None, nci_g, what="nci")
+    if nci_p is not None and nci_surf is not None:
+        if isinstance(nci_surf, tuple):
+            nci_d, nci_g = cast("tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]", nci_surf)
+            nci_dens_cube = _load_cube_input(None, nci_d, what="nci_surf")
+            nci_grad_cube = _load_cube_input(None, nci_g, what="nci_surf")
             return bind_surface(
                 mol, nci_dens_cube, nci_p, aux_cube=nci_grad_cube, iso_was_explicit=overrides.iso is not None
             )
-        nci_cube = _load_cube_input(None, nci, what="nci")
+        nci_cube = _load_cube_input(None, nci_surf, what="nci_surf")
         return bind_surface(mol, cube_data, nci_p, aux_cube=nci_cube, iso_was_explicit=overrides.iso is not None)
     return None
 
@@ -737,7 +741,7 @@ def bind_surface(
         if isinstance(params, ESPParams):
             raise ValueError("esp= requires a density .cube or .cub file loaded via load()")
         if isinstance(params, NCIParams):
-            raise ValueError("nci= requires a density .cube or .cub file loaded via load()")
+            raise ValueError("nci_surf= requires a density .cube or .cub file loaded via load()")
         mode = "mo" if isinstance(params, MOParams) else "dens"
         raise ValueError(f"{mode}=True requires a .cube or .cub file loaded via load()")
     resolved_pose = pose if pose is not None else mol._surface_pose(cube)

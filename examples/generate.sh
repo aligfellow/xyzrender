@@ -6,8 +6,6 @@ set -euo pipefail
 OUT="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 DIR="$OUT/structures"
 IMG="$OUT/images"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$IMG"
 
 echo "=== Presets ==="
@@ -67,7 +65,7 @@ xyzrender "$DIR/bimp.out" --ts --nci --vdw "84-169" --ts-color magenta --nci-col
 echo "=== Annotations & measurements ==="
 xyzrender "$DIR/caffeine.xyz" --idx -o "$IMG/caffeine_idx.svg"
 xyzrender "$DIR/caffeine.xyz" --idx n --hy --label-size 25 -o "$IMG/caffeine_idx_n.svg"
-xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" -o "$TMP/tmp.svg" --gif-rot -go "$IMG/caffeine_cmap.gif"
+xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" --gif-rot -go "$IMG/caffeine_cmap.gif"
 xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" -o "$IMG/caffeine_cmap.svg" --cmap-range -0.5 0.5
 xyzrender "$DIR/caffeine.xyz" --hy --cmap "$DIR/caffeine_charges.txt" --cbar -o "$IMG/caffeine_cmap_colorbar.svg"
 xyzrender "$DIR/caffeine_dens.cube" --esp "$DIR/caffeine_esp.cube" --cbar -o "$IMG/caffeine_esp_cbar.svg"
@@ -114,18 +112,18 @@ xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138
 xyzrender "$DIR/pd_cage.xyz" --no-orient --config mtube --unbond Pd --only 1-138 --surf --surface-style creased -o "$IMG/pd_cage_surf_creased.svg"
 
 echo "=== GIF animations ==="
-xyzrender "$DIR/caffeine.xyz" -o "$TMP/tmp.svg" --gif-rot -go "$IMG/caffeine.gif"
-xyzrender "$DIR/caffeine.xyz" -o "$TMP/tmp.svg" --gif-rot xy -go "$IMG/caffeine_xy.gif"
-xyzrender "$DIR/caffeine.xyz" -o "$TMP/tmp.svg" --gif-bounce 50 -go "$IMG/caffeine_bounce_50.gif"
-xyzrender "$DIR/bimp.out" -o "$TMP/tmp.svg" --gif-rot --gif-ts --vdw 84-169 -go "$IMG/bimp.gif"
-xyzrender "$DIR/bimp.out" -o "$TMP/tmp.svg" --gif-trj --ts -go "$IMG/bimp_trj.gif"
-xyzrender "$DIR/sn2.v000.xyz" -o "$TMP/tmp.svg" --gif-trj --trj-bonds -go "$IMG/sn2_trj_bonds.gif"
-xyzrender "$DIR/mn-h2.log" -o "$TMP/tmp.svg" --gif-ts -go "$IMG/mn-h2.gif"
+xyzrender "$DIR/caffeine.xyz" --gif-rot -go "$IMG/caffeine.gif"
+xyzrender "$DIR/caffeine.xyz" --gif-rot xy -go "$IMG/caffeine_xy.gif"
+xyzrender "$DIR/caffeine.xyz" --gif-bounce 50 -go "$IMG/caffeine_bounce_50.gif"
+xyzrender "$DIR/bimp.out" --gif-rot --gif-ts --vdw 84-169 -go "$IMG/bimp.gif"
+xyzrender "$DIR/bimp.out" --gif-trj --ts -go "$IMG/bimp_trj.gif"
+xyzrender "$DIR/sn2.v000.xyz" --gif-trj --trj-bonds -go "$IMG/sn2_trj_bonds.gif"
+xyzrender "$DIR/mn-h2.log" --gif-ts -go "$IMG/mn-h2.gif"
 xyzrender "$DIR/bimp.out" -o "$IMG/bimp_ts_nci.svg" --ts --gif-trj --vdw 84-169 --nci -go "$IMG/bimp_nci_trj.gif"
-xyzrender "$DIR/bimp.out" -o "$TMP/tmp.svg" --gif-ts --gif-rot --vdw 84-169 --nci -go "$IMG/bimp_nci_ts.gif"
+xyzrender "$DIR/bimp.out" --gif-ts --gif-rot --vdw 84-169 --nci -go "$IMG/bimp_nci_ts.gif"
 
 echo "=== Diffuse ==="
-xyzrender "$DIR/caffeine.xyz" -o "$TMP/tmp.svg" --gif-diffuse -go "$IMG/caffeine_diffuse.gif" --gif-rot xy --diffuse-rot 180
+xyzrender "$DIR/caffeine.xyz" --gif-diffuse -go "$IMG/caffeine_diffuse.gif" --gif-rot xy --diffuse-rot 180
 
 echo "=== Vector arrows ==="
 xyzrender "$DIR/ethanol.xyz" --vector "$DIR/ethanol_dip.json" -o "$IMG/ethanol_dip.svg" --gif-rot -go "$IMG/ethanol_dip.gif"           # dipole at center of mass, with rotation
@@ -185,8 +183,8 @@ xyzrender "$DIR/CoCl6.xyz" --hull --hull-color teal --hull-opacity 0.5 -o "$IMG/
 xyzrender "$DIR/mn-h2.log" --ts --hull rings --hull-color teal -o "$IMG/mnh_hull_rings.svg"
 
 echo "=== Metal coordination polyhedra ==="
-xyzrender "$DIR/MOF-5.xyz" --hull metals --no-cell --no-bo --fog --hull-opacity 0.5 -o "$TMP/tmp.svg" --gif-rot -go "$IMG/mof5_metals_hull.gif"
-xyzrender "$DIR/zr_oxocluster.xyz" --hull metals --hull-opacity 0.5 --no-orient -o "$TMP/tmp.svg" --gif-rot -go "$IMG/zr_oxocluster_metals_hull.gif"
+xyzrender "$DIR/MOF-5.xyz" --hull metals --no-cell --no-bo --fog --hull-opacity 0.5 --gif-rot -go "$IMG/mof5_metals_hull.gif"
+xyzrender "$DIR/zr_oxocluster.xyz" --hull metals --hull-opacity 0.5 --no-orient --gif-rot -go "$IMG/zr_oxocluster_metals_hull.gif"
 
 echo "=== Hull faces & pores ==="
 xyzrender "$DIR/buckyball.xyz" --hull faces --no-bo -o "$IMG/buckyball_faces.svg"
@@ -194,7 +192,7 @@ xyzrender "$DIR/buckyball.xyz" --pore --no-bo -o "$IMG/buckyball_pore.svg"
 xyzrender "$DIR/MOF-5.xyz" --hull faces --no-cell --no-bo --fog -o "$IMG/mof5_faces.svg"
 xyzrender "$DIR/MOF-5.xyz" --pore --no-cell --no-bo --fog -o "$IMG/mof5_pore.svg"
 xyzrender "$DIR/MOF-5.xyz" --hull faces --pore --no-cell --no-bo --fog -o "$IMG/mof5_faces_pore.svg"
-xyzrender "$DIR/MOF-5.xyz" --hull faces --pore --no-cell --no-bo --fog -o "$TMP/tmp.svg" --gif-rot -go "$IMG/mof5_faces_pore.gif"
+xyzrender "$DIR/MOF-5.xyz" --hull faces --pore --no-cell --no-bo --fog --gif-rot -go "$IMG/mof5_faces_pore.gif"
 
 echo "=== Bond-order colormap ==="
 # Match atom --cmap gallery: rotation GIF, one static molecule, colorbar.
@@ -202,7 +200,7 @@ echo "=== Bond-order colormap ==="
 xyzrender "$DIR/caffeine_bonds.xyz" --hy --no-bo \
   --bond-cmap "$DIR/caffeine_bond_orders.txt" \
   --cmap-range 0 3 --cmap-palette white_reverse_plasma \
-  -o "$TMP/tmp.svg" --gif-rot -go "$IMG/systems_bonds_caffeine.gif"
+  --gif-rot -go "$IMG/systems_bonds_caffeine.gif"
 xyzrender "$DIR/c6h6.xyz" --config "$DIR/c6h6.json" --hy --no-bo \
   --bond-cmap "$DIR/c6h6_bond_orders.txt" \
   --cmap-range 0 3 --cmap-palette white_reverse_plasma \

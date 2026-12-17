@@ -9,7 +9,7 @@ Typical usage in a Jupyter notebook::
     render(mol, hy=True)  # show all hydrogens
     render(mol, atom_scale=1.5, bond_width=8)
     render(mol, mo=True, iso=0.05)  # MO surface (mol loaded from .cube)
-    render(mol, nci="grad.cube")  # NCI surface
+    render(mol, nci_surf="grad.cube")  # NCI surface
 
     # Short-form path string (loads with defaults):
     render("mol.xyz")
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     from xyzrender.cube import CubeData
     from xyzrender.mol_surface import CavityVolume3D
+    from xyzrender.selectors import BondPairsSpec
     from xyzrender.types import VectorArrow, VoidParams
 
 from xyzrender.config import load_config
@@ -76,6 +77,7 @@ from xyzrender.scene import (
     _write_output,
     resolve_source_indices,
 )
+from xyzrender.selectors import parse_bond_pairs
 from xyzrender.types import (
     STYLE_SOURCE,
     AtomSelector,
@@ -946,7 +948,7 @@ def orient(mol: Molecule, viewer: str = "vmol", also: list[Molecule] | None = No
     Cube-file molecules retain this known pose so the volume follows the
     viewer rotation even when atom positions cannot identify axial roll.
     Detected contacts remain reference annotations, including after wrapping;
-    an explicit ``detect_nci=`` render request reanalyses the returned geometry.
+    an explicit ``nci=`` render request reanalyses the returned geometry.
 
     Parameters
     ----------
@@ -1225,8 +1227,8 @@ def render(
     vdw_gradient_strength: float | None = None,
     # --- Display ---
     hide_bonds: bool | None = None,
-    unbond: list[str] | None = None,
-    bond: list[str] | None = None,
+    unbond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None,
+    bond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None,
     haptic: bool | None = None,
     hy: bool | list[int] | None = None,
     no_hy: bool = False,
@@ -1249,9 +1251,9 @@ def render(
     ghost_opacity: float | None = None,
     unwrap: bool = False,
     # --- Rendering overlays (1-indexed atom numbering) ---
-    detect_nci: bool | str | list[str] = False,
-    ts_bonds: list[tuple[int, int]] | None = None,
-    nci_bonds: list[tuple[int, int]] | None = None,
+    nci: bool | str | list[str] = False,
+    ts_bonds: BondPairsSpec | None = None,
+    nci_bonds: BondPairsSpec | None = None,
     vdw: bool | str | list[int] | None = None,
     idx: bool | str | None = None,
     cmap: str | os.PathLike | dict[int, float] | None = None,
@@ -1283,7 +1285,11 @@ def render(
     mo: bool = False,
     dens: bool = False,
     esp: str | os.PathLike | CubeData | None = None,
-    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None,
+    nci_surf: str
+    | os.PathLike
+    | CubeData
+    | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]
+    | None = None,
     iso: float | None = None,
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
@@ -1404,12 +1410,16 @@ def render(
         Force-show or add bonds as 1-indexed index-pair strings
         (``["4-5"]``).  Overrides ``unbond`` — a bond listed here
         will not be removed even if it matches an unbond rule.
-    detect_nci:
-        Detect geometric non-covalent interactions.  ``True`` selects all
-        xyzgraph NCI types; a type/group name or list selects only those
-        interactions.  Groups are ``hb``, ``pi``, and ``ion``.
+    nci:
+        Auto-detect geometric non-covalent interaction bonds at render time
+        (mirrors CLI ``--nci``).  ``True`` selects all xyzgraph NCI types; a
+        type/group name or list selects only those interactions.  Groups are
+        ``hb``, ``pi``, and ``ion``.
     ts_bonds, nci_bonds:
-        Manual TS / NCI bond overlays as 1-indexed atom pairs.
+        Manual TS / NCI bond overlays (1-indexed).  Accepts a string
+        (``"1-2"``, ``"1-2,3-4"``), a single pair (``(1, 2)``), or a sequence
+        of strings/pairs (``["1-2", "3-4"]``, ``[(1, 2), (3, 4)]``).  Pass
+        ``[]`` to suppress automatic TS detection.
     vdw:
         VdW sphere display.  ``True`` = all atoms; a list of 1-indexed atom
         indices = specific atoms; ``False`` disables it. ``None`` preserves
@@ -1467,8 +1477,11 @@ def render(
         :func:`load`.
     esp:
         Path to an ESP ``.cube`` or ``.cub`` file (density iso + ESP colour map).
-    nci:
-        Path to an NCI reduced-density-gradient ``.cube`` or ``.cub`` file.
+    nci_surf:
+        Volumetric NCI/IGMH surface-geometry ``.cube``/``.cub`` file (RDG or
+        ``dg`` cube, matching CLI ``--nci-surf``).  The signed colouring field
+        (``sign(lambda2)*rho``) comes from the loaded ``.cube`` input or
+        ``cube=``, or pass a ``(dens_cube, grad_cube)`` tuple directly.
     hull:
         ``True`` = hull over all heavy atoms; ``"rings"`` = one hull per
         aromatic ring (auto-detected from the molecular graph); ``"metals"``
@@ -1563,6 +1576,8 @@ def render(
     SVGResult
         Wrapper around the SVG string.  Displays inline in Jupyter.
     """
+    ts_bonds = None if ts_bonds is None else parse_bond_pairs(ts_bonds)
+    nci_bonds = None if nci_bonds is None else parse_bond_pairs(nci_bonds)
     ns = locals()
     from xyzrender.renderer import _paint_svg, drawing_scene
 
@@ -1586,7 +1601,7 @@ def render(
         protein=protein,
         active_surfaces=active_surfaces,
         no_cell=cell_opts.no_cell,
-        detect_nci=detect_nci,
+        detect_nci=nci,
         overlay_mols=overlay_mols,
         explicit_align=explicit_align,
         only=only,
@@ -1596,7 +1611,7 @@ def render(
         mol,
         cfg,
         animated=False,
-        detect_nci=detect_nci,
+        detect_nci=nci,
         ref=ref,
         labels=labels,
         label_file=label_file,
@@ -1625,7 +1640,7 @@ def render(
         mo=surfaces.mo,
         dens=surfaces.dens,
         esp=surfaces.esp,
-        nci=surfaces.nci,
+        nci_surf=surfaces.nci_surf,
         surf=surfaces.surf,
         void=surfaces.void,
         overrides=surfaces.overrides(),
@@ -1704,8 +1719,8 @@ def render_gif(
     bond_gradient_strength: float | None = None,
     vdw_gradient_strength: float | None = None,
     hide_bonds: bool | None = None,
-    unbond: list[str] | None = None,
-    bond: list[str] | None = None,
+    unbond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None,
+    bond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None,
     haptic: bool | None = None,
     hy: bool | list[int] | None = None,
     no_hy: bool = False,
@@ -1749,10 +1764,10 @@ def render_gif(
     # --- Allow non-uniform atom counts across frames (gif_trj only) ---
     var_atoms: bool = False,
     # --- NCI detection (gif_ts / gif_trj / gif_rot) ---
-    detect_nci: bool | str | list[str] = False,
-    # --- Manual TS bonds (1-indexed atom numbering) ---
-    ts_bonds: list[tuple[int, int]] | None = None,
-    nci_bonds: list[tuple[int, int]] | None = None,
+    nci: bool | str | list[str] = False,
+    # --- Manual TS / NCI bonds (1-indexed atom numbering) ---
+    ts_bonds: BondPairsSpec | None = None,
+    nci_bonds: BondPairsSpec | None = None,
     vdw: bool | str | list[int] | None = None,
     idx: bool | str | None = None,
     atom_opacity: dict[int, float] | list[tuple[str | list[int], float]] | None = None,
@@ -1778,7 +1793,11 @@ def render_gif(
     mo: bool = False,
     dens: bool = False,
     esp: str | os.PathLike | CubeData | None = None,
-    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None,
+    nci_surf: str
+    | os.PathLike
+    | CubeData
+    | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData]
+    | None = None,
     nci_mode: str | None = None,
     nci_cutoff: float | None = None,
     iso: float | None = None,
@@ -1898,12 +1917,20 @@ def render_gif(
     vib_label:
         Display the selected mode's calculated frequency on every frame.
     ts_bonds:
-        Manual transition-state bond pairs using 1-indexed atom numbers.
-        In *gif_ts* mode, supplying this skips automatic TS identification.
-    detect_nci:
-        Detect geometric non-covalent interactions.  ``True`` selects all
-        xyzgraph NCI types; a type/group name or list selects only those
-        interactions.  Groups are ``hb``, ``pi``, and ``ion``.
+        Manual transition-state bond pairs (1-indexed).  Accepts strings
+        (``"1-2"``, ``"1-2,3-4"``), a single pair (``(1, 2)``), or sequences
+        of strings/pairs.  In *gif_ts* mode, supplying this skips automatic TS
+        identification.
+    nci:
+        Auto-detect geometric non-covalent interaction bonds at render time
+        (mirrors CLI ``--nci``).  ``True`` selects all xyzgraph NCI types; a
+        type/group name or list selects only those interactions.  Groups are
+        ``hb``, ``pi``, and ``ion``.
+    nci_surf:
+        Volumetric NCI/IGMH surface-geometry ``.cube``/``.cub`` file (RDG or
+        ``dg`` cube, matching CLI ``--nci-surf``).  The signed colouring field
+        (``sign(lambda2)*rho``) comes from the loaded ``.cube`` input or
+        ``cube=``, or pass a ``(dens_cube, grad_cube)`` tuple directly.
     cmap, bond_cmap:
         Atom or bond scalars as 1-indexed dictionaries or text-file paths, as in
         :func:`render`. Only one map may be active. Explicit missing bond pairs
@@ -1937,6 +1964,8 @@ def render_gif(
     GIFResult
         Wrapper with path to the written GIF file.
     """
+    ts_bonds = None if ts_bonds is None else parse_bond_pairs(ts_bonds)
+    nci_bonds = None if nci_bonds is None else parse_bond_pairs(nci_bonds)
     ns = locals()
     from xyzrender.gif import (
         _render_diffuse_gif,
@@ -2110,7 +2139,7 @@ def render_gif(
         protein=protein,
         active_surfaces=active_surfaces,
         no_cell=cell_opts.no_cell,
-        detect_nci=detect_nci,
+        detect_nci=nci,
         overlay_mols=overlay_mols,
         explicit_align=gif_explicit_align,
         only=only,
@@ -2201,7 +2230,7 @@ def render_gif(
                 vib_label=vib_label,
                 fps=gif_fps,
                 reference_graph=reference_graph,
-                detect_nci=detect_nci,
+                detect_nci=nci,
                 labels=labels,
                 label_file=label_file,
                 stereo=stereo,
@@ -2228,7 +2257,7 @@ def render_gif(
             _source_pose=rmol._source().pose if rmol.oriented else None,
             axis=gif_rot,
             trj_bonds=trj_bonds,
-            detect_nci=detect_nci,
+            detect_nci=nci,
         )
         logger.info("GIF written to %s", gif_path)
         return GIFResult(gif_path)
@@ -2237,7 +2266,7 @@ def render_gif(
         mol,
         cfg,
         animated=True,
-        detect_nci=detect_nci,
+        detect_nci=nci,
         ref=ref,
         labels=labels,
         label_file=label_file,
@@ -2305,7 +2334,7 @@ def render_gif(
             mo=surfaces.mo,
             dens=surfaces.dens,
             esp=surfaces.esp,
-            nci=surfaces.nci,
+            nci_surf=surfaces.nci_surf,
         )
         if bound_cube is not None:
             bound.append(bound_cube)

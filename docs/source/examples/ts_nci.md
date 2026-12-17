@@ -4,7 +4,7 @@ xyzrender uses [xyzgraph](https://github.com/aligfellow/xyzgraph) for molecular 
 
 Transition state analysis uses [graphRC](https://github.com/aligfellow/graphRC) for internal coordinate vibrational mode analysis. Given a QM output file (ORCA, Gaussian, etc.), graphRC identifies which bonds are forming or breaking at the transition state with `--ts`. These are rendered as dashed bonds. graphRC is also used to generate TS vibration frames for `--gif-ts` animations.
 
-> **Python.** Most `xyzrender` flags map 1:1 to keyword arguments on `render()` / `render_gif()`. Two things to note here: `--ts` and `--nci` are **`load()`** options — `mol = load("sn2.out", ts_detect=True)` / `load("Hbond.xyz", nci_detect=True)` (or `detect_nci=` at render time) — while manual overlay bonds are passed to `render()` or `render_gif()` as 1-indexed tuples (`ts_bonds=[(1, 2)]`) rather than a `"1-2"` string. See the [Python API guide](../python_api.md) for the load/render split.
+> **Python.** Flags map 1:1 to `render()` / `render_gif()` kwargs (`--nci` → `nci=True` or `nci="hb,pi"`, `--ts-bond "1-2"` → `ts_bonds="1-2"`, `--nci-bond "8-9"` → `nci_bonds="8-9"` — strings, lists, and `(i, j)` tuples all work). Load-time QM/chemistry detection lives on `load()` (`ts_detect=True`, `nci_detect=True`). See the [Python API guide](../python_api.md).
 
 ## Transition states
 
@@ -24,7 +24,7 @@ xyzrender sn2.out --ts --ts-color dodgerblue -o sn2_ts_blue.svg
 mol = load("sn2.out", ts_detect=True)            # equivalent to --ts at load-time
 render(mol, hy=True, output="sn2_ts.svg")
 
-render("sn2.out", ts_bonds=[(1, 2)], output="sn2_ts_man.svg")  # 1-indexed tuple list
+render("sn2.out", ts_bonds="1-2", output="sn2_ts_man.svg")              # string, list, or tuple pairs
 render("sn2.out", ts_bonds=[(1, 2), (3, 4)], ts_color="dodgerblue")
 ```
 
@@ -63,11 +63,11 @@ xyzrender Hbond.xyz --hy --nci --nci-color teal -o nci_teal.svg
 mol = load("Hbond.xyz", nci_detect=True)          # equivalent to --nci at load-time
 render(mol, hy=True, output="nci.svg")
 
-mol = load("bimp.out", nci_detect="hb,pi")       # selected groups at load-time
-render(load("bimp.out"), detect_nci=["hb", "pi"])
-render_gif("trajectory.xyz", gif_trj=True, detect_nci="ion")
+mol = load("bimp.out", nci_detect="hb,pi")       # pre-detect once at load-time
+render(load("bimp.out"), nci=["hb", "pi"])       # or detect at render-time (matches --nci)
+render_gif("trajectory.xyz", gif_trj=True, nci="ion")
 
-render("Hbond.xyz", nci_bonds=[(8, 9)], hy=True)  # 1-indexed tuple list
+render("Hbond.xyz", nci_bonds="8-9", hy=True)    # string, list, or [(8, 9)] tuples
 ```
 
 ## NCI + TS combined

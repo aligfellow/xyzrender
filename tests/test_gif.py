@@ -847,7 +847,7 @@ def test_render_gif_rotation_filters_detected_nci_types(tmp_path, preloaded):
     molecule = load(path) if preloaded else None
     source = molecule if molecule is not None else path
     with patch("xyzrender.gif._render_rotation_gif") as mock_render:
-        render_gif(source, gif_rot="y", detect_nci=["hb"], output=tmp_path / "nci.gif")
+        render_gif(source, gif_rot="y", nci=["hb"], output=tmp_path / "nci.gif")
 
     graph = mock_render.call_args.args[0].model.graph
     nci_types = {data["nci_type"] for *_edge, data in graph.edges(data=True) if data.get("NCI")}
@@ -861,7 +861,7 @@ def test_render_gif_rotation_detects_ncis_after_atom_filtering(tmp_path):
         render_gif(
             STRUCTURES / "bimp.v000.xyz",
             gif_rot="y",
-            detect_nci="pi",
+            nci="pi",
             only="1-172",
             output=tmp_path / "nci.gif",
         )
@@ -1412,7 +1412,7 @@ def test_missing_bond_maps_render_in_rotation_and_rebuilt_trajectory_frames(tmp_
             render_gif(mol, config=config, gif_rot="z", rot_frames=2, only="2,3", bond_cmap=cmap_file, output=output)
         else:
             config.bond_cmap = {(1, 2): 1.0}
-            render_gif(path, config=config, gif_trj=True, trj_bonds=True, detect_nci=True, output=output)
+            render_gif(path, config=config, gif_trj=True, trj_bonds=True, nci=True, output=output)
         assert len(capture_painted_svgs) == 2
         expected = bond_color_hex(1, "viridis", 0, 1)
         for svg in capture_painted_svgs:

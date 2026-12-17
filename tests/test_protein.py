@@ -786,11 +786,11 @@ class TestProteinGraphAndPocket:
         assert not any(d.get("protein_role") == "ligand" for _, d in g2.nodes(data=True))
         assert any(d.get("protein_role") == "ion" for _, d in g2.nodes(data=True))
 
-        # load(..., nci_detect=True), invalid detect_nci, exclude="sidechains"/"ligand"
+        # load(..., nci_detect=True), invalid nci=, exclude="sidechains"/"ligand"
         mol_nci = xr.load(syn_holo_pdb, nci_detect=True)
         assert "stroke-dasharray=" in _svg(mol_nci, focus="LIG")
         with pytest.raises(ValueError, match="Unknown NCI type"):
-            xr.render(mol_nci, detect_nci="totally_bogus_nci")
+            xr.render(mol_nci, nci="totally_bogus_nci")
         assert "Asp2" not in _svg(mol_nci, pocket=4.5, pocket_labels=True, exclude="sidechains")
         metalfree = tmp_path / "metalfree.pdb"
         metalfree.write_text(
@@ -872,7 +872,7 @@ class TestProteinGraphAndPocket:
 
         for bad in ("pi", "hb_pi", "hbond_bifurcated", "hbond,pi"):
             with pytest.raises(ValueError, match="Protein pocket NCI detection does not support"):
-                xr.render(kras_mol, focus="6IC", pocket=4.0, detect_nci=bad)
+                xr.render(kras_mol, focus="6IC", pocket=4.0, nci=bad)
             with pytest.raises(ValueError, match="Protein pocket NCI detection does not support"):
                 xr.load(syn_holo_pdb, nci_detect=bad)
 
@@ -1103,7 +1103,7 @@ class TestProteinRibbonsAndStyling:
             config="mtube",
             protein_opacity=0.30,
             pocket=4.5,
-            detect_nci=True,
+            nci=True,
             ligand_color="teal",
             focus="LIG",
             pocket_labels=True,
@@ -1111,7 +1111,7 @@ class TestProteinRibbonsAndStyling:
         for tok in ('opacity="0.30"', 'stroke="none"', "Asp2", "stroke-dasharray=", "<circle"):
             assert tok in svg_mt
         assert "stroke-dasharray=" in _svg(
-            syn_holo, focus="LIG", pocket=4.5, detect_nci=True, regions=[("sidechains", "wire"), ("ligand", "mtube")]
+            syn_holo, focus="LIG", pocket=4.5, nci=True, regions=[("sidechains", "wire"), ("ligand", "mtube")]
         )
 
     def test_pocket_labels_false_overrides_preset(self, syn_holo: xr.Molecule) -> None:
@@ -1387,17 +1387,17 @@ class TestProteinSurfacesCubesAndGifs:
         dc, gc = syn_cubes
 
         # Static NCI cube pair + surf, cube + cube_map, bipolar cube on empty-graph apo protein & mutual-exclusivity
-        assert "<path" in _svg(syn_holo, focus="LIG", pocket=4.5, surf=True, nci=(dc, gc), iso=0.35)
+        assert "<path" in _svg(syn_holo, focus="LIG", pocket=4.5, surf=True, nci_surf=(dc, gc), iso=0.35)
         assert "<path" in _svg(syn_holo, cube=dc, cube_map=gc, iso=0.01)
         assert "<path" in _svg(syn_apo, cube=dc, cube_color=("maroon", "teal"), iso=0.01)
         with pytest.raises(ValueError, match="mutually exclusive"):
-            xr.render(syn_holo, cube=dc, nci=(dc, gc))
+            xr.render(syn_holo, cube=dc, nci_surf=(dc, gc))
 
         # Apo, holo-focus, and protein+NCI rotation GIFs (inline for speed)
         gif_cases: list[tuple[str, xr.Molecule, dict[str, Any]]] = [
             ("apo.gif", syn_apo, {}),
             ("holo.gif", syn_holo, {"pocket": 4.5, "ligand_color": "teal", "focus": "LIG", "pocket_labels": True}),
-            ("nci.gif", syn_holo, {"nci": (dc, gc), "iso": 0.35}),
+            ("nci.gif", syn_holo, {"nci_surf": (dc, gc), "iso": 0.35}),
         ]
         for name, target, kw in gif_cases:
             out = tmp_path / name

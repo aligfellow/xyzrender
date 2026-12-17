@@ -184,7 +184,7 @@ def test_render_detect_nci_filters_without_mutating_molecule():
     original_nodes = mol.graph.number_of_nodes()
     original_edges = mol.graph.number_of_edges()
 
-    svg = str(render(mol, detect_nci=["hb"], orient=False))
+    svg = str(render(mol, nci=["hb"], orient=False))
 
     assert "stroke-dasharray" in svg
     assert mol.graph.number_of_nodes() == original_nodes
@@ -196,7 +196,7 @@ def test_render_refilters_previously_detected_ncis():
     mol = load(STRUCTURES / "bimp.v000.xyz", nci_detect=True)
     original_nci_types = {data["nci_type"] for *_edge, data in mol.graph.edges(data=True) if data.get("NCI")}
 
-    svg = str(render(mol, detect_nci=["hb"], orient=False))
+    svg = str(render(mol, nci=["hb"], orient=False))
 
     assert "stroke-dasharray" in svg
     assert {data["nci_type"] for *_edge, data in mol.graph.edges(data=True) if data.get("NCI")} == original_nci_types
@@ -210,7 +210,7 @@ def test_render_can_change_a_previous_nci_selection():
         patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
         patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
     ):
-        render(mol, detect_nci=["pi"], exclude="2", orient=False)
+        render(mol, nci=["pi"], exclude="2", orient=False)
 
     rendered_graph = drawing.call_args.args[0]
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}
@@ -1120,7 +1120,7 @@ def test_explicit_missing_bond_survives_scene_preparation_without_mutating_input
         mol.ensemble = EnsembleFrames(positions, [None, None], [None, None])
     elif scene == "overlay":
         kwargs.update(overlay=mol.copy(), auto_align=False)
-    svg = str(render(mol, config=config, detect_nci=detect, **kwargs))
+    svg = str(render(mol, config=config, nci=detect, **kwargs))
     expected = bond_color_hex(1, "viridis", 0, 1)
     root = ET.fromstring(svg)
     dotted = [el for el in root.iter() if "stroke-dasharray" in el.attrib]
@@ -1390,3 +1390,16 @@ def test_stereocenter_hydrogens_ignores_nci_edges():
     base_h = _stereocenter_hydrogens(ga)
     ga.add_edge(5, 6, NCI=True)
     assert _stereocenter_hydrogens(ga) == base_h
+
+
+def test_render_accepts_flexible_bond_pair_and_rule_specs(ethanol):
+    """ts_bonds, nci_bonds, bond, and unbond accept strings, single pairs, and sequences."""
+    svg_str = str(render(ethanol, ts_bonds="1-2", nci_bonds="2-3", orient=False, gradient=False, canvas_size=200))
+    svg_tup = str(render(ethanol, ts_bonds=[(1, 2)], nci_bonds=[(2, 3)], orient=False, gradient=False, canvas_size=200))
+    svg_single = str(render(ethanol, ts_bonds=(1, 2), nci_bonds=["2-3"], orient=False, gradient=False, canvas_size=200))
+    assert svg_str == svg_tup == svg_single
+
+    svg_unbond_str = str(render(ethanol, unbond="1-2", bond="2-3", orient=False, gradient=False, canvas_size=200))
+    svg_unbond_list = str(render(ethanol, unbond=["1-2"], bond=["2-3"], orient=False, gradient=False, canvas_size=200))
+    svg_unbond_tup = str(render(ethanol, unbond=(1, 2), bond=[(2, 3)], orient=False, gradient=False, canvas_size=200))
+    assert svg_unbond_str == svg_unbond_list == svg_unbond_tup

@@ -157,7 +157,9 @@ class SurfaceOptions:
     mo: bool = False
     dens: bool = False
     esp: str | os.PathLike | CubeData | None = None
-    nci: str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None = None
+    nci_surf: (
+        str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None
+    ) = None
     iso: float | None = None
     nci_mode: str | None = None
     nci_cutoff: float | None = None
@@ -186,14 +188,14 @@ class SurfaceOptions:
 
     @property
     def has_nci(self) -> bool:
-        """Return True when an NCI reduced-density-gradient cube is supplied."""
-        return self.nci is not None
+        """Return True when an NCI reduced-density-gradient / δg surface cube is supplied."""
+        return self.nci_surf is not None
 
     def has_cube_surface(self) -> bool:
         """Return True when a generic ``cube``/``cube_map`` surface (not ESP/NCI density) is active."""
         from xyzrender.surfaces import cube_supplies_density
 
-        supplies_dens = cube_supplies_density(self.cube, self.cube_map, self.esp, self.nci)
+        supplies_dens = cube_supplies_density(self.cube, self.cube_map, self.esp, self.nci_surf)
         return ((self.cube is not None and self.cube is not False) or self.cube_map is not None) and not supplies_dens
 
     def active_cube_modes(self) -> tuple[str, ...]:
@@ -205,7 +207,7 @@ class SurfaceOptions:
                 ("mo", self.mo),
                 ("dens", self.dens),
                 ("esp", self.has_esp),
-                ("nci", self.has_nci),
+                ("nci_surf", self.has_nci),
             )
             if active
         )
@@ -258,8 +260,8 @@ class StyleOptions:
     bond_gradient_strength: float | None = None
     vdw_gradient_strength: float | None = None
     hide_bonds: bool | None = None
-    unbond: list[str] | None = None
-    bond: list[str] | None = None
+    unbond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None
+    bond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None
     haptic: bool | None = None
     hy: bool | list[int] | None = None
     no_hy: bool = False
@@ -2026,7 +2028,7 @@ def _validate_and_compute_surfaces(
     mo: bool,
     dens: bool,
     esp: "str | os.PathLike | CubeData | None",
-    nci: "str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None",
+    nci_surf: "str | os.PathLike | CubeData | tuple[str | os.PathLike | CubeData, str | os.PathLike | CubeData] | None",
     overrides: SurfaceOverrides,
     cube: "bool | str | os.PathLike | CubeData | None" = None,
     cube_map: "str | os.PathLike | CubeData | None" = None,
@@ -2053,7 +2055,7 @@ def _validate_and_compute_surfaces(
         mo=mo,
         dens=dens,
         esp=esp,
-        nci=nci,
+        nci_surf=nci_surf,
     )
     if bound_cube is not None:
         project_cube_surface(rmol.graph, cfg, bound_cube, state=state)

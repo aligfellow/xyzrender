@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from xyzrender.colors import resolve_color
+from xyzrender.selectors import normalize_bond_specs
 from xyzrender.types import (
     DEFAULT_PROTEIN_OUTLINE_COLOR,
     DEFAULT_SURFACE_OPACITY,
@@ -251,9 +252,12 @@ def _render_config_fields(config_data: dict) -> dict:
         if old in merged:
             merged.setdefault(new, merged.pop(old))
 
-    for key in ("ts_bonds", "nci_bonds", "unbond", "bond"):
+    for key in ("ts_bonds", "nci_bonds"):
         if key in merged and merged[key] is not None:
             merged[key] = list(merged[key])
+    for key in ("unbond", "bond"):
+        if key in merged and merged[key] is not None:
+            merged[key] = normalize_bond_specs(merged[key])
 
     # Normalise dash specs: JSON arrays / CLI strings → (float, float) tuple
     for k in ("ts_dash", "nci_dash"):
@@ -541,8 +545,8 @@ def build_config(
     bond_gradient_strength=None,
     vdw_gradient_strength=None,
     hide_bonds: bool | None = None,
-    unbond: list[str] | None = None,
-    bond: list[str] | None = None,
+    unbond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None,
+    bond: str | tuple[int, int] | Sequence[str | tuple[int, int]] | None = None,
     hy: bool | list[int] | None = None,
     no_hy: bool = False,
     orient: bool | None = None,

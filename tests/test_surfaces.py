@@ -367,7 +367,7 @@ def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, inline_gif, nci_
 
     mol_with_cube = Molecule(graph=nci_mol.graph.copy(), cube_data=nci_dens_cube)
     res = render_gif(
-        mol_with_cube, nci=nci_grad_cube, gif_rot="y", rot_frames=2, canvas_size=160, output=tmp_path / "nci.gif"
+        mol_with_cube, nci_surf=nci_grad_cube, gif_rot="y", rot_frames=2, canvas_size=160, output=tmp_path / "nci.gif"
     )
     assert res.path.exists()
     assert res.path.stat().st_size > 0
@@ -1826,8 +1826,8 @@ def test_unified_cube_color_opacity_and_mo_default_tilt(
     assert v_exp.opacity == pytest.approx(0.55)
 
     mol_nci = Molecule(graph=nci_mol.graph.copy(), cube_data=nci_dens_cube)
-    assert 'opacity="0.900"' in str(xr.render(mol_nci, nci=nci_grad_cube, canvas_size=220))
-    assert 'opacity="1.000"' in str(xr.render(mol_nci, nci=nci_grad_cube, opacity=1.0, canvas_size=220))
+    assert 'opacity="0.900"' in str(xr.render(mol_nci, nci_surf=nci_grad_cube, canvas_size=220))
+    assert 'opacity="1.000"' in str(xr.render(mol_nci, nci_surf=nci_grad_cube, opacity=1.0, canvas_size=220))
 
     def _strip_ids(s: str) -> str:
         return re.sub(r"x[0-9a-f]{32}", "X", s)

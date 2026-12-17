@@ -84,11 +84,11 @@ def test_render_nci_selection_preserves_rebuilt_topology(tmp_path, monkeypatch, 
 
     if animated:
         monkeypatch.setattr("xyzrender.gif._render_rotation_gif", capture)
-        render_gif(mol, config=config, bo=True, gif_rot="y", detect_nci="hb", output=tmp_path / "ensemble.gif")
+        render_gif(mol, config=config, bo=True, gif_rot="y", nci="hb", output=tmp_path / "ensemble.gif")
     else:
         monkeypatch.setattr("xyzrender.renderer.drawing_scene", capture)
         monkeypatch.setattr("xyzrender.renderer._paint_svg", lambda _scene: "<svg />")
-        render(mol, config=config, bo=True, detect_nci="hb", orient=False)
+        render(mol, config=config, bo=True, nci="hb", orient=False)
     covalent = [(i, j, data["bond_order"]) for i, j, data in captured["graph"].edges(data=True) if not data.get("NCI")]
     assert covalent == [(0, 1, 3.0)]
     assert not captured["config"].bond_orders
@@ -221,14 +221,14 @@ def test_render_ensemble_filters_ncis_per_conformer_without_mutation(tmp_path: P
 
     if animated:
         with patch("xyzrender.gif._render_rotation_gif") as mock_render:
-            render_gif(mol, gif_rot="y", detect_nci=["hb"], output=tmp_path / "ensemble.gif")
+            render_gif(mol, gif_rot="y", nci=["hb"], output=tmp_path / "ensemble.gif")
         rendered_graph = mock_render.call_args.args[0].model.graph
     else:
         with (
             patch("xyzrender.renderer.drawing_scene", wraps=renderer.drawing_scene) as drawing,
             patch("xyzrender.renderer._paint_svg", return_value="<svg />"),
         ):
-            render(mol, detect_nci=["hb"], orient=False)
+            render(mol, nci=["hb"], orient=False)
         rendered_graph = drawing.call_args.args[0]
 
     nci_types = {data["nci_type"] for *_edge, data in rendered_graph.edges(data=True) if data.get("NCI")}

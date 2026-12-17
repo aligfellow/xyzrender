@@ -8,12 +8,15 @@ and available for future reuse in style regions, highlights, etc.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from xyzgraph import DATA
 
 if TYPE_CHECKING:
     import networkx as nx
+
+BondPairsSpec = str | tuple[int, int] | Sequence[str | tuple[int, int]]
 
 _ORIGINAL_INDEX_ATTR = "_xyzrender_original_index"
 
@@ -274,3 +277,79 @@ def resolve_atom_indices(spec: str, graph: nx.Graph) -> set[int]:
         if lig_matches:
             return lig_matches
     return matched
+
+
+def _as_int_pair(val: object) -> tuple[int, int] | None:
+    if isinstance(val, (tuple, list)) and len(val) == 2:
+        a, b = val
+        if isinstance(a, int) and not isinstance(a, bool) and isinstance(b, int) and not isinstance(b, bool):
+            return (a, b)
+    return None
+
+
+def _parse_pair_str(text: str, *, offset: int) -> list[tuple[int, int]]:
+    if not text.strip():
+        return []
+    pairs: list[tuple[int, int]] = []
+    for raw_part in re.split(r",|(?<!-)\s+(?!-)", text.strip()):
+        segment = raw_part.strip()
+        if not segment:
+            continue
+        tokens = segment.split("-")
+        if len(tokens) != 2:
+            raise ValueError(f"Invalid pair {segment!r}: expected exactly one '-' per segment (e.g. 1-6,3-4)")
+        try:
+            a, b = int(tokens[0].strip()), int(tokens[1].strip())
+        except ValueError as e:
+            raise ValueError(f"Invalid pair {segment!r}: atom indices must be integers (e.g. 1-6,3-4)") from e
+        pairs.append((a - offset, b - offset))
+    return pairs
+
+
+def parse_bond_pairs(spec: BondPairsSpec, *, one_indexed: bool = True) -> list[tuple[int, int]]:
+    """Parse manual bond-pair specifications into ``(i, j)`` integer tuples.
+
+    Accepts a string (``"1-2"``, ``"1-2,3-4"``, ``"1-2 3-4"``), a single 2-int
+    pair (``(1, 2)`` or ``[1, 2]``), or a sequence of strings and/or 2-int pairs
+    (``["1-2", "3-4"]``, ``[(1, 2), (3, 4)]``).  Empty strings and empty lists
+    return ``[]``.  Set ``one_indexed=False`` to shift parsed indices down by 1.
+    """
+    offset = 0 if one_indexed else 1
+    if isinstance(spec, str):
+        return _parse_pair_str(spec, offset=offset)
+    single = _as_int_pair(spec)
+    if single is not None:
+        return [(single[0] - offset, single[1] - offset)]
+    if not isinstance(spec, Sequence):
+        raise ValueError(f"Invalid bond pairs {spec!r}: expected a string like '1-2' or sequence of pairs")
+    pairs: list[tuple[int, int]] = []
+    for item in spec:
+        if isinstance(item, str):
+            pairs.extend(_parse_pair_str(item, offset=offset))
+        elif (pair := _as_int_pair(item)) is not None:
+            pairs.append((pair[0] - offset, pair[1] - offset))
+        else:
+            raise ValueError(f"Invalid bond pair {item!r}: expected 'i-j' string or (i, j) integer pair")
+    return pairs
+
+
+def normalize_bond_specs(spec: str | tuple[int, int] | Sequence[str | tuple[int, int]]) -> list[str]:
+    """Normalise ``bond`` / ``unbond`` specs into a flat list of rule strings.
+
+    Accepts a single string (``"M-L"``, ``"1-2,3-4"``), a single 2-int pair
+    (``(1, 2)``), or a sequence of strings and/or 2-int pairs.
+    """
+    if isinstance(spec, str):
+        return [part.strip() for part in spec.split(",") if part.strip()]
+    single = _as_int_pair(spec)
+    if single is not None:
+        return [f"{single[0]}-{single[1]}"]
+    out: list[str] = []
+    for item in spec:
+        if isinstance(item, str):
+            out.extend(part.strip() for part in item.split(",") if part.strip())
+        elif (pair := _as_int_pair(item)) is not None:
+            out.append(f"{pair[0]}-{pair[1]}")
+        else:
+            raise ValueError(f"Invalid bond rule {item!r}: expected a rule string (e.g. 'M-L', '1-2') or (i, j) pair")
+    return out
