@@ -839,7 +839,9 @@ def prime_surface_rotation_bounds(
             active = np.vstack(pos_list) if pos_list else None
         elif not is_nci and surface.cube is not None:
             is_mo = isinstance(surface.params, MOParams)
-            cube_r = prepare_cube(surface.cube, surface.params.isovalue, cache=cache, cache_key="primary")
+            cube_r = prepare_cube(
+                surface.cube, surface.params.isovalue, bipolar=is_mo, cache=cache, cache_key="primary"
+            )
             values = np.abs(cube_r.grid_data) if is_mo else cube_r.grid_data
             active_idx = np.flatnonzero(values.ravel() >= surface.params.isovalue)
             if active_idx.size:

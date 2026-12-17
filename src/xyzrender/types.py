@@ -826,25 +826,25 @@ class SurfaceCache:
 
     fixed_bounds: tuple[float, float, float, float] | None = None
     bounding_radius: float | None = None
-    prepared_cubes: dict[tuple[str, float | None], CubeData] = field(default_factory=dict)
+    prepared_cubes: dict[tuple[str, float | None, bool], CubeData] = field(default_factory=dict)
     refined_cubes: dict[tuple[int, int, tuple[int, ...]] | tuple[int, int, float, int], CubeData] = field(
         default_factory=dict
     )
     binary_cubes: dict[tuple[int, int, float], CubeData] = field(default_factory=dict)
-    active_cells: dict[tuple[int, int, float], _ActiveIsosurfaceCells | None] = field(default_factory=dict)
+    active_cells: dict[tuple[tuple[int, int, int], float], _ActiveIsosurfaceCells | None] = field(default_factory=dict)
     upper_dens: float | None = None
     esp_range: tuple[float, float] | None = None
     mo_lobes_3d: list[Lobe3D] | None = None
     mo_lobe_pos: list[np.ndarray] | None = None
-    mo_lobe_batches: dict[tuple[int, int, float], MOLobeBatch] = field(default_factory=dict)
+    mo_lobe_batches: dict[tuple[tuple[int, int, int], float], MOLobeBatch] = field(default_factory=dict)
     nci_mode: str | None = None
     nci_iso: float | None = None
     nci_regions: list[Lobe3D] | None = None
     nci_lobe_pos: list[np.ndarray] | None = None
     nci_color_range: tuple[float, float] | None = None
-    nci_worker_data: dict[
-        tuple[int, int, int, int, str, float, float | None], tuple[CubeData, CubeData, MOLobeBatch | None]
-    ] = field(default_factory=dict)
+    nci_worker_data: dict[tuple[str, float, float | None], tuple[CubeData, CubeData, MOLobeBatch | None]] = field(
+        default_factory=dict
+    )
     surf_atoms: tuple[np.ndarray, np.ndarray] | None = None
     surf_scalars: tuple[np.ndarray | None, tuple[float, float] | None] | None = None
     protein_surf_specs: dict[

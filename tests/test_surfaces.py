@@ -1890,3 +1890,45 @@ def test_prime_cube_caches_skip_redundant_prepare_cube(monkeypatch, inline_gif, 
     )
     assert gif_res.path.read_bytes()[:6] == b"GIF89a"
     assert edt_calls == 2
+
+
+def test_sparse_noisy_cubes_classify_crop_and_refine_isotropically():
+    rng = np.random.default_rng(42)
+    n, step_b = 120, 0.55  # 1.73M voxels (> 1.5M refinement ceiling)
+    sl = slice(54, 66)
+    steps = np.eye(3) * step_b
+
+    # Strided classifier handles ultra-sparse zeros and mostly-NaN grids
+    ultra_sparse = np.zeros((100, 100, 100), dtype=np.float32)
+    ultra_sparse[50, 50, 50:53] = 0.05
+    assert classify_surface_field(ultra_sparse) == "high_field"
+    nan_low = np.full((100, 100, 100), np.nan, dtype=np.float32)
+    nan_low[50:54, 50:54, 50:54] = 0.5
+    assert classify_surface_field(nan_low) == "low_field"
+
+    # Noisy high_field (IGMH) and low_field (RDG=100) cubes with corner spikes + NaNs crop then refine all 3 axes
+    d_cube = make_cube(rng.normal(0.0, 1e-4, (n, n, n)).astype(np.float32), steps=steps, atoms=())
+    for mode, bg, sig, iso, spike in (
+        ("high_field", 0.0, 0.03, 0.005, 0.15),
+        ("low_field", 100.0, 0.05, 0.3, 0.01),
+    ):
+        g_arr = (bg + np.abs(rng.normal(0.0, 1e-4, (n, n, n)))).astype(np.float32)
+        g_arr[sl, sl, sl] = sig
+        g_arr[2, 2, 2] = spike
+        g_arr[115, 5, 5] = np.nan
+        assert classify_surface_field(g_arr) == mode
+        field_c, dens_r = _prepare_nci_cubes(make_cube(g_arr, steps=steps, atoms=()), d_cube, iso, surface_mode=mode)
+        assert field_c.grid_shape == dens_r.grid_shape == (39, 39, 39)
+        np.testing.assert_allclose(np.diag(field_c.steps), [step_b / 2] * 3, rtol=1e-6)
+
+    # Empty NCI returns tiny 2x2x2 instead of allocating a full-box field
+    empty_f, empty_d = _prepare_nci_cubes(d_cube, d_cube, 10.0, surface_mode="high_field")
+    assert empty_f.grid_shape == empty_d.grid_shape == (2, 2, 2)
+
+    # Coarse noisy MO (> 1.5M voxels) with opposite-sign corner spikes crops and refines isotropically
+    mo_arr = rng.normal(0.0, 2e-4, (n, n, n)).astype(np.float32)
+    mo_arr[sl, sl, sl] = 0.12
+    mo_arr[3, 3, 3], mo_arr[115, 115, 115], mo_arr[10, 110, 10] = 0.25, -0.25, np.nan
+    mo_prep = cube_mod.prepare_cube(make_cube(mo_arr, steps=steps, atoms=()), 0.05, bipolar=True)
+    assert mo_prep.grid_shape == (39, 39, 39)
+    np.testing.assert_allclose(np.diag(mo_prep.steps), [step_b / 2] * 3, rtol=1e-6)

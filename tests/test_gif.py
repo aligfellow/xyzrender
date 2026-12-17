@@ -1,8 +1,10 @@
 """Tests for gif.py — rotation axis parsing and GIF rendering."""
 
 import builtins
+import concurrent.futures as cf
 import copy
 import json
+import multiprocessing
 import os
 import pickle
 import re
@@ -32,6 +34,8 @@ from xyzrender.appearance import bind_appearance
 from xyzrender.cmap import bond_color_hex
 from xyzrender.colors import resolve_color
 from xyzrender.config import build_render_config
+from xyzrender.cube import parse_cube
+from xyzrender.cube_surfaces import prepare_gif_cube_surface
 from xyzrender.diffuse import diffuse_frames
 from xyzrender.gif import (
     _add_png_label,
@@ -53,7 +57,17 @@ from xyzrender.gif import (
 from xyzrender.nci_filter import NCI_GROUPS, resolve_nci_types
 from xyzrender.readers import load_trajectory_frames, load_vibration_source
 from xyzrender.renderer import animation_viewport, drawing_scene, fit_scene, scene_bounds
-from xyzrender.types import ATOM_APPEARANCE, CellData, OverlayConfig, RenderConfig, SceneState, VectorArrow
+from xyzrender.surfaces import bind_surface
+from xyzrender.types import (
+    ATOM_APPEARANCE,
+    CellData,
+    MOParams,
+    OverlayConfig,
+    RenderConfig,
+    SceneState,
+    SurfaceCache,
+    VectorArrow,
+)
 from xyzrender.utils import RigidTransform
 
 
@@ -1664,3 +1678,39 @@ def test_render_gif_rejects_surf_diffuse_and_esp_without_dens(caffeine, tmp_path
         render_gif(caffeine, surf=True, gif_diffuse=True, output=str(tmp_path / "bad.gif"))
     with pytest.raises(ValueError, match="esp= requires a density"):
         render_gif(caffeine, esp=str(tmp_path / "missing.cube"), gif_rot="y", output=str(tmp_path / "bad2.gif"))
+
+
+def test_gif_shared_surfaces_mmap_and_spawn_parity(tmp_path, monkeypatch):
+    mo_path = STRUCTURES / "caffeine_homo.cube"
+    cache = SurfaceCache()
+    bound = prepare_gif_cube_surface(bind_surface(load(mo_path), parse_cube(mo_path), MOParams(isovalue=0.05)), cache)
+
+    raw_bytes = len(pickle.dumps(((bound,), (cache,)), protocol=pickle.HIGHEST_PROTOCOL))
+    spilled_s, spilled_c = gif._spill_shared_surfaces((bound,), (cache,), tmp_path, threshold=1024)
+    assert len(pickle.dumps((spilled_s, spilled_c), protocol=pickle.HIGHEST_PROTOCOL)) < raw_bytes * 0.25
+
+    restored_s, restored_c = gif._restore_shared_surfaces(spilled_s, spilled_c)
+    assert restored_s[0].cube is not None
+    assert isinstance(restored_s[0].cube.grid_data, np.memmap)
+    assert not restored_s[0].cube.grid_data.flags.writeable
+    assert bound.cube is not None
+    np.testing.assert_array_equal(restored_s[0].cube.grid_data, bound.cube.grid_data)
+    assert restored_c[0].mo_lobe_batches
+
+    orig_ppe = cf.ProcessPoolExecutor
+    monkeypatch.setattr(
+        cf,
+        "ProcessPoolExecutor",
+        lambda *a, **kw: orig_ppe(*a, mp_context=multiprocessing.get_context("spawn"), **kw),
+    )
+
+    def _frames(thr: int, name: str) -> list[np.ndarray]:
+        monkeypatch.setattr(gif, "_MMAP_THRESHOLD_BYTES", thr)
+        out = tmp_path / name
+        render_gif(mo_path, mo=True, gif_rot="y", rot_frames=3, orient=False, canvas_size=120, output=out)
+        assert gif._POOL_SHARED_SURFACES.get() is None
+        with Image.open(out) as im:
+            return [np.array(im.convert("RGBA")) for i in range(im.n_frames) if im.seek(i) is None]
+
+    for a, b in zip(_frames(10**12, "nommap.gif"), _frames(1024, "mmap.gif"), strict=True):
+        np.testing.assert_array_equal(a, b)

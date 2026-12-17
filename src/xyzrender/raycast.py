@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.cube import BOHR_TO_ANG, CubeData, unravel_flat_3d
+from xyzrender.cube import BOHR_TO_ANG, CubeData, active_box_3d, unravel_flat_3d
 from xyzrender.utils import transform_points
 
 if TYPE_CHECKING:
@@ -684,7 +684,7 @@ def _get_isosurface_active_cells(
     cache: SurfaceCache | None = None,
 ) -> _ActiveIsosurfaceCells | None:
     """Return active-cell mask, AABB corners, and surface-shell centers for ``cube >= isovalue``."""
-    key = (id(cube), id(cube.grid_data), float(isovalue))
+    key = (cube.grid_shape, float(isovalue))
     if cache is not None and key in cache.active_cells:
         return cache.active_cells[key]
 
@@ -694,13 +694,10 @@ def _get_isosurface_active_cells(
     vol32 = vflat.reshape(vshape)
     above_v = vol32 >= np.float32(isovalue)
     full_act, surf_act = _surface_shell_mask(above_v)
-    ca_idx = np.argwhere(full_act)
+    box = active_box_3d(full_act, pad=0)
     result: _ActiveIsosurfaceCells | None = None
-    if ca_idx.size > 0:
-        lo_i = ca_idx.min(axis=0)
-        hi_i = ca_idx.max(axis=0) + 1
-        li0, li1, li2 = int(lo_i[0]), int(lo_i[1]), int(lo_i[2])
-        hi0, hi1, hi2 = int(hi_i[0]), int(hi_i[1]), int(hi_i[2])
+    if box is not None:
+        li0, hi0, li1, hi1, li2, hi2 = box
         if li0 < hi0 and li1 < hi1 and li2 < hi2:
             ca_flat = np.ascontiguousarray(full_act[li0:hi0, li1:hi1, li2:hi2]).ravel()
             corners_ijk = np.array([[i, j, k] for i in (li0, hi0) for j in (li1, hi1) for k in (li2, hi2)], dtype=float)
