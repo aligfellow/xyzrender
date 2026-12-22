@@ -322,6 +322,19 @@ def test_paired_cube_alignment_is_checked_even_for_empty_fields(kwargs, message)
         prepare_nci_cubes(make_cube(grid), make_cube(grid, **kwargs), 0.05, low_field=False)
 
 
+@pytest.mark.parametrize("low_field", [False, True])
+def test_paired_cube_cutoff_masks_voxels_inside_the_active_box(low_field):
+    grad = make_cube(np.full((4, 4, 4), 0.1 if low_field else 0.5), step=0.25)
+    dens = make_cube(np.zeros(grad.grid_shape), step=0.25)
+    dens.grid_data[1, 1, 1:3] = [-0.1, 0.1]
+    field, density = prepare_nci_cubes(grad, dens, 0.3, low_field=low_field, dens_cutoff=0.05)
+
+    expected = np.full(grad.grid_shape, 0.5)
+    expected[1, 1, 1:3] = 0.0
+    np.testing.assert_allclose(field.grid_data, expected)
+    np.testing.assert_allclose(density.grid_data[1, 1, 1:3], [-0.1, 0.1])
+
+
 def test_parse_cube_synthetic_angstrom_and_mismatch(tmp_path):
     """parse_cube parses MO indices, Angstrom negative voxel counts, and rejects truncated data."""
     cube_file = tmp_path / "test.cube"
