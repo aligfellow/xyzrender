@@ -1,9 +1,9 @@
-"""Gaussian cube file parsing."""
+"""Gaussian cube I/O, grid preparation and volume geometry."""
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from typing import TextIO
 
     from xyzrender.types import SurfaceCache
+    from xyzrender.utils import RigidTransform
 
 logger = logging.getLogger(__name__)
 
@@ -287,13 +288,45 @@ def slice_cube(
     )
 
 
+def _cube_corners_bohr(cube: CubeData) -> np.ndarray:
+    n1, n2, n3 = cube.grid_shape
+    ijk = np.array([[i, j, k] for i in (0, n1 - 1) for j in (0, n2 - 1) for k in (0, n3 - 1)], dtype=float)
+    return cube.origin + ijk @ cube.steps
+
+
+def cube_corners_ang(cube: CubeData) -> np.ndarray:
+    """Return all eight grid corners in Angstrom."""
+    return _cube_corners_bohr(cube) * BOHR_TO_ANG
+
+
+def cube_frame_bounds(cube: CubeData, pose: RigidTransform, cache: SurfaceCache) -> tuple[float, float, float, float]:
+    """Return rotation-invariant XY bounds around the already registered cube."""
+    if cache.fixed_bounds is not None:
+        return cache.fixed_bounds
+    if cache.bounding_radius is None:
+        pos_list = cache.mo_lobe_pos or cache.nci_lobe_pos
+        if pos_list:
+            pts = np.vstack(pos_list)
+            r_max = float(np.linalg.norm(pts - pose.source_center, axis=1).max()) * 1.08 + 0.35
+        else:
+            corners = cube_corners_ang(cube)
+            r_max = float(np.linalg.norm(corners - pose.source_center, axis=1).max())
+            r_max = r_max + r_max * 0.01 + 1e-9
+        cache.bounding_radius = r_max
+    r = cache.bounding_radius
+    return (
+        float(pose.target_center[0] - r),
+        float(pose.target_center[0] + r),
+        float(pose.target_center[1] - r),
+        float(pose.target_center[1] + r),
+    )
+
+
 def crop_cube_to_world_box(cube: CubeData, ref_cube: CubeData, *, pad: int = 4) -> CubeData:
     """Crop *cube* to the index box covering *ref_cube* (+ *pad* when unaligned)."""
     if min(cube.grid_shape) < 2 or min(ref_cube.grid_shape) < 1:
         return cube
-    r0, r1, r2 = ref_cube.grid_shape
-    corners = np.array([[i, j, k] for i in (0, r0 - 1) for j in (0, r1 - 1) for k in (0, r2 - 1)], dtype=float)
-    mapped = (ref_cube.origin + corners @ ref_cube.steps - cube.origin) @ np.linalg.inv(cube.steps)
+    mapped = (_cube_corners_bohr(ref_cube) - cube.origin) @ np.linalg.inv(cube.steps)
     aligned = bool(np.allclose(mapped, np.rint(mapped), atol=1e-4))
     eff_pad = 0 if aligned else pad
     lo = np.maximum(0, (np.rint(mapped.min(axis=0)) if aligned else np.floor(mapped.min(axis=0))).astype(int) - eff_pad)
@@ -318,6 +351,14 @@ def unravel_flat_3d(
     jj = rem // n3
     kk = rem - jj * n3
     return ii, jj, kk
+
+
+def voxel_positions_ang(cube: CubeData, flat_indices: np.ndarray) -> np.ndarray:
+    """Compute 3D Angstrom coordinates only for *flat_indices* (avoids full-grid allocation)."""
+    if flat_indices.size == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    ijk = np.column_stack(unravel_flat_3d(flat_indices, cube.grid_shape)).astype(np.float64, copy=False)
+    return ((cube.origin + ijk @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
 
 
 def _catmull_rom_axis_2x(a: np.ndarray, axis: int) -> np.ndarray:
@@ -611,3 +652,57 @@ def prepare_cube(
     if cache is not None and key is not None:
         cache.prepared_cubes[key] = out
     return out
+
+
+def prepare_nci_cubes(
+    grad_cube: CubeData,
+    dens_cube: CubeData,
+    isovalue: float,
+    *,
+    low_field: bool,
+    dens_cutoff: float | None = None,
+) -> tuple[CubeData, CubeData]:
+    """Crop an NCI/IGMH pair together and refine the density on exactly the field's axes."""
+    if dens_cube.grid_shape != grad_cube.grid_shape:
+        raise ValueError("Color cube and interaction surface cube must share the same grid shape")
+    if not np.allclose(dens_cube.origin, grad_cube.origin, atol=1e-6):
+        raise ValueError("Color cube and interaction surface cube must share the same grid origin")
+    if not np.allclose(dens_cube.steps, grad_cube.steps, atol=1e-6):
+        raise ValueError("Color cube and interaction surface cube must share the same grid step vectors")
+
+    box = active_box_from_field(
+        grad_cube.grid_data,
+        isovalue=isovalue,
+        mode="lt" if low_field else "gt",
+        aux_grid=dens_cube.grid_data if dens_cutoff is not None else None,
+        aux_abs_max=dens_cutoff,
+        pad=4,
+        ignore_isolated=True,
+    )
+    if box is None:
+        tiny = tuple(min(2, n) for n in grad_cube.grid_shape)
+        t0, t1, t2 = tiny
+        return (
+            replace(grad_cube, grid_shape=tiny, grid_data=np.zeros(tiny, dtype=np.float32), mo_index=None),
+            replace(
+                dens_cube,
+                grid_shape=tiny,
+                grid_data=np.ascontiguousarray(dens_cube.grid_data[:t0, :t1, :t2], dtype=np.float32),
+            ),
+        )
+    grad_sub = slice_cube(grad_cube, box)
+    dens_sub = slice_cube(dens_cube, box)
+    # Ray casting expects a positive-inside field for both low RDG and high δg.
+    values = np.asarray(grad_sub.grid_data, dtype=np.float32)
+    if low_field:
+        two_iso = np.float32(2.0 * max(float(isovalue), 1e-12))
+        values = two_iso - np.minimum(values, two_iso)
+    else:
+        values = np.maximum(values, np.float32(0.0))
+    if dens_cutoff is not None:
+        density = np.asarray(dens_sub.grid_data, dtype=np.float32)
+        values = np.where(np.abs(density) <= np.float32(dens_cutoff), values, np.float32(0.0))
+    raw_field = replace(grad_sub, grid_data=np.ascontiguousarray(values), mo_index=None)
+    field_cube = refine_coarse_cube(raw_field)
+    refined_axes = tuple(ax for ax in range(3) if field_cube.grid_shape[ax] != grad_sub.grid_shape[ax])
+    return field_cube, refine_coarse_cube(dens_sub, axes=refined_axes)

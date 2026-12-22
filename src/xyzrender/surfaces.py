@@ -741,8 +741,8 @@ def bind_surface(
 ) -> BoundSurface:
     """Bind once before static projection or rigid motion.
 
-    Only the graph-only compatibility adapter supplies an external registration;
-    API models resolve attachment through their retained physical source.
+    A supplied pose is authoritative. Otherwise models register the volume
+    against their retained physical source.
     """
     if isinstance(params, (SurfParams, VoidParams)):
         from xyzrender.utils import RigidTransform
@@ -800,7 +800,7 @@ def recompute_surface(
     from xyzrender.cube_surfaces import prime_cube_surface, project_cube_surface
 
     if prime_only:
-        prime_cube_surface(graph, cfg, surface, cache)
+        prime_cube_surface(cfg, surface, cache)
     else:
         project_cube_surface(graph, cfg, surface, state=state, cache=cache)
 
@@ -817,8 +817,7 @@ def prime_surface_rotation_bounds(
     clip_radius: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Compute full-rotation source-volume envelope and seed tight fixed bounds on all surface caches."""
-    from xyzrender.contours import voxel_positions_ang
-    from xyzrender.cube import prepare_cube
+    from xyzrender.cube import prepare_cube, voxel_positions_ang
     from xyzrender.mol_surface import effective_surf_radii
 
     radius = 0.0

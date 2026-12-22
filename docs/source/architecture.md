@@ -19,6 +19,8 @@ output then uses the selected model, including any later viewer edits.
 | Dynamic GIF producers | Admitted frame sources → actual frame topology/contacts, followed by shared appearance and drawing conversion. |
 | `appearance.bind_appearance` | Scientific graph + config → display bond rules, manual pairs, concrete atom/bond appearance and scalar legend. |
 | `align` and `utils.RigidTransform` | Explicit view/motion → one transform for atom positions, cell origins/directions and attached geometry. |
+| `cube` | Grid coordinates and a known pose → voxel positions, frame bounds and prepared grids. Paired NCI grids share a crop and refinement axes. |
+| `cube_surfaces` | Bound volume and style → projected contours. Stills and rotations share NCI preparation. Rotation frames reuse one cache per bound surface. |
 | `renderer.scene_bounds` and private paint workers | Finished drawing state → bounds, projection and output; no source loading, chemistry selection or camera inference. |
 
 Core values, including `Molecule` and the scene records, live in `types`;

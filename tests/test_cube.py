@@ -15,7 +15,6 @@ from xyzrender.contours import (
     CropWindow,
     LobeContour2D,
     _marching_squares_levels_chained,
-    cube_corners_ang,
     extract_depth_creases,
     extract_mesh_geometry,
     extract_neutral_shade_bands,
@@ -28,7 +27,6 @@ from xyzrender.contours import (
     pad_and_contour_levels,
     render_lobe_svg,
     simplify_loop,
-    voxel_positions_ang,
 )
 from xyzrender.cube import (
     BOHR_TO_ANG,
@@ -36,17 +34,22 @@ from xyzrender.cube import (
     active_box_3d,
     active_box_from_field,
     crop_cube_to_world_box,
+    cube_corners_ang,
+    cube_frame_bounds,
     edt_3d,
     is_binary_grid,
     parse_cube,
     prepare_cube,
+    prepare_nci_cubes,
     refine_coarse_cube,
     slice_cube,
     smooth_binary_cube,
+    voxel_positions_ang,
 )
 from xyzrender.cube_surfaces import find_3d_lobes
 from xyzrender.raycast import _get_isosurface_active_cells
 from xyzrender.types import Molecule, SurfaceCache
+from xyzrender.utils import RigidTransform
 
 # ---------------------------------------------------------------------------
 # Marching squares, contour extraction, simplification & shading bands
@@ -294,9 +297,29 @@ def test_cube_corners_and_voxel_positions_ang():
     )
     ii, jj, kk = np.meshgrid(np.arange(7), np.arange(9), np.arange(11), indexing="ij")
     full = (oblique.origin + np.column_stack((ii.ravel(), jj.ravel(), kk.ravel())) @ oblique.steps) * BOHR_TO_ANG
+    corners = full.reshape(7, 9, 11, 3)[::6, ::8, ::10].reshape(8, 3)
+    np.testing.assert_allclose(cube_corners_ang(oblique), corners)
     idx = np.array([0, 17, 123, 512, full.shape[0] - 1], dtype=np.intp)
     np.testing.assert_allclose(voxel_positions_ang(oblique, idx), full[idx], atol=1e-5)
     assert voxel_positions_ang(oblique, np.empty(0, dtype=np.intp)).shape == (0, 3)
+
+
+def test_cube_frame_bounds_follow_the_target_without_refitting():
+    cube = make_cube(np.zeros((2, 2, 2)), atoms=())
+    cache = SurfaceCache()
+    source = np.array([3.0, 1.0, 0.0])
+    target = np.array([-2.0, 4.0, 0.0])
+    base = cube_frame_bounds(cube, RigidTransform(np.eye(3), source, np.zeros(3)), cache)
+    moved = cube_frame_bounds(cube, RigidTransform(np.eye(3), source, target), cache)
+    np.testing.assert_allclose(np.subtract(moved, base), np.repeat(target[:2], 2))
+    assert base[1] > np.linalg.norm(source)
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [({"origin": (1, 0, 0)}, "origin"), ({"step": 0.51}, "step vectors")])
+def test_paired_cube_alignment_is_checked_even_for_empty_fields(kwargs, message):
+    grid = np.zeros((3, 3, 3))
+    with pytest.raises(ValueError, match=message):
+        prepare_nci_cubes(make_cube(grid), make_cube(grid, **kwargs), 0.05, low_field=False)
 
 
 def test_parse_cube_synthetic_angstrom_and_mismatch(tmp_path):

@@ -19,13 +19,20 @@ from xyzrender.api import load, render, render_gif
 from xyzrender.appearance import bind_appearance
 from xyzrender.colors import palette_color
 from xyzrender.config import SurfaceOverrides, build_config, build_surface_params
-from xyzrender.contours import connected_components_3d_flat, cube_corners_ang, cube_frame_bounds, lobe_effective_z
-from xyzrender.cube import BOHR_TO_ANG, CubeData, is_binary_grid, parse_cube, smooth_binary_cube
+from xyzrender.contours import connected_components_3d_flat, lobe_effective_z
+from xyzrender.cube import (
+    BOHR_TO_ANG,
+    CubeData,
+    cube_corners_ang,
+    cube_frame_bounds,
+    is_binary_grid,
+    parse_cube,
+    prepare_nci_cubes,
+    smooth_binary_cube,
+)
 from xyzrender.cube_surfaces import (
     ESPSurface,
-    _get_mo_lobe_batch,
-    _get_nci_worker_data,
-    _prepare_nci_cubes,
+    _get_lobe_batch,
     build_density_contours,
     build_esp_surface,
     build_mo_contours,
@@ -249,9 +256,9 @@ def test_prime_surface_rotation_bounds_tight_for_mo_and_dens(caffeine, caffeine_
         recompute_surface(surf, mol.graph, cfg, cache, state=SceneState(), prime_only=True)
         prime_surface_rotation_bounds((surf,), pivot, (cache,))
         assert cache.fixed_bounds is not None
-        _, ac, _, fb = cube_frame_bounds(cube, mol.graph, cache, surf.pose)
+        fb = cube_frame_bounds(cube, surf.pose, cache)
         assert fb == cache.fixed_bounds
-        full_span = 2.0 * float(np.linalg.norm(cube_corners_ang(cube) - ac, axis=1).max())
+        full_span = 2.0 * float(np.linalg.norm(cube_corners_ang(cube) - surf.pose.source_center, axis=1).max())
         assert (fb[1] - fb[0]) < 0.7 * full_span
 
 
@@ -366,9 +373,16 @@ def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, inline_gif, nci_
     assert all(np.isfinite(lobe_effective_z(lb, pos, rads)) for lb in nci_last.lobes)
 
     mol_with_cube = Molecule(graph=nci_mol.graph.copy(), cube_data=nci_dens_cube)
-    res = render_gif(
-        mol_with_cube, nci_surf=nci_grad_cube, gif_rot="y", rot_frames=2, canvas_size=160, output=tmp_path / "nci.gif"
-    )
+    with patch.object(cs_mod, "prepare_nci_cubes", wraps=prepare_nci_cubes) as prepare:
+        res = render_gif(
+            mol_with_cube,
+            nci_surf=nci_grad_cube,
+            gif_rot="y",
+            rot_frames=2,
+            canvas_size=160,
+            output=tmp_path / "nci.gif",
+        )
+        assert prepare.call_count == 1
     assert res.path.exists()
     assert res.path.stat().st_size > 0
 
@@ -399,31 +413,14 @@ def test_coarse_nci_recompute_and_worker_cache():
         iso_was_explicit=True,
     )
     cache, state = SurfaceCache(), SceneState()
-    for _ in range(2):
-        project_cube_surface(g, cfg, surf, state=state, cache=cache)
-        assert state.nci_contours is not None
-        assert state.nci_contours.lobes
-
-    # _get_nci_worker_data caches inside an explicit SurfaceCache and skips global retention
-    c_f = np.linspace(-1.2, 1.2, 10, dtype=np.float32)
-    xf, yf, zf = np.meshgrid(c_f, c_f, c_f, indexing="ij")
-    fine = make_cube(
-        (0.12 * np.exp(-(xf**2 + yf**2 + zf**2) / 0.8)).astype(np.float32), origin=(-1.2, -1.2, -1.2), step=0.25
-    )
-    regions = find_nci_regions(fine.grid_data, fine.steps, isovalue=0.04, mode="high_field")
-    op_cache = SurfaceCache()
-    d1 = _get_nci_worker_data(
-        fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
-    )
-    assert (
-        _get_nci_worker_data(
-            fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions, cache=op_cache
-        )
-        is d1
-    )
-    assert (
-        _get_nci_worker_data(fine, fine, 0.04, surface_mode="high_field", dens_cutoff=None, regions=regions) is not d1
-    )
+    with patch.object(cs_mod, "prepare_nci_cubes", wraps=prepare_nci_cubes) as prepare:
+        for _ in range(2):
+            project_cube_surface(g, cfg, surf, state=state, cache=cache)
+            assert state.nci_contours is not None
+            assert state.nci_contours.lobes
+        assert prepare.call_count == 1
+        project_cube_surface(g, cfg, surf, state=state, cache=SurfaceCache())
+        assert prepare.call_count == 2
 
     # Paired NCI cubes stay shape-aligned across 0.40 Bohr threshold and prime_nci_cache stays compact
     n = 12
@@ -434,12 +431,14 @@ def test_coarse_nci_recompute_and_worker_cache():
     pair_atoms = [("C", (0.0, 0.0, 0.0)), ("O", (1.5 * BOHR_TO_ANG, 0.0, 0.0))]
     gc = make_cube(g_arr, steps=np.diag([0.4000001, 0.30, 0.30]), atoms=pair_atoms)
     dc = make_cube(d_arr, steps=np.diag([0.3999999, 0.30, 0.30]), atoms=pair_atoms)
-    field_c, dens_r = _prepare_nci_cubes(gc, dc, 0.3, surface_mode="low_field")
+    field_c, dens_r = prepare_nci_cubes(gc, dc, 0.3, low_field=True)
     assert field_c.grid_shape == dens_r.grid_shape == (2 * n - 1, n, n)
     p_cache = SurfaceCache()
-    prime_nci_cache(dc, gc, NCIParams(isovalue=0.3), p_cache)
+    pair_params = NCIParams(isovalue=0.3)
+    prime_nci_cache(dc, gc, pair_params, p_cache)
     assert p_cache.nci_regions is not None
     assert not p_cache.nci_worker_data
+    assert build_nci_contours(gc, dc, pair_params, cache=p_cache).lobes
 
 
 # ---------------------------------------------------------------------------
@@ -611,7 +610,7 @@ def test_mo_thin_slab_coarse_refine_and_lobe_batch_immutability():
         assert state.mo_contours is not None
         assert len(state.mo_contours.lobes) == 2
 
-    # Operation-scoped _get_mo_lobe_batch cache & immutable lobe_corners_ang across repeated rotations
+    # Operation-scoped _get_lobe_batch cache & immutable lobe_corners_ang across repeated rotations
     ax = np.linspace(-3.0, 3.0, 16)
     x2, y2, z2 = np.meshgrid(ax, ax, ax, indexing="ij")
     lobe_cube = make_cube(
@@ -623,9 +622,9 @@ def test_mo_thin_slab_coarse_refine_and_lobe_batch_immutability():
     )
     lobes = find_3d_lobes(lobe_cube.grid_data, 0.2, steps=lobe_cube.steps)
     op_cache = SurfaceCache()
-    b1 = _get_mo_lobe_batch(lobe_cube, 0.2, lobes, cache=op_cache)
-    assert _get_mo_lobe_batch(lobe_cube, 0.2, lobes, cache=op_cache) is b1
-    assert _get_mo_lobe_batch(lobe_cube, 0.2, lobes) is not b1
+    b1 = _get_lobe_batch(lobe_cube, 0.2, lobes, cache=op_cache)
+    assert _get_lobe_batch(lobe_cube, 0.2, lobes, cache=op_cache) is b1
+    assert _get_lobe_batch(lobe_cube, 0.2, lobes) is not b1
 
     batch = prepare_mo_lobe_batch(lobe_cube, 0.2, [lb.flat_indices for lb in lobes], [lb.phase for lb in lobes])
     assert not batch.lobe_corners_ang.flags.writeable
@@ -1918,12 +1917,14 @@ def test_sparse_noisy_cubes_classify_crop_and_refine_isotropically():
         g_arr[2, 2, 2] = spike
         g_arr[115, 5, 5] = np.nan
         assert classify_surface_field(g_arr) == mode
-        field_c, dens_r = _prepare_nci_cubes(make_cube(g_arr, steps=steps, atoms=()), d_cube, iso, surface_mode=mode)
+        field_c, dens_r = prepare_nci_cubes(
+            make_cube(g_arr, steps=steps, atoms=()), d_cube, iso, low_field=mode == "low_field"
+        )
         assert field_c.grid_shape == dens_r.grid_shape == (39, 39, 39)
         np.testing.assert_allclose(np.diag(field_c.steps), [step_b / 2] * 3, rtol=1e-6)
 
     # Empty NCI returns tiny 2x2x2 instead of allocating a full-box field
-    empty_f, empty_d = _prepare_nci_cubes(d_cube, d_cube, 10.0, surface_mode="high_field")
+    empty_f, empty_d = prepare_nci_cubes(d_cube, d_cube, 10.0, low_field=False)
     assert empty_f.grid_shape == empty_d.grid_shape == (2, 2, 2)
 
     # Coarse noisy MO (> 1.5M voxels) with opposite-sign corner spikes crops and refines isotropically
