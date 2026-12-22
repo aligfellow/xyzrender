@@ -347,7 +347,7 @@ def _raycast_and_contour_lobes(
     return lobe_contours, tight
 
 
-def _render_lobe_svg_items(
+def lobe_svg_items(
     contours: SurfaceContours | NCIContours,
     surface_opacity: float,
     scale: float,
@@ -356,9 +356,6 @@ def _render_lobe_svg_items(
     canvas_w: int,
     canvas_h: int,
     *,
-    color_for_lobe: Callable[[LobeContour2D], str],
-    clip_prefix: str,
-    mapped_clip_prefix: str | None = None,
     surface_style: str = "banded",
     stroke_width: float = 1.5,
     mesh_inner_width: float = 0.8,
@@ -366,33 +363,38 @@ def _render_lobe_svg_items(
     outline_color: str = "#000000",
     atom_pos: np.ndarray | None = None,
     atom_radii: np.ndarray | None = None,
-    fog_params: tuple[float, Color, float, float] | None = None,
+    fog_col: Color | None = None,
+    fog_strength: float = 0.0,
     config: RenderConfig | None = None,
 ) -> list[tuple[float, list[str]]]:
     """Emit occlusion-aware z-interleaved ``(queue_z, svg_lines)`` items for multi-lobe surfaces."""
     if not contours.lobes:
         return []
-    use_occ = atom_pos is not None and atom_radii is not None
+    z_front, z_range = 0.0, 1.0
+    if fog_col is not None and atom_pos is not None and len(atom_pos):
+        z_front = float(atom_pos[:, 2].max())
+        z_range = float(max(atom_pos[:, 2].max() - atom_pos[:, 2].min(), 1e-6))
     items: list[tuple[float, list[str]]] = []
     for idx_l, lobe in enumerate(contours.lobes):
-        color_hex = color_for_lobe(lobe)
-        if fog_params is not None:
-            fog_strength, fog_col, fog_z_front, fog_z_range = fog_params
-            if fog_strength > 0 and fog_z_range > 0:
-                depth = max(fog_z_front - lobe.z_depth, 0.0)
-                d = float(np.clip((depth - FOG_NEAR) / fog_z_range, 0.0, 1.0))
+        if isinstance(contours, NCIContours):
+            color_hex = lobe.lobe_color if lobe.lobe_color is not None else contours.color
+            clip_id = f"nci_{idx_l}"
+            mapped = surface_style not in WIREFRAME_STYLES and bool(lobe.prop_base_color or lobe.prop_bands)
+        else:
+            color_hex = contours.pos_color if lobe.phase == "pos" else contours.neg_color
+            clip_id = f"mo_clip_{idx_l}"
+            mapped = False
+            if fog_col is not None and fog_strength > 0:
+                depth = max(z_front - lobe.z_depth, 0.0)
+                d = float(np.clip((depth - FOG_NEAR) / z_range, 0.0, 1.0))
                 color_hex = blend_fog(color_hex, fog_col, surface_opacity * float(fog_alpha(d, fog_strength)))
-        if (
-            mapped_clip_prefix is not None
-            and surface_style not in WIREFRAME_STYLES
-            and (lobe.prop_base_color or lobe.prop_bands)
-        ):
+        if mapped:
             d_all = combined_path_d(lobe.loops, contours, scale, cx, cy, canvas_w, canvas_h)
             if not d_all:
                 continue
             svg_lines = render_scalar_bands_svg(
                 d_all,
-                f"{mapped_clip_prefix}{idx_l}",
+                f"nci_p{idx_l}",
                 surface_opacity,
                 lobe.prop_base_color or color_hex,
                 lobe.prop_bands,
@@ -425,12 +427,12 @@ def _render_lobe_svg_items(
                 outline_width=outline_width,
                 outline_color=outline_color,
                 config=config,
-                clip_id=f"{clip_prefix}{idx_l}",
+                clip_id=clip_id,
             )
         if svg_lines:
             queue_z = (
                 lobe_effective_z(lobe, atom_pos, atom_radii)
-                if use_occ and atom_pos is not None and atom_radii is not None
+                if atom_pos is not None and atom_radii is not None
                 else lobe.z_depth
             )
             items.append((queue_z, svg_lines))
@@ -1326,53 +1328,6 @@ def build_mo_contours(
     )
 
 
-def mo_lobe_svg_items(
-    mo: SurfaceContours,
-    surface_opacity: float,
-    scale: float,
-    cx: float,
-    cy: float,
-    canvas_w: int,
-    canvas_h: int,
-    *,
-    surface_style: str = "banded",
-    stroke_width: float = 1.5,
-    mesh_inner_width: float = 0.8,
-    outline_width: float = 0.0,
-    outline_color: str = "#000000",
-    atom_pos: np.ndarray | None = None,
-    atom_radii: np.ndarray | None = None,
-    fog_enabled: bool = False,
-    fog_strength: float = 0.0,
-    fog_col: Color | None = None,
-    fog_z_front: float = 0.0,
-    fog_z_range: float = 1.0,
-    config: RenderConfig | None = None,
-) -> list[tuple[float, list[str]]]:
-    """Return per-lobe ``(queue_z, svg_lines)`` items for z-interleaved MO rendering."""
-    fog_params = (fog_strength, fog_col, fog_z_front, fog_z_range) if (fog_enabled and fog_col is not None) else None
-    return _render_lobe_svg_items(
-        mo,
-        surface_opacity,
-        scale,
-        cx,
-        cy,
-        canvas_w,
-        canvas_h,
-        color_for_lobe=lambda lb: mo.pos_color if lb.phase == "pos" else mo.neg_color,
-        clip_prefix="mo_clip_",
-        surface_style=surface_style,
-        stroke_width=stroke_width,
-        mesh_inner_width=mesh_inner_width,
-        outline_width=outline_width,
-        outline_color=outline_color,
-        atom_pos=atom_pos,
-        atom_radii=atom_radii,
-        fog_params=fog_params,
-        config=config,
-    )
-
-
 def prime_mo_cache(cube: CubeData, isovalue: float, cache: SurfaceCache) -> CubeData:
     """Return the prepared grid whose indices and positions are cached."""
     cube_r = prepare_cube(cube, isovalue, bipolar=True, cache=cache, cache_key="primary")
@@ -1666,47 +1621,6 @@ def prime_nci_cache(
     return field_cube, dens_r
 
 
-def nci_lobe_svg_items(
-    nci: NCIContours,
-    surface_opacity: float,
-    scale: float,
-    cx: float,
-    cy: float,
-    canvas_w: int,
-    canvas_h: int,
-    *,
-    surface_style: str = "banded",
-    stroke_width: float = 1.5,
-    mesh_inner_width: float = 0.8,
-    outline_width: float = 0.0,
-    outline_color: str = "#000000",
-    atom_pos: np.ndarray | None = None,
-    atom_radii: np.ndarray | None = None,
-    config: RenderConfig | None = None,
-) -> list[tuple[float, list[str]]]:
-    """Return per-lobe ``(queue_z, svg_lines)`` items for z-interleaved NCI rendering."""
-    return _render_lobe_svg_items(
-        nci,
-        surface_opacity,
-        scale,
-        cx,
-        cy,
-        canvas_w,
-        canvas_h,
-        color_for_lobe=lambda lb: lb.lobe_color if lb.lobe_color is not None else nci.color,
-        clip_prefix="nci_",
-        mapped_clip_prefix="nci_p",
-        surface_style=surface_style,
-        stroke_width=stroke_width,
-        mesh_inner_width=mesh_inner_width,
-        outline_width=outline_width,
-        outline_color=outline_color,
-        atom_pos=atom_pos,
-        atom_radii=atom_radii,
-        config=config,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Unified static + GIF projection and renderer overlay hooks
 # ---------------------------------------------------------------------------
@@ -1895,17 +1809,17 @@ def cube_surface_overlays(
     """Emit depth-sortable ``(z_depth, svg_lines)`` items for all active cube surfaces on *state*."""
     from xyzrender.config import effective_surface_opacity
 
+    viewport = (scale, cx, cy, canvas_w, canvas_h)
     overlays: list[tuple[float, list[str]]] = []
-    if state.nci_contours is not None:
+    for contours in (state.nci_contours, state.mo_contours):
+        if contours is None:
+            continue
+        is_nci = isinstance(contours, NCIContours)
         overlays.extend(
-            nci_lobe_svg_items(
-                state.nci_contours,
-                effective_surface_opacity(cfg, default=cfg.nci_opacity),
-                scale,
-                cx,
-                cy,
-                canvas_w,
-                canvas_h,
+            lobe_svg_items(
+                contours,
+                effective_surface_opacity(cfg, default=cfg.nci_opacity) if is_nci else effective_surface_opacity(cfg),
+                *viewport,
                 surface_style=cfg.surface_style,
                 stroke_width=stroke_width,
                 mesh_inner_width=mesh_inner_width,
@@ -1913,33 +1827,8 @@ def cube_surface_overlays(
                 outline_color=cfg.surface_outline_color,
                 atom_pos=atom_pos,
                 atom_radii=atom_radii,
-                config=cfg,
-            )
-        )
-    if state.mo_contours is not None:
-        mo_fog_z_front = float(atom_pos[:, 2].max()) if len(atom_pos) > 0 else 0.0
-        mo_fog_z_range = float(max(atom_pos[:, 2].max() - atom_pos[:, 2].min(), 1e-6)) if len(atom_pos) > 0 else 1.0
-        overlays.extend(
-            mo_lobe_svg_items(
-                state.mo_contours,
-                effective_surface_opacity(cfg),
-                scale,
-                cx,
-                cy,
-                canvas_w,
-                canvas_h,
-                surface_style=cfg.surface_style,
-                stroke_width=stroke_width,
-                mesh_inner_width=mesh_inner_width,
-                outline_width=outline_width,
-                outline_color=cfg.surface_outline_color,
-                atom_pos=atom_pos,
-                atom_radii=atom_radii,
-                fog_enabled=cfg.fog,
                 fog_strength=cfg.fog_strength,
-                fog_col=fog_col,
-                fog_z_front=mo_fog_z_front,
-                fog_z_range=mo_fog_z_range,
+                fog_col=fog_col if cfg.fog and not is_nci else None,
                 config=cfg,
             )
         )
@@ -1947,11 +1836,7 @@ def cube_surface_overlays(
         dens_lines = dens_layers_svg(
             state.dens_contours,
             effective_surface_opacity(cfg),
-            scale,
-            cx,
-            cy,
-            canvas_w,
-            canvas_h,
+            *viewport,
             surface_style=cfg.surface_style,
             stroke_width=stroke_width,
             mesh_inner_width=mesh_inner_width,
@@ -1964,11 +1849,7 @@ def cube_surface_overlays(
     if state.esp_surface is not None and state.esp_surface.outer_loops:
         esp_lines = esp_surface_svg(
             state.esp_surface,
-            scale,
-            cx,
-            cy,
-            canvas_w,
-            canvas_h,
+            *viewport,
             effective_surface_opacity(cfg),
             stroke_width=stroke_width,
             mesh_inner_width=mesh_inner_width,

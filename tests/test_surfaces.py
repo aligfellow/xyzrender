@@ -43,8 +43,7 @@ from xyzrender.cube_surfaces import (
     esp_surface_svg,
     find_3d_lobes,
     find_nci_regions,
-    mo_lobe_svg_items,
-    nci_lobe_svg_items,
+    lobe_svg_items,
     prime_mo_cache,
     prime_nci_cache,
     project_cube_surface,
@@ -334,7 +333,7 @@ def test_compute_nci_surface_igmh_and_auto_classify(mode):
 def test_nci_lobe_svg_items_and_dens_cutoff(nci_mol, nci_dens_cube, nci_grad_cube):
     nci = compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, RenderConfig(auto_orient=False), NCIParams())
     assert nci is not None
-    items = nci_lobe_svg_items(nci, 0.7, 100.0, 400.0, 400.0, 800, 800, surface_style="flat")
+    items = lobe_svg_items(nci, 0.7, 100.0, 400.0, 400.0, 800, 800, surface_style="flat")
     assert len(items) > 0
     assert any("<path" in line for _, lines in items for line in lines)
 
@@ -362,12 +361,13 @@ def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, inline_gif, nci_
         svg = render_svg(nci_mol.graph, cfg, state=state)
         assert "<image" not in svg
         assert "<path" in svg
-        assert "<clipPath" in svg
+        clip = "nci_p0" if mode == "mapped" else "nci_0"
+        assert re.search(rf'<clipPath id="[^"]*{clip}"', svg)
 
     pos = np.array([nci_mol.graph.nodes[n]["position"] for n in nci_mol.graph.nodes()])
     rads = np.full(len(pos), 0.35)
     assert nci_last is not None
-    assert len(nci_lobe_svg_items(nci_last, 0.7, 50.0, 0.0, 0.0, 400, 400, atom_pos=pos, atom_radii=rads)) == len(
+    assert len(lobe_svg_items(nci_last, 0.7, 50.0, 0.0, 0.0, 400, 400, atom_pos=pos, atom_radii=rads)) == len(
         nci_last.lobes
     )
     assert all(np.isfinite(lobe_effective_z(lb, pos, rads)) for lb in nci_last.lobes)
@@ -571,8 +571,9 @@ def test_dens_and_mo_surface_styles_and_outlines(caffeine_dens_cube, caffeine_ho
     mo_syn = build_mo_contours(mo_cube, MOParams(isovalue=0.1), surface_style="banded")
     assert len(mo_syn.lobes) == 2
     assert all(len(lb.shade_bands) >= 2 for lb in mo_syn.lobes)
-    items_b = mo_lobe_svg_items(mo_syn, 0.7, 40.0, 0.0, 0.0, 400, 400, surface_style="banded")
+    items_b = lobe_svg_items(mo_syn, 0.7, 40.0, 0.0, 0.0, 400, 400, surface_style="banded")
     assert len(items_b) == 2
+    assert all("mo_clip_" in "".join(lines) for _, lines in items_b)
     assert all(
         "<clipPath" in "\n".join(lines) and 'fill="none" stroke="' not in "\n".join(lines) for _, lines in items_b
     )
