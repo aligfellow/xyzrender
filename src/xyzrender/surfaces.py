@@ -769,12 +769,11 @@ def recompute_surface(
     state: SceneState,
     prime_only: bool = False,
     legend: ScalarLegend | None = None,
-) -> None:
+) -> BoundSurface:
     """Project a bound frame using its run-owned cache and mandatory known pose.
 
-    When *prime_only* is ``True``, only rotation-invariant cache entries (3D lobes,
-    halo buffers, 3D cavity volume, 3D isosurface ESP range, bounding sphere radius)
-    are populated — zero throwaway frame-0 2D ray-casting is performed.
+    With *prime_only*, return the worker surface with its prepared grids
+    and populate the cache without projecting a throwaway frame.
     """
     if isinstance(surface.params, SurfParams):
         if cache.surf_atoms is None:
@@ -784,8 +783,7 @@ def recompute_surface(
             compute_surf_surface(
                 graph, cfg, surface.params, state=state, cache=cache, fixed_bounds=cache.fixed_bounds, legend=legend
             )
-        return
-    if isinstance(surface.params, VoidParams):
+    elif isinstance(surface.params, VoidParams):
         compute_void_surface(
             graph,
             cfg,
@@ -796,13 +794,13 @@ def recompute_surface(
             fixed_bounds=cache.fixed_bounds,
             prime_only=prime_only,
         )
-        return
-    from xyzrender.cube_surfaces import prime_cube_surface, project_cube_surface
-
-    if prime_only:
-        prime_cube_surface(cfg, surface, cache)
     else:
+        from xyzrender.cube_surfaces import prime_cube_surface, project_cube_surface
+
+        if prime_only:
+            return prime_cube_surface(cfg, surface, cache)
         project_cube_surface(graph, cfg, surface, state=state, cache=cache)
+    return surface
 
 
 def _square_bounds(pivot: np.ndarray, r: float) -> tuple[float, float, float, float]:

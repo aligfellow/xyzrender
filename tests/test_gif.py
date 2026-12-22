@@ -35,7 +35,7 @@ from xyzrender.cmap import bond_color_hex
 from xyzrender.colors import resolve_color
 from xyzrender.config import build_render_config
 from xyzrender.cube import parse_cube
-from xyzrender.cube_surfaces import prepare_gif_cube_surface
+from xyzrender.cube_surfaces import prime_cube_surface
 from xyzrender.diffuse import diffuse_frames
 from xyzrender.gif import (
     _add_png_label,
@@ -1683,7 +1683,8 @@ def test_render_gif_rejects_surf_diffuse_and_esp_without_dens(caffeine, tmp_path
 def test_gif_shared_surfaces_mmap_and_spawn_parity(tmp_path, monkeypatch):
     mo_path = STRUCTURES / "caffeine_homo.cube"
     cache = SurfaceCache()
-    bound = prepare_gif_cube_surface(bind_surface(load(mo_path), parse_cube(mo_path), MOParams(isovalue=0.05)), cache)
+    surface = bind_surface(load(mo_path), parse_cube(mo_path), MOParams(isovalue=0.05))
+    bound = prime_cube_surface(RenderConfig(), surface, cache)
 
     raw_bytes = len(pickle.dumps(((bound,), (cache,)), protocol=pickle.HIGHEST_PROTOCOL))
     spilled_s, spilled_c = gif._spill_shared_surfaces((bound,), (cache,), tmp_path, threshold=1024)

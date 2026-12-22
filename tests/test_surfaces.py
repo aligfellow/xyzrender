@@ -252,7 +252,7 @@ def test_prime_surface_rotation_bounds_tight_for_mo_and_dens(caffeine, caffeine_
         pivot = np.array([d["position"] for _, d in mol.graph.nodes(data=True)], dtype=float).mean(axis=0)
         surf = bind_surface(mol, cube, params)
         cache = SurfaceCache()
-        recompute_surface(surf, mol.graph, cfg, cache, state=SceneState(), prime_only=True)
+        surf = recompute_surface(surf, mol.graph, cfg, cache, state=SceneState(), prime_only=True)
         prime_surface_rotation_bounds((surf,), pivot, (cache,))
         assert cache.fixed_bounds is not None
         fb = cube_frame_bounds(cube, surf.pose, cache)
@@ -824,11 +824,17 @@ def test_esp_dipolar_range_constant_field_and_scale_invariance():
     assert len(ms_7.lobe.prop_bands) == len(ms_1.lobe.prop_bands)
 
 
-def test_recompute_surface_esp_without_aux_cube_raises(caffeine, caffeine_dens_cube):
+@pytest.mark.parametrize("prime_only", [True, False])
+@pytest.mark.parametrize(
+    ("params", "message"), [(ESPParams(), "auxiliary potential"), (NCIParams(), "auxiliary gradient")]
+)
+def test_recompute_surface_requires_aux_cube(caffeine, caffeine_dens_cube, prime_only, params, message):
     pose = RigidTransform(np.eye(3), np.zeros(3), np.zeros(3))
-    bound = BoundSurface(caffeine_dens_cube, ESPParams(), pose, aux_cube=None)
-    with pytest.raises(ValueError, match="auxiliary potential cube"):
-        recompute_surface(bound, caffeine.graph, RenderConfig(auto_orient=False), SurfaceCache(), state=SceneState())
+    bound = BoundSurface(caffeine_dens_cube, params, pose)
+    cache = SurfaceCache()
+    with pytest.raises(ValueError, match=message):
+        recompute_surface(bound, caffeine.graph, RenderConfig(), cache, state=SceneState(), prime_only=prime_only)
+    assert not cache.prepared_cubes
 
 
 # ---------------------------------------------------------------------------

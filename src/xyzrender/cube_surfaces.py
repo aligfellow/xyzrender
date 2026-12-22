@@ -1626,62 +1626,36 @@ def prime_nci_cache(
 # ---------------------------------------------------------------------------
 
 
-def prime_cube_surface(cfg: RenderConfig, surface: BoundSurface, cache: SurfaceCache) -> None:
-    """Populate rotation-invariant 3D cache entries for a cube :class:`BoundSurface`."""
+def prime_cube_surface(cfg: RenderConfig, surface: BoundSurface, cache: SurfaceCache) -> BoundSurface:
+    """Prepare the cropped grids and rotation-invariant lookup tables before starting workers."""
     from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
 
-    if surface.cube is None:
+    cube, aux, params = surface.cube, surface.aux_cube, surface.params
+    if cube is None:
         raise ValueError("Volume surface priming requires a loaded cube")
-    if isinstance(surface.params, MOParams):
-        prime_mo_cache(surface.cube, surface.params.isovalue, cache)
-    elif isinstance(surface.params, ESPParams):
-        if surface.aux_cube is None:
-            raise ValueError("ESP surface requires an auxiliary potential cube")
-        prime_esp_cache(surface.cube, surface.aux_cube, surface.params, cfg, cache)
-    elif isinstance(surface.params, NCIParams):
-        if surface.aux_cube is None:
-            raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
-        _prepare_nci_surface(
-            surface.cube,
-            surface.aux_cube,
-            surface.params,
-            cache,
-            iso_was_explicit=surface.iso_was_explicit,
-        )
-    elif isinstance(surface.params, DensParams):
-        prime_dens_cache(surface.cube, surface.params.isovalue, cfg.surface_style, cache)
-    else:
-        raise TypeError(f"Unsupported cube surface params: {type(surface.params).__name__}")
-    cube_frame_bounds(surface.cube, surface.pose, cache)
-
-
-def prepare_gif_cube_surface(surface: BoundSurface, cache: SurfaceCache) -> BoundSurface:
-    """Pre-build cropped cubes and DDA lookup tables once in the parent for shared GIF workers."""
-    from xyzrender.types import DensParams, ESPParams, MOParams, NCIParams
-
-    if surface.cube is None:
-        return surface
-    params = surface.params
     if isinstance(params, MOParams):
-        cube_r = prime_mo_cache(surface.cube, params.isovalue, cache)
+        prepared = prime_mo_cache(cube, params.isovalue, cache)
         if cache.mo_lobes_3d:
-            _get_lobe_batch(cube_r, params.isovalue, cache.mo_lobes_3d, cache=cache)
-        return replace(surface, cube=cube_r)
-    if isinstance(params, NCIParams) and surface.aux_cube is not None:
-        field, density, _ = _prepare_nci_surface(
-            surface.cube, surface.aux_cube, params, cache, iso_was_explicit=surface.iso_was_explicit
-        )
-        return replace(surface, cube=density, aux_cube=field)
+            _get_lobe_batch(prepared, params.isovalue, cache.mo_lobes_3d, cache=cache)
+    elif isinstance(params, NCIParams):
+        if aux is None:
+            raise ValueError("NCI surface requires an auxiliary gradient/dg cube")
+        aux, prepared, _ = _prepare_nci_surface(cube, aux, params, cache, iso_was_explicit=surface.iso_was_explicit)
     elif isinstance(params, (DensParams, ESPParams)):
-        dens_r = prepare_cube(surface.cube, params.isovalue, cache=cache, cache_key="primary")
-        _get_isosurface_active_cells(dens_r, params.isovalue, cache=cache)
-        aux_r = (
-            _prepare_aux_cube(surface.aux_cube, dens_r, cache)
-            if (isinstance(params, ESPParams) and surface.aux_cube is not None)
-            else surface.aux_cube
-        )
-        return replace(surface, cube=dens_r, aux_cube=aux_r)
-    return surface
+        if isinstance(params, ESPParams) and aux is None:
+            raise ValueError("ESP surface requires an auxiliary potential cube")
+        prepared = prepare_cube(cube, params.isovalue, cache=cache, cache_key="primary")
+        _get_isosurface_active_cells(prepared, params.isovalue, cache=cache)
+        if isinstance(params, ESPParams):
+            assert aux is not None
+            aux = _prepare_aux_cube(aux, prepared, cache)
+            prime_esp_cache(prepared, aux, params, cfg, cache)
+        else:
+            prime_dens_cache(prepared, params.isovalue, cfg.surface_style, cache)
+    else:
+        raise TypeError(f"Unsupported cube surface params: {type(params).__name__}")
+    cube_frame_bounds(cube, surface.pose, cache)
+    return replace(surface, cube=prepared, aux_cube=aux)
 
 
 def project_cube_surface(
