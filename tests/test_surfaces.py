@@ -330,21 +330,26 @@ def test_compute_nci_surface_igmh_and_auto_classify(mode):
     assert nci.lobes
 
 
-def test_nci_lobe_svg_items_and_dens_cutoff(nci_mol, nci_dens_cube, nci_grad_cube):
+def test_nci_lobe_svg_items(nci_mol, nci_dens_cube, nci_grad_cube):
     nci = compute_nci_surface(nci_mol, nci_dens_cube, nci_grad_cube, RenderConfig(auto_orient=False), NCIParams())
     assert nci is not None
     items = lobe_svg_items(nci, 0.7, 100.0, 400.0, 400.0, 800, 800, surface_style="flat")
     assert len(items) > 0
     assert any("<path" in line for _, lines in items for line in lines)
 
+
+def test_nci_cutoff_changes_keep_worker_grids_and_regions_together():
     grad = np.full((12, 12, 12), 1.0, dtype=float)
     grad[4:8, 4:8, 4:8] = 0.1
     dens = np.zeros((12, 12, 12), dtype=float)
     dens[4:8, 4:8, 4:8] = -0.2
-    assert (
-        len(build_nci_contours(make_cube(grad), make_cube(dens), NCIParams(isovalue=0.5, dens_cutoff=None)).lobes) >= 1
-    )
-    assert build_nci_contours(make_cube(grad), make_cube(dens), NCIParams(isovalue=0.5, dens_cutoff=0.05)).lobes == []
+    field, density = make_cube(grad), make_cube(dens)
+    cache = SurfaceCache()
+    for cutoff, visible in ((None, True), (0.05, False), (None, True)):
+        params = NCIParams(isovalue=0.5, dens_cutoff=cutoff)
+        assert bool(build_nci_contours(field, density, params, cache=cache).lobes) is visible
+    prime_nci_cache(density, field, NCIParams(isovalue=0.5, dens_cutoff=0.05), cache)
+    assert build_nci_contours(field, density, NCIParams(isovalue=0.5), cache=cache).lobes
 
 
 def test_nci_pure_vector_mapped_avg_depth_and_gif_rot(tmp_path, inline_gif, nci_mol, nci_dens_cube, nci_grad_cube):
@@ -437,7 +442,7 @@ def test_coarse_nci_recompute_and_worker_cache():
     pair_params = NCIParams(isovalue=0.3)
     prime_nci_cache(dc, gc, pair_params, p_cache)
     assert p_cache.nci_regions is not None
-    assert not p_cache.nci_worker_data
+    assert p_cache.nci_worker_data is None
     assert build_nci_contours(gc, dc, pair_params, cache=p_cache).lobes
 
 

@@ -872,9 +872,8 @@ class SurfaceCache:
     nci_regions: list[Lobe3D] | None = None
     nci_lobe_pos: list[np.ndarray] | None = None
     nci_color_range: tuple[float, float] | None = None
-    nci_worker_data: dict[tuple[str, float, float | None], tuple[CubeData, CubeData, MOLobeBatch | None]] = field(
-        default_factory=dict
-    )
+    nci_request: tuple[NCIParams, str, bool] | None = None
+    nci_worker_data: tuple[CubeData, CubeData, MOLobeBatch | None] | None = None
     surf_atoms: tuple[np.ndarray, np.ndarray] | None = None
     surf_scalars: tuple[np.ndarray | None, tuple[float, float] | None] | None = None
     protein_surf_specs: dict[

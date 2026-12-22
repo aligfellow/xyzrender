@@ -1577,19 +1577,17 @@ def _prepare_nci_surface(
     iso_was_explicit: bool = False,
 ) -> tuple[CubeData, CubeData, MOLobeBatch | None]:
     """Keep the paired grids and lookup tables from the same pass that finds the regions."""
-    if cache.nci_mode is not None and cache.nci_iso is not None:
-        data = cache.nci_worker_data.get((cache.nci_mode, cache.nci_iso, params.dens_cutoff))
-        if data is not None:
-            return data
+    request = (params, surface_mode, iso_was_explicit)
+    if cache.nci_request == request and cache.nci_worker_data is not None:
+        return cache.nci_worker_data
     field, density = prime_nci_cache(
         dens_cube, grad_cube, params, cache, surface_mode=surface_mode, iso_was_explicit=iso_was_explicit
     )
-    assert cache.nci_mode is not None
     assert cache.nci_iso is not None
     batch = _get_lobe_batch(field, cache.nci_iso, cache.nci_regions) if cache.nci_regions else None
-    data = (field, density, batch)
-    cache.nci_worker_data[cache.nci_mode, cache.nci_iso, params.dens_cutoff] = data
-    return data
+    cache.nci_request = request
+    cache.nci_worker_data = field, density, batch
+    return cache.nci_worker_data
 
 
 def prime_nci_cache(
@@ -1609,6 +1607,8 @@ def prime_nci_cache(
         grad_cube, dens_cube, isovalue, low_field=mode == _SURFACE_MODE_LOW, dens_cutoff=params.dens_cutoff
     )
     regions = find_nci_regions(field_cube.grid_data, field_cube.steps, isovalue=isovalue, mode=_SURFACE_MODE_HIGH)
+    # Replacing the region indices invalidates the previous worker grids and tables.
+    cache.nci_worker_data = None
     cache.nci_mode = mode
     cache.nci_iso = isovalue
     cache.nci_regions = regions

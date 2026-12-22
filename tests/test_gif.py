@@ -62,6 +62,7 @@ from xyzrender.types import (
     ATOM_APPEARANCE,
     CellData,
     MOParams,
+    NCIParams,
     OverlayConfig,
     RenderConfig,
     SceneState,
@@ -1678,6 +1679,24 @@ def test_render_gif_rejects_surf_diffuse_and_esp_without_dens(caffeine, tmp_path
         render_gif(caffeine, surf=True, gif_diffuse=True, output=str(tmp_path / "bad.gif"))
     with pytest.raises(ValueError, match="esp= requires a density"):
         render_gif(caffeine, esp=str(tmp_path / "missing.cube"), gif_rot="y", output=str(tmp_path / "bad2.gif"))
+
+
+def test_nci_worker_reuses_read_only_mapped_grids(tmp_path):
+    mol = load(STRUCTURES / "base-pair-dens.cube")
+    gradient = parse_cube(STRUCTURES / "base-pair-grad.cube")
+    surface = bind_surface(mol, mol.cube_data, NCIParams(), aux_cube=gradient)
+    cache = SurfaceCache()
+    bound = prime_cube_surface(RenderConfig(), surface, cache)
+    spilled = gif._spill_shared_surfaces((bound,), (cache,), tmp_path, threshold=1024)
+    (worker,), (restored,) = gif._restore_shared_surfaces(*pickle.loads(pickle.dumps(spilled)))
+    assert restored.nci_worker_data is not None
+    field, density, batch = restored.nci_worker_data
+    assert field is worker.aux_cube
+    assert density is worker.cube
+    assert batch is not None
+    for array in (field.grid_data, density.grid_data, batch.halos):
+        assert isinstance(array, np.memmap)
+        assert not array.flags.writeable
 
 
 def test_gif_shared_surfaces_mmap_and_spawn_parity(tmp_path, monkeypatch):
