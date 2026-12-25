@@ -35,7 +35,7 @@ from xyzrender.cmap import bond_color_hex
 from xyzrender.colors import resolve_color
 from xyzrender.config import build_render_config
 from xyzrender.cube import parse_cube
-from xyzrender.cube_surfaces import prepare_gif_cube_surface
+from xyzrender.cube_surfaces import prime_cube_surface
 from xyzrender.diffuse import diffuse_frames
 from xyzrender.gif import (
     _add_png_label,
@@ -62,6 +62,7 @@ from xyzrender.types import (
     ATOM_APPEARANCE,
     CellData,
     MOParams,
+    NCIParams,
     OverlayConfig,
     RenderConfig,
     SceneState,
@@ -1680,10 +1681,29 @@ def test_render_gif_rejects_surf_diffuse_and_esp_without_dens(caffeine, tmp_path
         render_gif(caffeine, esp=str(tmp_path / "missing.cube"), gif_rot="y", output=str(tmp_path / "bad2.gif"))
 
 
+def test_nci_worker_reuses_read_only_mapped_grids(tmp_path):
+    mol = load(STRUCTURES / "base-pair-dens.cube")
+    gradient = parse_cube(STRUCTURES / "base-pair-grad.cube")
+    surface = bind_surface(mol, mol.cube_data, NCIParams(), aux_cube=gradient)
+    cache = SurfaceCache()
+    bound = prime_cube_surface(RenderConfig(), surface, cache)
+    spilled = gif._spill_shared_surfaces((bound,), (cache,), tmp_path, threshold=1024)
+    (worker,), (restored,) = gif._restore_shared_surfaces(*pickle.loads(pickle.dumps(spilled)))
+    assert restored.nci_worker_data is not None
+    field, density, batch = restored.nci_worker_data
+    assert field is worker.aux_cube
+    assert density is worker.cube
+    assert batch is not None
+    for array in (field.grid_data, density.grid_data, batch.halos):
+        assert isinstance(array, np.memmap)
+        assert not array.flags.writeable
+
+
 def test_gif_shared_surfaces_mmap_and_spawn_parity(tmp_path, monkeypatch):
     mo_path = STRUCTURES / "caffeine_homo.cube"
     cache = SurfaceCache()
-    bound = prepare_gif_cube_surface(bind_surface(load(mo_path), parse_cube(mo_path), MOParams(isovalue=0.05)), cache)
+    surface = bind_surface(load(mo_path), parse_cube(mo_path), MOParams(isovalue=0.05))
+    bound = prime_cube_surface(RenderConfig(), surface, cache)
 
     raw_bytes = len(pickle.dumps(((bound,), (cache,)), protocol=pickle.HIGHEST_PROTOCOL))
     spilled_s, spilled_c = gif._spill_shared_surfaces((bound,), (cache,), tmp_path, threshold=1024)

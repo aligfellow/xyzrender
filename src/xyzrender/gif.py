@@ -627,21 +627,14 @@ def _render_rotation_gif(
         logger.info("Rendering bounce GIF (%d frames, axis=%s, amplitude=%.2f°)", n_frames, axis, bounce_degrees)
     else:
         logger.info("Rendering rotation GIF (%d frames, axis=%s)", n_frames, axis)
-    # Cube-invariant work remains shared; pre-build cropped cubes and DDA tables once in the parent.
     surface_caches = tuple(SurfaceCache() for _ in surfaces)
-    for surface, cache in zip(surfaces, surface_caches, strict=True):
+    worker_surfaces = tuple(
         recompute_surface(surface, graph, config, cache, state=state, prime_only=True, legend=scene.legend)
-    extra_bounds = prime_surface_rotation_bounds(surfaces, pivot, surface_caches, clip_radius=focus_clip_r)
+        for surface, cache in zip(surfaces, surface_caches, strict=True)
+    )
+    extra_bounds = prime_surface_rotation_bounds(worker_surfaces, pivot, surface_caches, clip_radius=focus_clip_r)
     if focused_protein:
         extra_bounds = None
-    worker_surfaces = surfaces
-    if any(s.cube is not None for s in surfaces):
-        from xyzrender.cube_surfaces import prepare_gif_cube_surface
-
-        worker_surfaces = tuple(
-            prepare_gif_cube_surface(s, c) if s.cube is not None else s
-            for s, c in zip(surfaces, surface_caches, strict=True)
-        )
     shared_surfaces = (worker_surfaces, surface_caches) if worker_surfaces else None
     shared_proteins: tuple[Any, tuple[Any, ...]] | None = None
     template_overlay_meta: list[tuple[Any, Any]] = []

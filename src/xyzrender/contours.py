@@ -10,16 +10,13 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from xyzrender.cube import BOHR_TO_ANG, CubeData, active_box_3d, unravel_flat_3d
+from xyzrender.cube import CubeData, active_box_3d, unravel_flat_3d
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import networkx as nx
-
     from xyzrender.raycast import CubeRaycast2D
-    from xyzrender.types import RenderConfig, SurfaceCache
-    from xyzrender.utils import RigidTransform
+    from xyzrender.types import RenderConfig
 
 # Shared key-light direction (top-left-front, matching atom sphere gradients)
 LIGHT_DIR: np.ndarray = np.array([-0.50, 0.55, 0.67], dtype=float)
@@ -204,56 +201,6 @@ class SurfaceContours:
 # ---------------------------------------------------------------------------
 
 
-def cube_corners_ang(cube: CubeData) -> np.ndarray:
-    """Compute the 8 corner positions of the cube grid in Angstrom."""
-    n1, n2, n3 = cube.grid_shape
-    ii, jj, kk = np.mgrid[0:2, 0:2, 0:2]
-    ii = ii * (n1 - 1)
-    jj = jj * (n2 - 1)
-    kk = kk * (n3 - 1)
-    corners = (
-        cube.origin + ii[..., None] * cube.steps[0] + jj[..., None] * cube.steps[1] + kk[..., None] * cube.steps[2]
-    ).reshape(-1, 3)
-    return corners * BOHR_TO_ANG
-
-
-def cube_frame_bounds(
-    cube: CubeData,
-    graph: nx.Graph,
-    cache: SurfaceCache,
-    pose: RigidTransform | None = None,
-) -> tuple[np.ndarray | None, np.ndarray, np.ndarray, tuple[float, float, float, float]]:
-    """Resolve cube-to-frame pose and rotation-invariant XY bounds for GIF recomputation."""
-    from xyzrender.utils import align_cube_to_atoms
-
-    if pose is None:
-        rot, atom_centroid, target_centroid = align_cube_to_atoms(cube, graph)
-    else:
-        rot = pose.rotation
-        atom_centroid = pose.source_center
-        target_centroid = pose.target_center
-    if cache.fixed_bounds is not None:
-        return rot, atom_centroid, target_centroid, cache.fixed_bounds
-    if cache.bounding_radius is None:
-        pos_list = cache.mo_lobe_pos or cache.nci_lobe_pos
-        if pos_list:
-            pts = np.vstack(pos_list)
-            r_max = float(np.linalg.norm(pts - atom_centroid, axis=1).max()) * 1.08 + 0.35
-        else:
-            corners = cube_corners_ang(cube)
-            r_max = float(np.linalg.norm(corners - atom_centroid, axis=1).max())
-            r_max = r_max + r_max * 0.01 + 1e-9
-        cache.bounding_radius = r_max
-    r = cache.bounding_radius
-    fixed_bounds = (
-        float(target_centroid[0] - r),
-        float(target_centroid[0] + r),
-        float(target_centroid[1] - r),
-        float(target_centroid[1] + r),
-    )
-    return rot, atom_centroid, target_centroid, fixed_bounds
-
-
 def tight_loop_bounds(
     loops: list[np.ndarray],
     resolution: int,
@@ -348,14 +295,6 @@ def connected_components_3d_flat(mask: np.ndarray, *, min_cells: int = 1, connec
             pi, pj, pk = unravel_flat_3d(cp, (l1 + 2, l2 + 2, l3 + 2))
             comps.append((pi - 1 + i0) * s1 + (pj - 1 + j0) * s2 + (pk - 1 + k0))
     return comps
-
-
-def voxel_positions_ang(cube: CubeData, flat_indices: np.ndarray) -> np.ndarray:
-    """Compute 3D Angstrom coordinates only for *flat_indices* (avoids full-grid allocation)."""
-    if flat_indices.size == 0:
-        return np.empty((0, 3), dtype=np.float32)
-    ijk = np.column_stack(unravel_flat_3d(flat_indices, cube.grid_shape)).astype(np.float64, copy=False)
-    return ((cube.origin + ijk @ cube.steps) * BOHR_TO_ANG).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

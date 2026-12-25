@@ -741,8 +741,8 @@ def bind_surface(
 ) -> BoundSurface:
     """Bind once before static projection or rigid motion.
 
-    Only the graph-only compatibility adapter supplies an external registration;
-    API models resolve attachment through their retained physical source.
+    A supplied pose is authoritative. Otherwise models register the volume
+    against their retained physical source.
     """
     if isinstance(params, (SurfParams, VoidParams)):
         from xyzrender.utils import RigidTransform
@@ -769,12 +769,11 @@ def recompute_surface(
     state: SceneState,
     prime_only: bool = False,
     legend: ScalarLegend | None = None,
-) -> None:
+) -> BoundSurface:
     """Project a bound frame using its run-owned cache and mandatory known pose.
 
-    When *prime_only* is ``True``, only rotation-invariant cache entries (3D lobes,
-    halo buffers, 3D cavity volume, 3D isosurface ESP range, bounding sphere radius)
-    are populated — zero throwaway frame-0 2D ray-casting is performed.
+    With *prime_only*, return the worker surface with its prepared grids
+    and populate the cache without projecting a throwaway frame.
     """
     if isinstance(surface.params, SurfParams):
         if cache.surf_atoms is None:
@@ -784,8 +783,7 @@ def recompute_surface(
             compute_surf_surface(
                 graph, cfg, surface.params, state=state, cache=cache, fixed_bounds=cache.fixed_bounds, legend=legend
             )
-        return
-    if isinstance(surface.params, VoidParams):
+    elif isinstance(surface.params, VoidParams):
         compute_void_surface(
             graph,
             cfg,
@@ -796,13 +794,13 @@ def recompute_surface(
             fixed_bounds=cache.fixed_bounds,
             prime_only=prime_only,
         )
-        return
-    from xyzrender.cube_surfaces import prime_cube_surface, project_cube_surface
-
-    if prime_only:
-        prime_cube_surface(graph, cfg, surface, cache)
     else:
+        from xyzrender.cube_surfaces import prime_cube_surface, project_cube_surface
+
+        if prime_only:
+            return prime_cube_surface(cfg, surface, cache)
         project_cube_surface(graph, cfg, surface, state=state, cache=cache)
+    return surface
 
 
 def _square_bounds(pivot: np.ndarray, r: float) -> tuple[float, float, float, float]:
@@ -817,8 +815,7 @@ def prime_surface_rotation_bounds(
     clip_radius: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Compute full-rotation source-volume envelope and seed tight fixed bounds on all surface caches."""
-    from xyzrender.contours import voxel_positions_ang
-    from xyzrender.cube import prepare_cube
+    from xyzrender.cube import prepare_cube, voxel_positions_ang
     from xyzrender.mol_surface import effective_surf_radii
 
     radius = 0.0

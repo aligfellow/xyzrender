@@ -10,7 +10,6 @@ import numpy as np
 if TYPE_CHECKING:
     import networkx as nx
 
-    from xyzrender.cube import CubeData
     from xyzrender.types import CellData
 
 
@@ -265,41 +264,6 @@ def _pca_axes(c: np.ndarray) -> np.ndarray:
     if np.linalg.det(vt) < 0:
         vt[-1] *= -1
     return vt
-
-
-def align_cube_to_atoms(
-    cube: CubeData | None,
-    graph: nx.Graph,
-) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
-    """Kabsch rotation from cube atom positions to current graph positions.
-
-    Replaces the cube-alignment half of the old ``resolve_orientation``
-    function.  Pure read: no mutation of either *cube* or *graph*.
-
-    Returns ``(rot, atom_centroid, target_centroid)`` where:
-
-    - ``rot`` is the 3x3 rotation that maps cube-frame to graph-frame, or
-      ``None`` when no rotation is needed (positions already match within
-      ``1e-6``, or *cube* is ``None``).
-    - ``atom_centroid`` is the centroid of *cube*'s atom positions (or the
-      graph centroid if *cube* is ``None``) — used by surface builders to
-      translate cube-grid points before rotating.
-    - ``target_centroid`` is the centroid of the current graph positions —
-      used by surface builders as the translation after rotating.
-    """
-    node_ids = list(graph.nodes())
-    curr = np.array([graph.nodes[i]["position"] for i in node_ids], dtype=float)
-    target_centroid = curr.mean(axis=0)
-
-    if cube is None:
-        return None, target_centroid, target_centroid
-
-    orig = np.array([p for _, p in cube.atoms], dtype=float)
-    atom_centroid = orig.mean(axis=0)
-    if np.allclose(orig, curr, atol=1e-6):
-        return None, atom_centroid, target_centroid
-    rot = kabsch_rotation(orig, curr)
-    return rot, atom_centroid, target_centroid
 
 
 def rotation_to_align(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
